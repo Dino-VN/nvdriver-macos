@@ -368,6 +368,7 @@ extern uint32_t nvd_rm_unmap_memory_dma(NvdRmHandle *handle, nvd_rm_unmap_memory
 #define NVD_Q_OFF_SEM_QMD         0x03010ULL  /* 4 B: 32-bit QMD release0 semaphore */
 #define NVD_Q_OFF_SEM_DRAW        0x03020ULL  /* 8 B: pre/post-draw completion checkpoint */
 #define NVD_Q_OFF_INIT_PB         0x04000ULL  /* 4 KiB: channel init pushbuf */
+#define NVD_Q_OFF_ZERO_PAGE       0x05000ULL  /* 4 KiB: C597 vertex stream substitute */
 #define NVD_Q_OFF_PB_RING         0x08000ULL  /* 256 KiB: pushbuffer ring */
 #define NVD_Q_PB_RING_BYTES       0x40000ULL
 #define NVD_Q_OFF_QMD_RING        0x48000ULL  /* 256 KiB: 1024 x 256 B QMD slots */
@@ -1148,8 +1149,16 @@ rmapi_shader_compile(nvd_backend_t *base,
         bool compiled = false;
         if (req->stage) {
             nvd_air_graphics_result_t graphics = {0};
-            compiled = nvd_air_compile_graphics_sm75(req->ir_bytes, req->ir_size, req->entry_name,
-                req->stage, &graphics, err_buf, err_buf_size);
+            if (req->stage == 1) {
+                uint32_t attributes[2];
+                compiled = nvd_air_compile_vertex_sm75(req->ir_bytes, req->ir_size, req->entry_name,
+                    &graphics, attributes, err_buf, err_buf_size);
+                shader->info.vertex_attributes = attributes[0];
+                shader->info.float_attributes = attributes[1];
+            } else {
+                compiled = nvd_air_compile_graphics_sm75(req->ir_bytes, req->ir_size, req->entry_name,
+                    req->stage, &graphics, err_buf, err_buf_size);
+            }
             comp = graphics.code;
             memcpy(shader->graphics_header, graphics.header, sizeof(graphics.header));
         } else compiled = nvd_air_compile_compute_sm75((const uint8_t *)req->ir_bytes,
@@ -1270,6 +1279,8 @@ rmapi_queue_create(nvd_backend_t *base, uint32_t max_cmd_buffers)
         free(q);
         return NULL;
     }
+
+    memset((uint8_t *)q->ring.cpu_ptr + NVD_Q_OFF_ZERO_PAGE, 0, 4096);
 
     /* USERD must be video memory on TU106.  Its first 512 bytes contain the
      * C46F control area and are mapped through the verified BAR1 aperture. */
@@ -1515,6 +1526,44 @@ encode_sample_pools(nvd_queue_t *q, const nvd_sample_bindings_t *samples,
     return true;
 }
 
+static bool
+fetch_range(const nvd_buffer_binding_t *binding, nvd_fetch_range_t *range)
+{
+    const nvd_buffer_t *buffer = binding->buffer;
+    if (!binding->bound || !buffer || buffer->imported_source || binding->offset >= buffer->length)
+        return false;
+    range->address = buffer->mem.gpu_va + binding->offset;
+    range->size = buffer->length - binding->offset;
+    return buffer->mem.gpu_va && range->address >= buffer->mem.gpu_va &&
+           range->address < (1ULL << 40) && range->size <= (1ULL << 40) - range->address;
+}
+
+static bool
+resolve_vertex_fetch(const nvd_cmd_draw_triangles_t *d, nvd_vertex_fetch_t *fetch)
+{
+    const nvd_draw_params_t *p = &d->params;
+    fetch->layout = &d->layout;
+    if (!p->instances || p->base_instance > UINT32_MAX - (p->instances - 1) ||
+        d->layout.attribute_mask != d->vertex->info.vertex_attributes ||
+        d->indices.bound != (p->index_bytes != 0)) return false;
+    if (p->index_bytes) {
+        if ((p->index_bytes != 2 && p->index_bytes != 4) || p->first ||
+            !fetch_range(&d->indices, &fetch->indices) || fetch->indices.address % p->index_bytes ||
+            p->count > fetch->indices.size / p->index_bytes) return false;
+    }
+    for (unsigned i = 0; i < NVD_MAX_BUFFER_BINDINGS; i++) {
+        if (!(d->layout.stream_mask & (1u << i))) continue;
+        const nvd_vertex_stream_t *s = &d->layout.streams[i];
+        if (!s->divisor || !fetch_range(&d->vertex_buffers[i], &fetch->streams[i])) return false;
+        // Indices may be written by an earlier GPU command. Bound these
+        // fetches with C597 stream size and substitute, without CPU readback.
+        uint64_t last = s->per_instance ? p->base_instance + (p->instances - 1) / s->divisor :
+                        p->index_bytes ? 0 : p->first + p->count - 1;
+        if (last * s->stride + s->extent > fetch->streams[i].size) return false;
+    }
+    return true;
+}
+
 static int
 rmapi_submit(nvd_backend_t *base,
              nvd_queue_t *q,
@@ -1602,7 +1651,9 @@ rmapi_submit(nvd_backend_t *base,
             const nvd_cmd_clear_color_t *c = &d->target;
             uint64_t span = (uint64_t)c->row_pitch * c->height;
             valid = ++draws <= NVD_Q_POOL_PAIRS && d->vertex && d->fragment && d->vertex->info.stage == 1 && d->fragment->info.stage == 2 &&
-                d->vertex_count >= 3 && (d->triangle_strip || d->vertex_count % 3 == 0) && d->first_vertex <= UINT32_MAX - d->vertex_count &&
+                d->params.count >= 3 && (d->triangle_strip || d->params.count % 3 == 0) &&
+                d->params.first <= UINT32_MAX - d->params.count &&
+                resolve_vertex_fetch(d, &(nvd_vertex_fetch_t){0}) &&
                 c->buffer && !c->buffer->imported_source && c->width && c->height && c->width <= 16384 && c->height <= 16384 &&
                 c->row_pitch >= c->width * 4 && c->row_pitch < (1U << 28) && !(c->row_pitch & 127) &&
                 c->offset <= c->buffer->length && span <= c->buffer->length - c->offset &&
@@ -1869,11 +1920,12 @@ rmapi_submit(nvd_backend_t *base,
                 cbva[stage] = q->ring.gpu_va + off;
             }
             const nvd_cmd_clear_color_t *c = &d->target;
-            if (!nvd_pushbuf_emit_3d_draw(&pb, c->buffer->mem.gpu_va + c->offset,
+            nvd_vertex_fetch_t fetch = {.zero_page = q->ring.gpu_va + NVD_Q_OFF_ZERO_PAGE};
+            if (!resolve_vertex_fetch(d, &fetch) || !nvd_pushbuf_emit_3d_draw(&pb, c->buffer->mem.gpu_va + c->offset,
                     c->width, c->height, c->row_pitch, c->bgra,
                     d->vertex->code_mem.gpu_va, d->fragment->code_mem.gpu_va,
                     d->vertex->info.num_gprs, d->fragment->info.num_gprs,
-                    cbva[0], cbva[1], d->first_vertex, d->vertex_count,
+                    cbva[0], cbva[1], &d->params, &fetch,
                     d->triangle_strip, d->premultiplied_alpha, draw_sem_gpu_va,
                     &pools, &d->state)) {
                 snprintf(g_backend_error, sizeof(g_backend_error),

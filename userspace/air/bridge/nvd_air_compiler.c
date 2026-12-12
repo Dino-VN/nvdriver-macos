@@ -9,7 +9,7 @@
 /* src/ffi.rs, stage numbers from nvd_air_shader_stage. */
 extern bool nvd_air_rust_compile(const uint8_t *, size_t, const char *, uint32_t,
     const nvd_air_compile_opts_t *, const nvd_air_threadgroup_memory_t *,
-    nvd_air_compile_result_t *, uint32_t *, uint32_t *, char *, size_t);
+    nvd_air_compile_result_t *, uint32_t *, uint32_t *, uint32_t *, char *, size_t);
 
 bool
 nvd_air_compile_compute_sm75_with_memory(
@@ -18,7 +18,7 @@ nvd_air_compile_compute_sm75_with_memory(
     nvd_air_compile_result_t *out, uint32_t *scratch, char *err, size_t err_len)
 {
     return nvd_air_rust_compile(bytes, len, entry, 0, opts, threadgroup,
-                                out, scratch, NULL, err, err_len);
+                                out, scratch, NULL, NULL, err, err_len);
 }
 
 bool
@@ -44,7 +44,18 @@ nvd_air_compile_graphics_sm75_with_options(const uint8_t *bytes, size_t len,
         return false;
     }
     return nvd_air_rust_compile(bytes, len, entry, stage, opts, NULL,
-                                &out->code, NULL, out->header, err, err_len);
+                                &out->code, NULL, out->header, NULL, err, err_len);
+}
+
+bool
+nvd_air_compile_vertex_sm75(const uint8_t *bytes, size_t len, const char *entry,
+    nvd_air_graphics_result_t *out, uint32_t attributes[2], char *err, size_t err_len)
+{
+    if (!out || !attributes) return false;
+    memset(out, 0, sizeof(*out));
+    attributes[0] = attributes[1] = 0;
+    return nvd_air_rust_compile(bytes, len, entry, 1, NULL, NULL,
+                                &out->code, NULL, out->header, attributes, err, err_len);
 }
 
 bool

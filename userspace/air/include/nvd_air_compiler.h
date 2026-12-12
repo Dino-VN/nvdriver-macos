@@ -89,6 +89,11 @@ bool nvd_air_compile_graphics_sm75(const uint8_t *air_bytes, size_t air_len,
     const char *entry_name, uint32_t stage, nvd_air_graphics_result_t *out_result,
     char *err_buf, size_t err_buf_len);
 
+/* Vertex reflection indexed by [[attribute(i)]], independent of [[buffer(b)]].
+ * attributes[0] is the required mask, attributes[1] its float/half subset. */
+bool nvd_air_compile_vertex_sm75(const uint8_t *bytes, size_t len, const char *entry,
+    nvd_air_graphics_result_t *out, uint32_t attributes[2], char *err, size_t err_len);
+
 /* Optional NIR and NAK diagnostics. Workgroup dimensions are ignored. */
 bool nvd_air_compile_graphics_sm75_with_options(const uint8_t *air_bytes,
     size_t air_len, const char *entry_name, uint32_t stage,

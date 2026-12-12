@@ -16,6 +16,8 @@ pub struct Compiled {
     pub asm: Option<String>,
     pub info: nir::NakShaderInfo,
     pub buffer_binding_mask: u32,
+    pub vertex_attributes: u32,
+    pub float_attributes: u32,
     pub samples_texture_0: bool,
 }
 
@@ -128,6 +130,8 @@ pub fn compile_sm75(
         asm: bin.asm().map(str::to_owned),
         info,
         buffer_binding_mask: bindings.buffers,
+        vertex_attributes: bindings.vertex_attributes,
+        float_attributes: bindings.float_attributes,
         samples_texture_0: bindings.sampled,
     })
 }

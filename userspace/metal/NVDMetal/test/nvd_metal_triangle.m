@@ -80,6 +80,64 @@ static int checkPools(const nvd_rmapi_submission_record_t *record, nvd_backend_t
     return 0;
 }
 
+static int checkVertexFetch(const nvd_rmapi_submission_record_t *record, id<MTLBuffer> vertices,
+                            id<MTLBuffer> indices)
+{
+    // Decode actual incrementing C597 packets. Reset after each launch to
+    // require fresh stream addresses and sizes even when reusing the PSO.
+    uint32_t words[0x2000];
+    memset(words, 0xff, sizeof(words));
+    unsigned draws = 0;
+    for (size_t i = 0; i < record->pb_dword_count;) {
+        uint32_t header = record->pb_dwords[i++], count = (header >> 16) & 0x1fff;
+        if (header >> 29 == NVD_PB_OP_IMMD) continue;
+        CHECK(count && i + count <= record->pb_dword_count, "FAIL: truncated vertex packet\n");
+        if (!((header >> 13) & 7) && (header >> 29) == NVD_PB_OP_INC) {
+            for (unsigned j = 0; j < count; j++) {
+                unsigned method = (header & 0x1fff) + j;
+                CHECK(method < 0x2000, "FAIL: vertex method range\n");
+                words[method] = record->pb_dwords[i+j];
+                CHECK(method != NVC597_DRAW_VERTEX_ARRAY_BEGIN_END_B / 4, "FAIL: unexpected array draw\n");
+                if (method != NVC597_DRAW_INDEX_BUFFER_BEGIN_END_B / 4) continue;
+#define WORD(m) words[(m) / 4]
+#define PAIR(m) (((uint64_t)WORD(m) << 32) | words[(m) / 4 + 1])
+                uint32_t attribute = WORD(NVC597_SET_VERTEX_ATTRIBUTE_A(3));
+                CHECK(NVDEF_TEST(attribute, NVC597, SET_VERTEX_ATTRIBUTE_A, SOURCE, ==, ACTIVE) &&
+                      NVVAL_GET(attribute, NVC597, SET_VERTEX_ATTRIBUTE_A, STREAM) == 5 &&
+                      NVVAL_GET(attribute, NVC597, SET_VERTEX_ATTRIBUTE_A, OFFSET) == 4 &&
+                      NVDEF_TEST(attribute, NVC597, SET_VERTEX_ATTRIBUTE_A, COMPONENT_BIT_WIDTHS, ==, R32_G32_B32_A32) &&
+                      NVDEF_TEST(attribute, NVC597, SET_VERTEX_ATTRIBUTE_A, NUMERICAL_TYPE, ==, NUM_FLOAT) &&
+                      NVDEF_TEST(WORD(NVC597_SET_VERTEX_ATTRIBUTE_A(0)), NVC597, SET_VERTEX_ATTRIBUTE_A, SOURCE, ==, INACTIVE),
+                      "FAIL: stage_in attribute 3\n");
+                uint32_t format = WORD(NVC597_SET_VERTEX_STREAM_A_FORMAT(5));
+                unsigned offset = draws ? 28 : 4;
+                CHECK(NVDEF_TEST(format, NVC597, SET_VERTEX_STREAM_A_FORMAT, ENABLE, ==, TRUE) &&
+                      NVVAL_GET(format, NVC597, SET_VERTEX_STREAM_A_FORMAT, STRIDE) == 24 &&
+                      WORD(NVC597_SET_VERTEX_STREAM_INSTANCE_A(5)) == 0 &&
+                      WORD(NVC597_SET_VERTEX_STREAM_A_FREQUENCY(5)) == 1 &&
+                      PAIR(NVC597_SET_VERTEX_STREAM_A_LOCATION_A(5)) == vertices.gpuAddress + offset &&
+                      PAIR(NVC597_SET_VERTEX_STREAM_SIZE_A(5)) == vertices.length - offset,
+                      "FAIL: vertex stream 5 on draw %u\n", draws);
+                unsigned indexOffset = draws ? 8 : 2;
+                CHECK(PAIR(NVC597_SET_INDEX_BUFFER_A) == indices.gpuAddress + indexOffset &&
+                      PAIR(NVC597_SET_INDEX_BUFFER_SIZE_A) == indices.length - indexOffset &&
+                      WORD(NVC597_SET_INDEX_BUFFER_E) == (draws ? NVC597_SET_INDEX_BUFFER_E_INDEX_SIZE_FOUR_BYTES :
+                          NVC597_SET_INDEX_BUFFER_E_INDEX_SIZE_TWO_BYTES) &&
+                      WORD(NVC597_DRAW_INDEX_BUFFER_BEGIN_END_A) == 0 &&
+                      WORD(NVC597_DRAW_INDEX_BUFFER_BEGIN_END_B) == 3 && WORD(NVC597_SET_DRAW_CONTROL_B) == 1,
+                      "FAIL: index state on draw %u\n", draws);
+#undef PAIR
+#undef WORD
+                draws++;
+                memset(words, 0xff, sizeof(words));
+            }
+        }
+        i += count;
+    }
+    CHECK(draws == 2, "FAIL: expected two indexed draws\n");
+    return 0;
+}
+
 int main(int argc, char **argv) {
     if (argc != 3 || (strcmp(argv[1], "--live") && strcmp(argv[1], "--offline"))) return 2;
     @autoreleasepool {
@@ -538,7 +596,6 @@ int main(int argc, char **argv) {
                 history[total].dispatch_count == 2, "FAIL: mixed submission %s\n", lastError());
             if (checkPools(&history[total], device.backend, map, backing.gpuAddress, backing.gpuAddress + P * H))
                 return 1;
-            free(history);
             command = [queue commandBuffer];
             dispatch = [command computeCommandEncoder];
             [dispatch setSamplerStates:filters withRange:NSMakeRange(NVD_MAX_SAMPLER_BINDINGS - 1, 2)];
@@ -572,6 +629,68 @@ int main(int argc, char **argv) {
                   "FAIL: missing fragment texture(7) accepted or earlier draw submitted\n");
             puts("PASS: compiled multi-input shaders, missing fragment texture(7) and compute sampler(7) rejected");
             puts("PASS: sparse fragment and compute TIC/TSC slots 0..7, independent snapshots, unbind and bounds");
+
+            id<MTLLibrary> fetchLibrary = [device newLibraryWithSource:
+                @"#include <metal_stdlib>\nusing namespace metal;\n"
+                 "struct Input { float4 p [[attribute(3)]]; };\n"
+                 "vertex float4 fetch_position(Input v [[stage_in]]) { return v.p; }\n"
+                options:nil error:&error];
+            CHECK(fetchLibrary, "FAIL: stage_in MSL %s\n", error.localizedDescription.UTF8String);
+            MTLRenderPipelineDescriptor *desc = [MTLRenderPipelineDescriptor new];
+            desc.vertexFunction = [fetchLibrary newFunctionWithName:@"fetch_position"];
+            desc.fragmentFunction = [library newFunctionWithName:@"tri_fragment"];
+            desc.colorAttachments[0].pixelFormat = texture.pixelFormat;
+            CHECK(![device newRenderPipelineStateWithDescriptor:desc error:&error] && error,
+                  "FAIL: missing stage_in attribute accepted\n");
+            desc.vertexDescriptor = [MTLVertexDescriptor vertexDescriptor];
+            MTLVertexDescriptor *vd = desc.vertexDescriptor;
+            vd.attributes[3].bufferIndex = 5;
+            vd.attributes[3].offset = 4;
+            vd.attributes[3].format = MTLVertexFormatFloat4;
+            vd.layouts[5].stride = 24;
+            vd.layouts[5].stepFunction = MTLVertexStepFunctionPerVertex;
+            id<MTLRenderPipelineState> fetchPSO = [device newRenderPipelineStateWithDescriptor:desc error:&error];
+            CHECK(fetchPSO, "FAIL: stage_in PSO %s\n", error.localizedDescription.UTF8String);
+            vd.attributes[3].format = MTLVertexFormatUInt4;
+            CHECK(![device newRenderPipelineStateWithDescriptor:desc error:&error] && error,
+                  "FAIL: mismatched stage_in format accepted\n");
+            vd.layouts[5].stride = 12; // Must not affect the compiled pipeline.
+            const uint16_t elements[] = {0, 0, 1, 2, 0, 0, 1, 0, 2, 0};
+            id<MTLBuffer> indices = [device newBufferWithBytes:elements length:sizeof(elements)
+                options:MTLResourceStorageModeShared];
+            id<MTLBuffer> stream = [device newBufferWithLength:128 options:MTLResourceStorageModeShared];
+            CHECK(indices && stream.contents, "FAIL: indexed buffers\n");
+            for (unsigned i = 0; i < 4; i++)
+                memcpy((uint8_t *)stream.contents + 8 + i * 24, vertices[i], sizeof(vertices[i]));
+            command = [queue commandBuffer];
+            encoder = [command renderCommandEncoderWithDescriptor:pass];
+            [encoder setRenderPipelineState:fetchPSO];
+            [encoder setFragmentBuffer:colorBuffer offset:0 atIndex:0];
+            [encoder setVertexBuffer:stream offset:4 atIndex:5];
+            [encoder drawIndexedPrimitives:MTLPrimitiveTypeTriangle indexCount:3 indexType:MTLIndexTypeUInt16
+                               indexBuffer:indices indexBufferOffset:2];
+            [encoder setVertexBufferOffset:28 atIndex:5];
+            [encoder drawIndexedPrimitives:MTLPrimitiveTypeTriangle indexCount:3 indexType:MTLIndexTypeUInt32
+                               indexBuffer:indices indexBufferOffset:8 instanceCount:1];
+            [encoder endEncoding]; [command commit]; [command waitUntilCompleted];
+            CHECK(command.status == MTLCommandBufferStatusCompleted && total + 2 <= NVD_RMAPI_MAX_SUBMISSIONS &&
+                  records(device.backend, history, NVD_RMAPI_MAX_SUBMISSIONS) == total + 2,
+                  "FAIL: stage_in submission %s / %s\n", command.error.localizedDescription.UTF8String, lastError());
+            if (checkVertexFetch(&history[total + 1], stream, indices)) return 1;
+            free(history);
+            for (unsigned invalid = 0; invalid < 3; invalid++) {
+                command = [queue commandBuffer];
+                encoder = [command renderCommandEncoderWithDescriptor:pass];
+                [encoder setRenderPipelineState:fetchPSO];
+                [encoder setFragmentBuffer:colorBuffer offset:0 atIndex:0];
+                if (invalid) [encoder setVertexBuffer:stream offset:4 atIndex:5];
+                [encoder drawIndexedPrimitives:MTLPrimitiveTypeTriangle indexCount:3 indexType:MTLIndexTypeUInt16
+                                   indexBuffer:indices indexBufferOffset:invalid == 1 ? 1 : invalid == 2 ? 16 : 2];
+                [encoder endEncoding]; [command commit];
+                CHECK(command.status == MTLCommandBufferStatusError && records(device.backend, NULL, 0) == total + 2,
+                      "FAIL: invalid indexed draw %u reached submission\n", invalid);
+            }
+            puts("PASS: stage_in C597 attribute and stream words, UInt16/UInt32 indexed draws, offsets and bounds");
         }
         return 0;
     }

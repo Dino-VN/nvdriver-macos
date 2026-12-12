@@ -89,6 +89,7 @@ typedef struct nvd_shader_info {
     uint32_t num_gprs;
     uint32_t num_barriers;
     uint32_t buffer_binding_mask;
+    uint32_t vertex_attributes, float_attributes;
     uint32_t workgroup_size[3];
     uint32_t stage;
 } nvd_shader_info_t;
@@ -199,6 +200,24 @@ typedef struct nvd_render_state {
     uint8_t stencil_front, stencil_back;
 } nvd_render_state_t;
 
+/* Pipeline-owned copy, independent of subsequent Metal descriptor edits. */
+typedef struct nvd_vertex_stream {
+    uint32_t stride, divisor, extent; /* Last attribute end, in bytes */
+    bool per_instance;
+} nvd_vertex_stream_t;
+
+typedef struct nvd_vertex_layout {
+    uint32_t attributes[NVD_MAX_BUFFER_BINDINGS]; /* C597 SET_VERTEX_ATTRIBUTE_A */
+    nvd_vertex_stream_t streams[NVD_MAX_BUFFER_BINDINGS];
+    uint32_t attribute_mask, stream_mask;
+} nvd_vertex_layout_t;
+
+typedef struct nvd_draw_params {
+    uint32_t first, count, instances, base_instance;
+    int32_t base_vertex;
+    uint32_t index_bytes; /* 0 for a non-indexed draw */
+} nvd_draw_params_t;
+
 typedef struct nvd_cmd_draw_triangles {
     nvd_cmd_clear_color_t target;
     nvd_shader_t *vertex, *fragment;
@@ -206,7 +225,9 @@ typedef struct nvd_cmd_draw_triangles {
     nvd_buffer_binding_t fragment_buffers[NVD_MAX_BUFFER_BINDINGS];
     nvd_sample_bindings_t samples;
     nvd_render_state_t state;
-    uint32_t first_vertex, vertex_count;
+    nvd_vertex_layout_t layout;
+    nvd_draw_params_t params;
+    nvd_buffer_binding_t indices;
     bool premultiplied_alpha;
     bool triangle_strip;
 } nvd_cmd_draw_triangles_t;

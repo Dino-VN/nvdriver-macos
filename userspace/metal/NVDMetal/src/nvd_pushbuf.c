@@ -333,14 +333,114 @@ emit_viewport(nvd_pushbuf_t *pb, unsigned i, const nvd_viewport_t *vp)
     return true;
 }
 
+// Mesa nvk_cmd_draw.c::nvk_flush_vi_state and clc597.h. Use the same
+// component order as Metal's MTLVertexDescriptor.h, including packed BGRA.
+bool
+nvd_vertex_attribute(nvd_vertex_layout_t *layout, unsigned index, unsigned stream,
+    uint64_t offset, uint64_t stride, bool per_instance, uint32_t divisor, nvd_vertex_format_t f)
+{
+#define WIDTH(name) NVC597_SET_VERTEX_ATTRIBUTE_A_COMPONENT_BIT_WIDTHS_##name
+    static const uint8_t widths[][4] = {
+        {WIDTH(R8), WIDTH(R8_G8), WIDTH(R8_G8_B8), WIDTH(R8_G8_B8_A8)},
+        {WIDTH(R16), WIDTH(R16_G16), WIDTH(R16_G16_B16), WIDTH(R16_G16_B16_A16)},
+        {WIDTH(R32), WIDTH(R32_G32), WIDTH(R32_G32_B32), WIDTH(R32_G32_B32_A32)},
+    };
+    static const uint8_t types[] = {
+        [NVD_VERTEX_FLOAT] = NVC597_SET_VERTEX_ATTRIBUTE_A_NUMERICAL_TYPE_NUM_FLOAT,
+        [NVD_VERTEX_UINT] = NVC597_SET_VERTEX_ATTRIBUTE_A_NUMERICAL_TYPE_NUM_UINT,
+        [NVD_VERTEX_SINT] = NVC597_SET_VERTEX_ATTRIBUTE_A_NUMERICAL_TYPE_NUM_SINT,
+        [NVD_VERTEX_UNORM] = NVC597_SET_VERTEX_ATTRIBUTE_A_NUMERICAL_TYPE_NUM_UNORM,
+        [NVD_VERTEX_SNORM] = NVC597_SET_VERTEX_ATTRIBUTE_A_NUMERICAL_TYPE_NUM_SNORM,
+    };
+    if (!layout || index >= NVD_MAX_BUFFER_BINDINGS || stream >= NVD_MAX_BUFFER_BINDINGS ||
+        offset > DRF_MASK(NVC597_SET_VERTEX_ATTRIBUTE_A_OFFSET) ||
+        stride > DRF_MASK(NVC597_SET_VERTEX_STREAM_A_FORMAT_STRIDE) || !divisor ||
+        !f.lanes || f.lanes > 4 || (unsigned)f.type >= sizeof(types)) return false;
+    unsigned width, size;
+    if (f.bits == 10 && f.lanes == 4) {
+        width = WIDTH(A2B10G10R10);
+        size = 4;
+    } else {
+        if (f.bits != 8 && f.bits != 16 && f.bits != 32) return false;
+        width = widths[f.bits == 8 ? 0 : f.bits == 16 ? 1 : 2][f.lanes - 1];
+        size = f.bits / 8 * f.lanes;
+    }
+#undef WIDTH
+    layout->attribute_mask |= 1u << index;
+    layout->stream_mask |= 1u << stream;
+    layout->attributes[index] = NVVAL(NVC597, SET_VERTEX_ATTRIBUTE_A, STREAM, stream) |
+        NVDEF(NVC597, SET_VERTEX_ATTRIBUTE_A, SOURCE, ACTIVE) |
+        NVVAL(NVC597, SET_VERTEX_ATTRIBUTE_A, OFFSET, offset) |
+        NVVAL(NVC597, SET_VERTEX_ATTRIBUTE_A, COMPONENT_BIT_WIDTHS, width) |
+        NVVAL(NVC597, SET_VERTEX_ATTRIBUTE_A, NUMERICAL_TYPE, types[f.type]) |
+        NVVAL(NVC597, SET_VERTEX_ATTRIBUTE_A, SWAP_R_AND_B, f.swap_rb);
+    nvd_vertex_stream_t *s = &layout->streams[stream];
+    s->stride = (uint32_t)stride;
+    s->per_instance = per_instance;
+    s->divisor = divisor;
+    if (s->extent < offset + size) s->extent = (uint32_t)offset + size;
+    return true;
+}
+
+static bool
+emit_address(nvd_pushbuf_t *pb, uint32_t method, uint64_t value)
+{
+    uint32_t words[] = {(uint32_t)(value >> 32), (uint32_t)value};
+    return value < (1ULL << 40) && nvd_pushbuf_inc(pb, 0, method, words, 2);
+}
+
+static bool
+emit_vertex_fetch(nvd_pushbuf_t *pb, const nvd_vertex_fetch_t *fetch, const nvd_draw_params_t *draw)
+{
+    const nvd_vertex_layout_t *layout = fetch->layout;
+    // Mesa nvk_cmd_draw.c programs inactive attributes and a zero substitute
+    // page for out-of-range fetches. Never inherit a previous draw's streams.
+    if (layout->attribute_mask) {
+        uint32_t attributes[32];
+        for (unsigned i = 0; i < 32; i++)
+            attributes[i] = i < NVD_MAX_BUFFER_BINDINGS && (layout->attribute_mask & (1u << i)) ?
+                layout->attributes[i] :
+                NVDEF(NVC597, SET_VERTEX_ATTRIBUTE_A, SOURCE, INACTIVE) |
+                NVDEF(NVC597, SET_VERTEX_ATTRIBUTE_A, COMPONENT_BIT_WIDTHS, R32_G32_B32_A32) |
+                NVDEF(NVC597, SET_VERTEX_ATTRIBUTE_A, NUMERICAL_TYPE, NUM_FLOAT);
+        if (!fetch->zero_page || !emit_address(pb, NVC597_SET_VERTEX_STREAM_SUBSTITUTE_A, fetch->zero_page) ||
+            !nvd_pushbuf_inc(pb, 0, NVC597_SET_VERTEX_ATTRIBUTE_A(0), attributes, 32)) return false;
+    }
+    for (unsigned i = 0; i < 32; i++) {
+        if (i >= NVD_MAX_BUFFER_BINDINGS || !(layout->stream_mask & (1u << i))) {
+            if (!nvd_pushbuf_mthd1(pb, 0, NVC597_SET_VERTEX_STREAM_A_FORMAT(i), 0)) return false;
+            continue;
+        }
+        const nvd_vertex_stream_t *s = &layout->streams[i];
+        const nvd_fetch_range_t *r = &fetch->streams[i];
+        uint32_t format = NVDEF(NVC597, SET_VERTEX_STREAM_A_FORMAT, ENABLE, TRUE) |
+                          NVVAL(NVC597, SET_VERTEX_STREAM_A_FORMAT, STRIDE, s->stride);
+        if (!nvd_pushbuf_mthd1(pb, 0, NVC597_SET_VERTEX_STREAM_A_FORMAT(i), format) ||
+            !nvd_pushbuf_mthd1(pb, 0, NVC597_SET_VERTEX_STREAM_INSTANCE_A(i), s->per_instance) ||
+            !nvd_pushbuf_mthd1(pb, 0, NVC597_SET_VERTEX_STREAM_A_FREQUENCY(i), s->divisor) ||
+            !emit_address(pb, NVC597_SET_VERTEX_STREAM_A_LOCATION_A(i), r->address) ||
+            !emit_address(pb, NVC597_SET_VERTEX_STREAM_SIZE_A(i), r->size)) return false;
+    }
+    if (!draw->index_bytes) return true;
+    // clc597.h, nvk_cmd_draw.c index buffer binding and nvmtl_hw_encoder.c
+    // nvmtl_emit_draw_indexed. The bound address already includes the offset.
+    uint32_t type = draw->index_bytes == 2 ? NVC597_SET_INDEX_BUFFER_E_INDEX_SIZE_TWO_BYTES :
+                                            NVC597_SET_INDEX_BUFFER_E_INDEX_SIZE_FOUR_BYTES;
+    return emit_address(pb, NVC597_SET_INDEX_BUFFER_A, fetch->indices.address) &&
+           emit_address(pb, NVC597_SET_INDEX_BUFFER_SIZE_A, fetch->indices.size) &&
+           nvd_pushbuf_mthd1(pb, 0, NVC597_SET_INDEX_BUFFER_E, type);
+}
+
 bool
 nvd_pushbuf_emit_3d_draw(nvd_pushbuf_t *pb, uint64_t va, uint32_t width, uint32_t height,
     uint32_t pitch, bool bgra, uint64_t vs, uint64_t fs, uint32_t vs_gprs, uint32_t fs_gprs,
-    uint64_t vs_cb, uint64_t fs_cb, uint32_t first, uint32_t count,
+    uint64_t vs_cb, uint64_t fs_cb, const nvd_draw_params_t *draw, const nvd_vertex_fetch_t *fetch,
     bool triangle_strip, bool premultiplied_alpha, uint64_t checkpoint_va,
     const nvd_sample_pools_t *pools,
     const nvd_render_state_t *state)
 {
+    if (!draw || !fetch || !fetch->layout || !draw->instances) return false;
+    const uint32_t count = draw->count;
     if (!state || !state->viewport_count || state->viewport_count > NVD_MAX_VIEWPORTS ||
         state->scissor_count > NVD_MAX_VIEWPORTS)
         return false;
@@ -417,8 +517,7 @@ nvd_pushbuf_emit_3d_draw(nvd_pushbuf_t *pb, uint64_t va, uint32_t width, uint32_
         NVVAL(NVC597, SET_PS_REGISTER_WATERMARKS, HIGH, 0x1000));
     M(NVC597_SET_RT_LAYER, NVDEF(NVC597, SET_RT_LAYER, CONTROL, V_SELECTS_LAYER));
     M(NVC597_SET_USER_CLIP_ENABLE, 0); M(NVC597_SET_USER_CLIP_OP, 0);
-    /* Vertex input comes from explicit shader buffer loads, not vertex fetch. */
-    for (unsigned stream = 0; stream < 32; stream++) M(NVC597_SET_VERTEX_STREAM_A_FORMAT(stream), 0);
+    if (!emit_vertex_fetch(pb, fetch, draw)) return false;
     M(NVC597_SET_RASTER_ENABLE, 1);
     M(NVC597_SET_MESH_CONTROL, 0);
     // Mesa nvk_cmd_draw.c dynamic rasterization, depth/stencil and blend
@@ -539,7 +638,10 @@ nvd_pushbuf_emit_3d_draw(nvd_pushbuf_t *pb, uint64_t va, uint32_t width, uint32_
     M(NVC597_SET_SUBTILING_PERF_KNOB_B, 0x20);
     M(NVC597_SET_API_MANDATED_EARLY_Z, 0); M(NVC597_SET_POST_Z_PS_IMASK, 0);
     M(NVC597_SET_ZCULL_BOUNDS, 0);
-    M(NVC597_SET_GLOBAL_BASE_VERTEX_INDEX, 0); M(NVC597_SET_GLOBAL_BASE_INSTANCE_INDEX, 0);
+    // Mesa nvk_cmd_draw.c::nvk_mme_build_set_draw_params.
+    M(NVC597_SET_GLOBAL_BASE_VERTEX_INDEX, (uint32_t)draw->base_vertex);
+    M(NVC597_SET_VERTEX_ID_BASE, (uint32_t)draw->base_vertex);
+    M(NVC597_SET_GLOBAL_BASE_INSTANCE_INDEX, draw->base_instance);
     M(NVC597_INVALIDATE_SHADER_CACHES,
         NVDEF(NVC597, INVALIDATE_SHADER_CACHES, INSTRUCTION, TRUE) |
         NVDEF(NVC597, INVALIDATE_SHADER_CACHES, DATA, TRUE) |
@@ -553,9 +655,14 @@ nvd_pushbuf_emit_3d_draw(nvd_pushbuf_t *pb, uint64_t va, uint32_t width, uint32_
         NVDEF(NVC597, SET_DRAW_CONTROL_A, INSTANCE_ID, FIRST) |
         NVDEF(NVC597, SET_DRAW_CONTROL_A, SPLIT_MODE, NORMAL_BEGIN_NORMAL_END) |
         NVDEF(NVC597, SET_DRAW_CONTROL_A, INSTANCE_ITERATE_ENABLE, TRUE));
-    M(NVC597_SET_DRAW_CONTROL_B, 1);
-    M(NVC597_DRAW_VERTEX_ARRAY_BEGIN_END_A, first);
-    M(NVC597_DRAW_VERTEX_ARRAY_BEGIN_END_B, count);
+    M(NVC597_SET_DRAW_CONTROL_B, draw->instances);
+    if (draw->index_bytes) {
+        M(NVC597_DRAW_INDEX_BUFFER_BEGIN_END_A, 0);
+        M(NVC597_DRAW_INDEX_BUFFER_BEGIN_END_B, count);
+    } else {
+        M(NVC597_DRAW_VERTEX_ARRAY_BEGIN_END_A, draw->first);
+        M(NVC597_DRAW_VERTEX_ARRAY_BEGIN_END_B, count);
+    }
     if (checkpoint_va && !nvd_pushbuf_emit_gpfifo_sem_release(pb, checkpoint_va, 60, true, true)) return false;
 #undef M
     return true;

@@ -738,12 +738,17 @@ enum { VertexTextures = 128 };
                      afterStages:after beforeStages:before];
 }
 
-- (void)drawPrimitives:(MTLPrimitiveType)type vertexStart:(NSUInteger)start vertexCount:(NSUInteger)count
+- (void)encodeTriangles:(MTLPrimitiveType)type first:(NSUInteger)start count:(NSUInteger)count
+             instances:(NSUInteger)instances baseVertex:(NSInteger)baseVertex baseInstance:(NSUInteger)baseInstance
+           indexBuffer:(id<MTLBuffer>)indices offset:(NSUInteger)offset indexBytes:(NSUInteger)indexBytes
 {
     if (_ended || _invalid) return;
     // No C597 occlusion reports yet. Never complete a draw with stale results.
     if (_visibilityMode != MTLVisibilityResultModeDisabled || !_renderPipeline || (type != MTLPrimitiveTypeTriangle && type != MTLPrimitiveTypeTriangleStrip) ||
-        count > UINT32_MAX || start > UINT32_MAX - count) {
+        count > UINT32_MAX || start > UINT32_MAX - count || !instances || instances > UINT32_MAX ||
+        baseInstance > UINT32_MAX - (instances - 1) || baseVertex < INT32_MIN || baseVertex > INT32_MAX ||
+        (indexBytes && (![indices isKindOfClass:[NVDMTLBuffer class]] || indices.device != _renderCommand.device ||
+            offset % indexBytes || offset > indices.length || count > (indices.length - offset) / indexBytes))) {
         [self rejectDraw]; return;
     }
     nvd_cmd_t cmd = {.type = NVD_CMD_DRAW_TRIANGLES};
@@ -760,15 +765,49 @@ enum { VertexTextures = 128 };
     cmd.u.draw.fragment = _renderPipeline.fragmentShader;
     memcpy(cmd.u.draw.vertex_buffers, _vertexBindings, sizeof(_vertexBindings));
     memcpy(cmd.u.draw.fragment_buffers, _fragmentBindings, sizeof(_fragmentBindings));
-    cmd.u.draw.first_vertex = (uint32_t)start; cmd.u.draw.vertex_count = (uint32_t)count;
+    cmd.u.draw.layout = _renderPipeline.vertexLayout;
+    cmd.u.draw.params = (nvd_draw_params_t){
+        .first = (uint32_t)start, .count = (uint32_t)count, .instances = (uint32_t)instances,
+        .base_vertex = (int32_t)baseVertex, .base_instance = (uint32_t)baseInstance, .index_bytes = (uint32_t)indexBytes,
+    };
+    if (indexBytes) {
+        cmd.u.draw.indices = (nvd_buffer_binding_t){ .buffer = [(NVDMTLBuffer *)indices backendBuffer],
+            .offset = offset, .bound = true };
+        [_renderCommand retainResourceIfNeeded:indices];
+    }
     cmd.u.draw.premultiplied_alpha = _renderPipeline.premultipliedAlpha;
     [_renderCommand retainResourceIfNeeded:_renderPipeline];
     [_renderCommand appendCommand:&cmd];
 }
+- (void)drawPrimitives:(MTLPrimitiveType)type vertexStart:(NSUInteger)start vertexCount:(NSUInteger)count
+{ [self drawPrimitives:type vertexStart:start vertexCount:count instanceCount:1]; }
 - (void)drawPrimitives:(MTLPrimitiveType)type vertexStart:(NSUInteger)start vertexCount:(NSUInteger)count instanceCount:(NSUInteger)instances
-{ if (instances != 1) { [self rejectDraw]; return; } [self drawPrimitives:type vertexStart:start vertexCount:count]; }
+{ [self drawPrimitives:type vertexStart:start vertexCount:count instanceCount:instances baseInstance:0]; }
 - (void)drawPrimitives:(MTLPrimitiveType)type vertexStart:(NSUInteger)start vertexCount:(NSUInteger)count instanceCount:(NSUInteger)instances baseInstance:(NSUInteger)base
-{ if (base) { [self rejectDraw]; return; } [self drawPrimitives:type vertexStart:start vertexCount:count instanceCount:instances]; }
+{
+    [self encodeTriangles:type first:start count:count instances:instances baseVertex:0 baseInstance:base
+              indexBuffer:nil offset:0 indexBytes:0];
+}
+- (void)drawIndexedPrimitives:(MTLPrimitiveType)type indexCount:(NSUInteger)count indexType:(MTLIndexType)indexType
+                indexBuffer:(id<MTLBuffer>)indices indexBufferOffset:(NSUInteger)offset
+{
+    [self drawIndexedPrimitives:type indexCount:count indexType:indexType indexBuffer:indices
+              indexBufferOffset:offset instanceCount:1];
+}
+- (void)drawIndexedPrimitives:(MTLPrimitiveType)type indexCount:(NSUInteger)count indexType:(MTLIndexType)indexType
+                indexBuffer:(id<MTLBuffer>)indices indexBufferOffset:(NSUInteger)offset instanceCount:(NSUInteger)instances
+{
+    [self drawIndexedPrimitives:type indexCount:count indexType:indexType indexBuffer:indices
+              indexBufferOffset:offset instanceCount:instances baseVertex:0 baseInstance:0];
+}
+- (void)drawIndexedPrimitives:(MTLPrimitiveType)type indexCount:(NSUInteger)count indexType:(MTLIndexType)indexType
+                indexBuffer:(id<MTLBuffer>)indices indexBufferOffset:(NSUInteger)offset instanceCount:(NSUInteger)instances
+                 baseVertex:(NSInteger)baseVertex baseInstance:(NSUInteger)baseInstance
+{
+    if (indexType != MTLIndexTypeUInt16 && indexType != MTLIndexTypeUInt32) { [self rejectDraw]; return; }
+    [self encodeTriangles:type first:0 count:count instances:instances baseVertex:baseVertex baseInstance:baseInstance
+              indexBuffer:indices offset:offset indexBytes:indexType == MTLIndexTypeUInt16 ? 2 : 4];
+}
 - (void)endEncoding {
     if (_ended) return;
     _ended = YES;

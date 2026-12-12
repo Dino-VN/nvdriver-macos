@@ -16,6 +16,8 @@ pub(crate) type Result<T> = std::result::Result<T, String>;
 #[derive(Default)]
 pub(crate) struct Bindings {
     pub buffers: u32,
+    pub vertex_attributes: u32,
+    pub float_attributes: u32,
     pub sampled: bool,
     pub shared: u32,
     pub scratch: u32,
@@ -112,6 +114,12 @@ impl<'a, 'id> Emitter<'a, 'id> {
             }
             let slot = a.buffer_index;
             let v = match desc.semantic {
+                A::StageInput if self.b.stage() == Stage::Vertex => graphics::vertex_input(
+                    self.b,
+                    desc,
+                    &mut self.bindings.vertex_attributes,
+                    &mut self.bindings.float_attributes,
+                )?,
                 A::Texture | A::Sampler => {
                     // Keep AIR's 64-bit opaque pointer width until a NIR resource use.
                     let h = lower_texture::handle(desc)?;

@@ -1013,7 +1013,8 @@ mod compiler {
     /// # Safety
     /// C callers must supply live input buffers, an optional NUL-terminated name,
     /// and disjoint writable outputs as documented in nvd_air_compiler.h.
-    /// A non-null header has room for all 32 SPH words.
+    /// A non-null header has room for all 32 SPH words. A non-null attributes
+    /// output holds two u32 masks (all vertex inputs and the float subset).
     #[no_mangle]
     pub unsafe extern "C" fn nvd_air_rust_compile(
         bytes: *const u8,
@@ -1025,6 +1026,7 @@ mod compiler {
         out: *mut CompileResult,
         scratch: *mut u32,
         header: *mut u32,
+        attributes: *mut u32,
         err: *mut c_char,
         err_len: usize,
     ) -> bool {
@@ -1110,6 +1112,10 @@ mod compiler {
                 }
                 if !header.is_null() {
                     ptr::copy_nonoverlapping(info.sph.as_ptr(), header, info.sph.len())
+                }
+                if !attributes.is_null() {
+                    attributes.write(compiled.vertex_attributes);
+                    attributes.add(1).write(compiled.float_attributes);
                 }
                 out.write(result);
             }

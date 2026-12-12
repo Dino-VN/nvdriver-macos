@@ -24,6 +24,39 @@ fn scalar(ty: &AirType) -> Scalar {
     }
 }
 
+// Mesa nak_private.h::nak_attribute_attr_addr maps VERT_ATTRIB_GENERIC0 + i
+// to generic attribute i. C597 fetch delivers 32-bit lanes, even for half/short.
+pub(crate) fn vertex_input<'id>(
+    b: &mut NirBuilder<'id>,
+    arg: &AirArgDesc,
+    attributes: &mut u32,
+    floats: &mut u32,
+) -> Result<NirDef<'id>> {
+    let (bits, c) = shape(&arg.arg.ty)?;
+    if !matches!(bits, 8 | 16 | 32) || arg.array_size != 1 {
+        return Err("unsupported vertex attribute shape".into());
+    }
+    if arg.unused {
+        return Ok(b.imm_raw(bits, &[0; 4][..c as usize]));
+    }
+    let index = location(arg.varying.location)?;
+    let bit = 1u32 << index;
+    if *attributes & bit != 0 {
+        return Err(format!("duplicate vertex attribute {index}"));
+    }
+    *attributes |= bit;
+    let ty = scalar(&arg.arg.ty);
+    if ty == Scalar::Float {
+        *floats |= bit;
+    }
+    let v = b.load_input(Slot::Attribute(index), 0, c, ty);
+    Ok(if bits == 32 {
+        v
+    } else {
+        b.convert(v, ty, ty, bits)
+    })
+}
+
 pub(crate) fn input<'id>(b: &mut NirBuilder<'id>, arg: &AirArgDesc) -> Result<NirDef<'id>> {
     let (bits, c) = shape(&arg.arg.ty)?;
     let ty = scalar(&arg.arg.ty);
@@ -38,9 +71,6 @@ pub(crate) fn input<'id>(b: &mut NirBuilder<'id>, arg: &AirArgDesc) -> Result<Ni
         (Stage::Fragment, A::PrimitiveId) => b.primitive_id(),
         (Stage::Fragment, A::PointCoord) => b.point_coord(),
         (Stage::Fragment, A::FrontFacing) => b.front_face(),
-        (Stage::Vertex, A::StageInput) if bits == 32 => {
-            b.load_input(Slot::Attribute(location(arg.varying.location)?), 0, c, ty)
-        }
         (Stage::Fragment, A::StageInput) if bits == 32 && !arg.interpolation_function => {
             let slot = Slot::Varying(location(arg.varying.location)?);
             if arg.interpolation == Mode::Flat {

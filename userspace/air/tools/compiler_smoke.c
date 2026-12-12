@@ -107,8 +107,21 @@ main(int argc, char **argv)
     check_and_free(&out, 0);
     free(air);
 
-    air = capture(argv[1], "air/texture_fragment", &len);
+    air = capture(argv[1], "air/vertex_fetch", &len);
     nvd_air_graphics_result_t g;
+    uint32_t attrs[2];
+    assert(nvd_air_compile_vertex_sm75(air, len, "vertex_fetch", &g, attrs, err, sizeof(err)));
+    assert(attrs[0] == ((1u << 3) | (1u << 7)) && attrs[1] == attrs[0]);
+    assert(g.header[0]);
+    check_and_free(&g.code, 0);
+    assert(nvd_air_compile_graphics_sm75_with_options(air, len, NULL, 1, &opts, &g, err, sizeof(err)));
+    // Mesa nak_private.h maps generic slots 3 and 7 to 0x80 + 16 * slot.
+    assert(g.code.nak_asm && strstr(g.code.nak_asm, "ald a[0xb0]") && strstr(g.code.nak_asm, "ald a[0xf0]"));
+    check_and_free(&g.code, 0);
+    free(air);
+    puts("PASS: SM75 stage_in float4 and half2 at attributes 3 and 7");
+
+    air = capture(argv[1], "air/texture_fragment", &len);
     assert(nvd_air_compile_graphics_sm75_with_options(air, len, NULL, 2, &opts,
                                                        &g, err, sizeof(err)));
     assert(!g.code.samples_texture_0 && g.code.nak_asm && g.header[0]);

@@ -96,6 +96,8 @@ if [[ "${1:-}" == --test-air ]]; then
    capture="$NVD_BUILD/air-tests/nvd-msl2air"
    bundle="$NVD_BUILD/NVDMetal.bundle/Contents/MacOS/NVDMetal"
    if [[ -x "$capture" && -f "$bundle" ]]; then
+      sandbox-exec -p '(version 1) (allow default) (deny iokit-open)' \
+         "$capture" "$bundle" "$AIR_DIR/tools/vertex_smoke.metal" vertex_fetch "$AIR_BUILD/vertex_fetch.air"
       for shader in texture_compute texture_fragment; do
          sandbox-exec -p '(version 1) (allow default) (deny iokit-open)' \
             "$capture" "$bundle" "$AIR_DIR/tools/texture_smoke.metal" \

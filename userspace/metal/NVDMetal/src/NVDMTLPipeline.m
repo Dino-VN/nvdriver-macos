@@ -5,6 +5,7 @@
 
 #import "NVDMTLPrivate.h"
 #include "nvd_air.h"
+#include "nvd_pushbuf.h"
 
 #pragma mark - NVDMTLFunction
 
@@ -251,17 +252,76 @@ static BOOL stencilLeavesColorOnlyPass(MTLStencilDescriptor *stencil)
 - (NSString *)label { return _label; }
 @end
 
+// Metal.framework/Headers/MTLVertexDescriptor.h. Normalized components
+// reach the shader as floats. Integer formats preserve their integer bits.
+static nvd_vertex_format_t vertexFormat(MTLVertexFormat format)
+{
+#define VECTOR(name, suffix, width, kind) \
+    case MTLVertexFormat##name##suffix: return (nvd_vertex_format_t){width, 1, kind, false}; \
+    case MTLVertexFormat##name##2##suffix: return (nvd_vertex_format_t){width, 2, kind, false}; \
+    case MTLVertexFormat##name##3##suffix: return (nvd_vertex_format_t){width, 3, kind, false}; \
+    case MTLVertexFormat##name##4##suffix: return (nvd_vertex_format_t){width, 4, kind, false}
+    switch (format) {
+        VECTOR(Float, , 32, NVD_VERTEX_FLOAT);
+        VECTOR(Half, , 16, NVD_VERTEX_FLOAT);
+        VECTOR(Int, , 32, NVD_VERTEX_SINT);
+        VECTOR(UInt, , 32, NVD_VERTEX_UINT);
+        VECTOR(Short, , 16, NVD_VERTEX_SINT);
+        VECTOR(UShort, , 16, NVD_VERTEX_UINT);
+        VECTOR(Char, , 8, NVD_VERTEX_SINT);
+        VECTOR(UChar, , 8, NVD_VERTEX_UINT);
+        VECTOR(Short, Normalized, 16, NVD_VERTEX_SNORM);
+        VECTOR(UShort, Normalized, 16, NVD_VERTEX_UNORM);
+        VECTOR(Char, Normalized, 8, NVD_VERTEX_SNORM);
+        VECTOR(UChar, Normalized, 8, NVD_VERTEX_UNORM);
+        case MTLVertexFormatUChar4Normalized_BGRA: return (nvd_vertex_format_t){8, 4, NVD_VERTEX_UNORM, true};
+        case MTLVertexFormatInt1010102Normalized: return (nvd_vertex_format_t){10, 4, NVD_VERTEX_SNORM, false};
+        case MTLVertexFormatUInt1010102Normalized: return (nvd_vertex_format_t){10, 4, NVD_VERTEX_UNORM, false};
+        default: return (nvd_vertex_format_t){0};
+    }
+#undef VECTOR
+}
+
+static NSString *vertexLayout(MTLVertexDescriptor *descriptor, const nvd_shader_info_t *info,
+                              nvd_vertex_layout_t *layout)
+{
+    for (unsigned i = 0; i < NVD_MAX_BUFFER_BINDINGS; i++) {
+        MTLVertexAttributeDescriptor *a = descriptor.attributes[i];
+        if (a.format == MTLVertexFormatInvalid) continue;
+        nvd_vertex_format_t fmt = vertexFormat(a.format);
+        if (!fmt.bits || a.bufferIndex >= NVD_MAX_BUFFER_BINDINGS)
+            return [NSString stringWithFormat:@"Invalid vertex format or buffer index for attribute %u", i];
+        if (!(info->vertex_attributes & (1u << i))) continue;
+        bool floating = fmt.type != NVD_VERTEX_UINT && fmt.type != NVD_VERTEX_SINT;
+        if (floating != !!(info->float_attributes & (1u << i)))
+            return [NSString stringWithFormat:@"Vertex format does not match attribute %u", i];
+        MTLVertexBufferLayoutDescriptor *s = descriptor.layouts[a.bufferIndex];
+        BOOL instanced = s.stepFunction == MTLVertexStepFunctionPerInstance;
+        BOOL constant = s.stepFunction == MTLVertexStepFunctionConstant;
+        if ((!constant && (!s.stride || (instanced ? (!s.stepRate || s.stepRate > UINT32_MAX) :
+                (s.stepFunction != MTLVertexStepFunctionPerVertex || s.stepRate != 1)))) ||
+            !nvd_vertex_attribute(layout, i, (unsigned)a.bufferIndex, a.offset, constant ? 0 : s.stride,
+                                  instanced, instanced ? (uint32_t)s.stepRate : 1, fmt))
+            return [NSString stringWithFormat:@"Invalid vertex layout for attribute %u", i];
+    }
+    if (info->vertex_attributes != layout->attribute_mask)
+        return @"Vertex descriptor is missing required stage_in attributes";
+    return nil;
+}
+
 @implementation NVDMTLRenderPipelineState {
     NVDMTLDevice *_device;
     NSString *_label;
     nvd_shader_t *_vertexShader, *_fragmentShader;
     MTLPixelFormat _pixelFormat;
     BOOL _premultipliedAlpha;
+    nvd_vertex_layout_t _vertexLayout;
 }
 @synthesize vertexShader = _vertexShader;
 @synthesize fragmentShader = _fragmentShader;
 @synthesize pixelFormat = _pixelFormat;
 @synthesize premultipliedAlpha = _premultipliedAlpha;
+@synthesize vertexLayout = _vertexLayout;
 
 - (nullable instancetype)initWithDevice:(NVDMTLDevice *)device descriptor:(MTLRenderPipelineDescriptor *)d
                                   error:(NSError *__autoreleasing _Nullable *)error
@@ -291,8 +351,6 @@ static BOOL stencilLeavesColorOnlyPass(MTLStencilDescriptor *stencil)
         failure = @"The supported blend equation is premultiplied source-over";
     for (unsigned i = 1; !failure && i < 8; i++)
         if (d.colorAttachments[i].pixelFormat != MTLPixelFormatInvalid) failure = @"Multiple render targets are unsupported";
-    for (unsigned i = 0; !failure && i < 31; i++)
-        if (d.vertexDescriptor.attributes[i].format != MTLVertexFormatInvalid) failure = @"Use vertex_id with buffer inputs; stage_in vertex formats are unsupported";
     if (!failure) {
         _label = [d.label copy]; _pixelFormat = d.colorAttachments[0].pixelFormat;
         _premultipliedAlpha = color.blendingEnabled;
@@ -305,7 +363,11 @@ static BOOL stencilLeavesColorOnlyPass(MTLStencilDescriptor *stencil)
             nvd_shader_info_t info = {0}; char message[512] = {0};
             nvd_shader_t *shader = device.backend->ops->shader_compile(device.backend, &req, &info, message, sizeof(message));
             if (!shader) { failure = @(message[0] ? message : "Graphics compilation failed"); break; }
-            if (stage == 1) _vertexShader = shader; else _fragmentShader = shader;
+            if (stage == 1) {
+                _vertexShader = shader;
+                failure = vertexLayout(d.vertexDescriptor, &info, &_vertexLayout);
+                if (failure) break;
+            } else _fragmentShader = shader;
         }
     }
     if (failure) {

@@ -163,6 +163,7 @@ NS_ASSUME_NONNULL_BEGIN
 @property (nonatomic, readonly) nvd_shader_t *fragmentShader;
 @property (nonatomic, readonly) MTLPixelFormat pixelFormat;
 @property (nonatomic, readonly) BOOL premultipliedAlpha;
+@property (nonatomic, readonly) nvd_vertex_layout_t vertexLayout;
 - (nullable instancetype)initWithDevice:(NVDMTLDevice *)device descriptor:(MTLRenderPipelineDescriptor *)descriptor
                                   error:(NSError *__autoreleasing _Nullable *)error;
 @end

@@ -22,6 +22,7 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include "nvd_metal_backend.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -198,13 +199,36 @@ bool nvd_pushbuf_emit_3d_clear(nvd_pushbuf_t *pb, uint64_t color_gpu_va,
 /* Optional checkpoint VA uses host WFI releases: 10=target/clear complete,
  * 50=shader/raster state complete, 60=draw complete. Zero disables checkpoints. */
 struct nvd_sampler_desc;
-struct nvd_render_state;
+
+typedef enum nvd_vertex_type {
+    NVD_VERTEX_FLOAT, NVD_VERTEX_UINT, NVD_VERTEX_SINT, NVD_VERTEX_UNORM, NVD_VERTEX_SNORM,
+} nvd_vertex_type_t;
+
+typedef struct nvd_vertex_format {
+    unsigned bits, lanes;
+    nvd_vertex_type_t type;
+    bool swap_rb;
+} nvd_vertex_format_t;
+
+bool nvd_vertex_attribute(nvd_vertex_layout_t *layout, unsigned index, unsigned stream,
+    uint64_t offset, uint64_t stride, bool per_instance, uint32_t divisor, nvd_vertex_format_t format);
+
+typedef struct nvd_fetch_range {
+    uint64_t address, size;
+} nvd_fetch_range_t;
+
+typedef struct nvd_vertex_fetch {
+    const nvd_vertex_layout_t *layout;
+    nvd_fetch_range_t streams[NVD_MAX_BUFFER_BINDINGS], indices;
+    uint64_t zero_page;
+} nvd_vertex_fetch_t;
 bool nvd_pushbuf_emit_3d_barrier(nvd_pushbuf_t *pb);
 bool nvd_encode_sampler(const struct nvd_sampler_desc *sampler, uint32_t words[8]);
 bool nvd_pushbuf_emit_3d_draw(nvd_pushbuf_t *pb, uint64_t va, uint32_t width, uint32_t height,
     uint32_t pitch, bool bgra, uint64_t vertex_header, uint64_t fragment_header,
     uint32_t vertex_gprs, uint32_t fragment_gprs, uint64_t vertex_cb0, uint64_t fragment_cb0,
-    uint32_t first_vertex, uint32_t vertex_count, bool triangle_strip, bool premultiplied_alpha, uint64_t checkpoint_va,
+    const nvd_draw_params_t *draw, const nvd_vertex_fetch_t *fetch,
+    bool triangle_strip, bool premultiplied_alpha, uint64_t checkpoint_va,
     const nvd_sample_pools_t *pools,
     const struct nvd_render_state *state);
 

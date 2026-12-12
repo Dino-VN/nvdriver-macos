@@ -7,6 +7,7 @@
 #include "nvd_xnu_hal.h"
 
 #include <IOKit/IOLib.h>
+#include <IOKit/IOPlatformExpert.h>
 #include <kern/clock.h>
 #include <libkern/c++/OSArray.h>
 #include <libkern/c++/OSData.h>
@@ -254,13 +255,36 @@ void NVDCore::bootFirmware(thread_call_param_t owner, thread_call_param_t) {
     if (!stopping && self->fPciDevice->open(self)) {
         void *session = nullptr;
         self->fPciOpen = true;
+        const bool enableDisplay = displayEnabled();
+#ifdef NVD_EARLY_FIRMWARE
+        // OSData::withBytesNoCopy preserves the embedded pointer. A manual
+        // upload (including fallback after allocation failure) owns a copy.
+        // XNU IOPlatformExpert.cpp:setConsoleInfo -> i386/pe_init.c and
+        // video_console.c:gc_pause. Pause text and progress while GSP changes
+        // BAR1. ReleaseScreen would instead relinquish console ownership.
+        auto *platform = self->getPlatform();
+        const bool embedded = firmware->getBytesNoCopy() == nvd_early_firmware;
+        const bool paused = embedded && enableDisplay && level == 9 && platform &&
+            platform->setConsoleInfo(nullptr, kPEDisableScreen) == kIOReturnSuccess;
+#endif
         // IOLog can write to the GOP console. Defer the normal level 9
         // message until display startup has validated BAR1 or rolled back.
         nvd_rust_bringup(self->fPciDevice, level, firmware->getBytesNoCopy(),
                          firmware->getLength(), &session);
+        const bool displayReady = session && enableDisplay && nvd_rust_start_display(session);
+#ifdef NVD_EARLY_FIRMWARE
+        // Balance the pause even on firmware failure or BAR1 rollback.
+        if (paused) {
+            const auto status = platform->setConsoleInfo(nullptr, kPEEnableScreen);
+            if (status != kIOReturnSuccess) {
+                IOLog("NVDCore: console resume failed (%#x)\n", status);
+            }
+        }
+        if (embedded) {
+            self->setProperty("NVDBootConsolePauseAccepted", paused ? kOSBooleanTrue : kOSBooleanFalse);
+        }
+#endif
         if (session) {
-            const bool enableDisplay = displayEnabled();
-            const bool displayReady = enableDisplay && nvd_rust_start_display(session);
             IOLog("NVDCore: TU106 GSP ready level=%u (%u bytes), display=%s\n",
                   level, firmware->getLength(),
                   !enableDisplay ? "disabled" : (displayReady ? "ready" : "unavailable"));

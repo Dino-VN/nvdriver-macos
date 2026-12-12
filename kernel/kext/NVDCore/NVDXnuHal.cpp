@@ -325,7 +325,21 @@ static void *mapBarRange(void *pci, uint8_t bar, uint64_t offset, uint64_t lengt
     if (!subrange) {
         return nullptr;
     }
-    return subrange->map(options);
+    auto *map = subrange->map(options);
+    subrange->release();
+    // IOMemoryDescriptor.h: check the actual IOMemoryMap segment, including
+    // the subrange offset, before allowing the first volatile probe access.
+    if (map) {
+        IOByteCount contiguous = 0;
+        const uint64_t base = memory->getPhysicalAddress();
+        if (!base || offset > UINT64_MAX - base || map->getLength() != length ||
+            map->getPhysicalSegment(0, &contiguous, kIOMemoryMapperNone) != base + offset ||
+            contiguous < length) {
+            map->release();
+            return nullptr;
+        }
+    }
+    return map;
 }
 
 void *nvd_xnu_bar_map_range(void *pci, uint8_t bar, uint64_t offset, uint64_t length) {

@@ -51,6 +51,7 @@ static uint64_t nvdTransferRate(io_service_t accelerator)
 
 @implementation NVDMTLDevice {
     nvd_backend_t *_backend;
+    NVDMTLSubmissionChannel *_submissionChannel;
     BOOL _ownsBackend;
     nvd_device_info_t _info;
     io_service_t _acceleratorPort;
@@ -162,6 +163,7 @@ static uint64_t nvdTransferRate(io_service_t accelerator)
 
 - (void)dealloc
 {
+    _submissionChannel = nil;
     if (_backend && _ownsBackend && _backend->ops && _backend->ops->destroy) {
         _backend->ops->destroy(_backend);
     }
@@ -373,6 +375,26 @@ static uint64_t nvdTransferRate(io_service_t accelerator)
 - (BOOL)supportsCounterSampling:(MTLCounterSamplingPoint)samplingPoint { (void)samplingPoint; return NO; }
 
 #pragma mark - Command Queues
+
+// rmapi_submit in nvd_rmapi_backend.c already serializes work through fence
+// completion. Reuse its TSG, ring and GR context across logical queues, even
+// between bursts of short-lived queues (docs/M5G-GR-CHANNEL.md).
+- (nullable NVDMTLSubmissionChannel *)acquireSubmissionChannel
+{
+    @synchronized (self) {
+        if (!_submissionChannel)
+            _submissionChannel = [[NVDMTLSubmissionChannel alloc] initWithBackend:_backend];
+        return _submissionChannel;
+    }
+}
+
+- (void)retireSubmissionChannel:(NVDMTLSubmissionChannel *)channel
+{
+    @synchronized (self) {
+        if (_submissionChannel == channel)
+            _submissionChannel = nil;
+    }
+}
 
 - (nullable id<MTLCommandQueue>)newCommandQueue
 {

@@ -5,22 +5,48 @@
 
 #import "NVDMTLPrivate.h"
 #import <IOSurface/IOSurface.h>
+#import <os/log.h>
 #include "nvd_rmapi_backend.h"
 
 #include <stdlib.h>
 #include <stdatomic.h>
 #include <string.h>
 
+@implementation NVDMTLSubmissionChannel {
+    nvd_backend_t *_backend;
+}
+
+- (nullable instancetype)initWithBackend:(nvd_backend_t *)backend
+{
+    self = [super init];
+    if (!self) return nil;
+    _backend = backend;
+    // Use the backend default. Each _MTLCommandQueue keeps its own limit.
+    _backendQueue = backend->ops->queue_create(backend, 0);
+    if (!_backendQueue) {
+        os_log_error(OS_LOG_DEFAULT, "NVDMetal: channel creation failed: %{public}s",
+                     nvd_rmapi_backend_last_error());
+        return nil;
+    }
+    return self;
+}
+
+- (void)dealloc
+{
+    if (_backendQueue)
+        _backend->ops->queue_destroy(_backend, _backendQueue);
+}
+@end
+
 #pragma mark - NVDMTLCommandQueue
 
 @implementation NVDMTLCommandQueue {
     NVDMTLDevice *_nvdDevice;
-    nvd_queue_t *_backendQueue;
+    NVDMTLSubmissionChannel *_channel;
     dispatch_queue_t _completionQueue;
 }
 
 @synthesize nvdDevice = _nvdDevice;
-@synthesize backendQueue = _backendQueue;
 
 - (nullable instancetype)initWithNVDDevice:(NVDMTLDevice *)device
                      maxCommandBufferCount:(NSUInteger)maxCount
@@ -32,24 +58,30 @@
         return nil;
 
     _nvdDevice = device;
-    nvd_backend_t *backend = device.backend;
-    _backendQueue = backend->ops->queue_create(backend, (uint32_t)(maxCount ? maxCount : 64));
-    if (!_backendQueue)
+    _channel = [device acquireSubmissionChannel];
+    if (!_channel)
         return nil;
     return self;
 }
 
 - (void)dealloc
 {
-    if (_backendQueue && _nvdDevice && _nvdDevice.backend) {
-        _nvdDevice.backend->ops->queue_destroy(_nvdDevice.backend, _backendQueue);
-    }
-    _backendQueue = NULL;
+    // Drop a retired channel while the device still owns its backend.
+    _channel = nil;
 }
 
 - (id<MTLDevice>)device
 {
     return _nvdDevice;
+}
+
+- (int)submitCommands:(const nvd_cmd_t *)commands count:(size_t)count
+{
+    nvd_backend_t *backend = _nvdDevice.backend;
+    int rc = backend->ops->submit(backend, _channel.backendQueue, commands, count);
+    if (rc == NVD_RMAPI_ERROR_TIMEOUT || rc == NVD_RMAPI_ERROR_QUEUE_FAILED)
+        [_nvdDevice retireSubmissionChannel:_channel];
+    return rc;
 }
 
 // MTLIOAccelCommandQueue SPI on 25G342: v24@0:8@16. SkyLight sets a
@@ -406,7 +438,6 @@
 
     [self dispatchHandlers:_scheduledHandlers];
 
-    nvd_backend_t *backend = _nvdQueue.nvdDevice.backend;
     int rc = NVD_RMAPI_ERROR_INVALID_COMMAND;
     BOOL loadFailed = NO;
     BOOL storeFailed = NO;
@@ -447,7 +478,7 @@
                 }
             }
             if (!loadFailed)
-                rc = backend->ops->submit(backend, _nvdQueue.backendQueue, _cmds, _cmdCount);
+                rc = [_nvdQueue submitCommands:_cmds count:_cmdCount];
             for (NVDMTLTexture *source in locked.reverseObjectEnumerator) {
                 if (IOSurfaceUnlock(source.iosurface, kIOSurfaceLockReadOnly, NULL) != KERN_SUCCESS)
                     unlockFailed = YES;

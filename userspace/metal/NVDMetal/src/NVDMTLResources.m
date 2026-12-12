@@ -118,6 +118,10 @@ nvdBytesPerPixel(MTLPixelFormat fmt)
     }
 }
 
+// Annotation metadata belongs to the Metal object, even for aliased storage.
+@implementation NVDMTLResource
+@end
+
 #pragma mark - NVDMTLBuffer
 
 @implementation NVDMTLBuffer {

@@ -87,6 +87,10 @@ typedef bool (*fn_rmapi_stall_t)(nvd_backend_t *);
 - (void)setCompletionQueue:(nullable dispatch_queue_t)queue;
 @end
 
+@protocol NVDResourceAnnotationSPI <MTLResource>
+@property (atomic) pid_t responsibleProcess;
+@end
+
 // VFX 203.100.3 uses the result of MTLCopyDeviceForRegistryID as a weak
 // key. Exercise the final device lookup without registering a live service.
 static int test_device_wrapper(id<NVDTestDeviceIntrospect> device)
@@ -300,6 +304,18 @@ static int test_compositor_spi(Class deviceClass, id<MTLDevice> foreignDevice)
     dispatch_queue_t callbacks = dispatch_queue_create("org.nvdriver.test.compositor-completion", DISPATCH_QUEUE_SERIAL);
     dispatch_queue_set_specific(callbacks, &queueKey, &queueKey, NULL);
     [queue setCompletionQueue:callbacks];
+    id<MTLCommandQueue> peer = [device newCommandQueueWithMaxCommandBufferCount:2];
+    queue.label = @"SkyLight";
+    peer.label = @"RenderBox";
+    CHECK(peer && peer != queue && [queue.label isEqual:@"SkyLight"] && [peer.label isEqual:@"RenderBox"],
+          "logical command queues shared their identity or label");
+    __block BOOL peerCompleted = NO;
+    id<MTLCommandBuffer> peerCommand = [peer commandBuffer];
+    [peerCommand addCompletedHandler:^(id<MTLCommandBuffer> buffer) {
+        peerCompleted = buffer.commandQueue == peer && !dispatch_get_specific(&queueKey);
+    }];
+    [peerCommand commit];
+    CHECK(peerCompleted, "peer inherited another queue's completion dispatch queue");
     dispatch_semaphore_t finished = dispatch_semaphore_create(0);
     __block unsigned callbackStage = 0;
     id<MTLCommandBuffer> command = [queue commandBuffer];
@@ -351,6 +367,29 @@ static int test_compositor_spi(Class deviceClass, id<MTLDevice> foreignDevice)
     textureDescriptor.usage = MTLTextureUsageRenderTarget;
     id<MTLTexture> target = [backing newTextureWithDescriptor:textureDescriptor offset:0 bytesPerRow:128];
     CHECK(target && backing.contents, "compositor color target creation failed");
+    Protocol *resourceSPI = objc_getProtocol("MTLResourceSPI");
+    SEL selectors[] = { @selector(setResponsibleProcess:), @selector(responsibleProcess), @selector(setLabel:) };
+    for (id resource in @[backing, target]) {
+        for (unsigned i = 0; i < sizeof(selectors) / sizeof(selectors[0]); ++i) {
+            SEL sel = selectors[i];
+            Method method = class_getInstanceMethod([resource class], sel);
+            const char *types = protocol_getMethodDescription(resourceSPI, sel, YES, YES).types;
+            CHECK(method && types && !strcmp(method_getTypeEncoding(method), types),
+                  "resource SPI ABI mismatch for %s", sel_getName(sel));
+        }
+    }
+    id<NVDResourceAnnotationSPI> bufferSPI = (id)backing, textureSPI = (id)target;
+    bufferSPI.responsibleProcess = 17;
+    bufferSPI.label = @"backing";
+    textureSPI.responsibleProcess = 1234;
+    textureSPI.label = @"surface";
+    CHECK(bufferSPI.responsibleProcess == 17 && textureSPI.responsibleProcess == 1234 &&
+          [bufferSPI.label isEqual:@"backing"] && [textureSPI.label isEqual:@"surface"],
+          "SkyLight annotations lost or shared between aliased resources");
+    textureSPI.responsibleProcess = 0;
+    CHECK(textureSPI.responsibleProcess == 0 && bufferSPI.responsibleProcess == 17,
+          "resetting texture PID affected backing storage");
+    printf("  PASS: SkyLight resource SPI ABI, independent buffer and texture annotations\n");
     memset(backing.contents, 0xa5, backing.length);
     MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
     pass.colorAttachments[0].texture = target;
@@ -992,16 +1031,52 @@ test_turing_rmapi_command_stream(void *handle, Class nvdDeviceClass)
     fn_rm_stats(rmBackend, &rstats);
     CHECK(rstats.submissions == 2, "duplicate commit resubmitted GPU commands");
 
-    /* A failed schedule/token handshake never publishes a queue init packet. */
+    /* Inject before the first logical queue on a separate device. A failed
+     * schedule/token handshake must publish neither a channel nor a doorbell. */
+    id<MTLDevice, NVDTestDeviceIntrospect> other = [(id)nvdDeviceClass newOfflineRmapiDevice];
+    CHECK(other && other.backend != rmBackend, "expected a separate mock device");
     for (unsigned fault = 0; fault < 2; fault++) {
-        CHECK(failControl(rmBackend, fault == 0 ? 0xa06c0101U : 0xc36f0108U, 0x56),
+        CHECK(failControl(other.backend, fault == 0 ? 0xa06c0101U : 0xc36f0108U, 0x56),
               "failed to inject queue setup failure");
-        id<MTLCommandQueue> rejected = [rmDevice newCommandQueue];
+        id<MTLCommandQueue> rejected = [other newCommandQueue];
         CHECK(rejected == nil, "queue setup ignored RM control failure");
-        fn_rm_stats(rmBackend, &rstats);
-        CHECK(rstats.queues_created == 1 && rstats.doorbell_writes == 3,
+        fn_rm_stats(other.backend, &rstats);
+        CHECK(rstats.queues_created == 0 && rstats.doorbell_writes == 0,
               "failed queue setup published a doorbell");
     }
+    // Race the first successful acquisition. Each worker owns a different
+    // Metal queue, but only one channel initialization may reach the backend.
+    dispatch_apply(8, dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^(size_t i) {
+        (void)i;
+        @autoreleasepool {
+            id<MTLCommandQueue> logical = [other newCommandQueue];
+            [[logical commandBuffer] commit];
+        }
+    });
+    fn_rm_stats(other.backend, &rstats);
+    CHECK(rstats.queues_created == 1 && rstats.completed_submissions == 8,
+          "concurrent first use lost work or created duplicate channels");
+    MTLCommandQueueDescriptor *queueDesc = [MTLCommandQueueDescriptor new];
+    queueDesc.maxCommandBufferCount = 3;
+    for (unsigned i = 0; i < 32; ++i) {
+        __weak id retired;
+        @autoreleasepool {
+            id<MTLCommandQueue> logical = i % 3 == 0 ? [other newCommandQueue] :
+                i % 3 == 1 ? [other newCommandQueueWithDescriptor:queueDesc] :
+                             [other newCommandQueueWithMaxCommandBufferCount:2];
+            retired = logical;
+            id<MTLCommandBuffer> cmd = [logical commandBuffer];
+            [cmd commit];
+            CHECK(cmd && cmd.commandQueue == logical && cmd.status == MTLCommandBufferStatusCompleted,
+                  "logical queue %u failed", i);
+        }
+        CHECK(!retired, "device retained logical queue %u", i);
+    }
+    fn_rm_stats(other.backend, &rstats);
+    CHECK(rstats.queues_created == 1 && rstats.doorbell_writes == 41 &&
+          rstats.last_fence == 40 && rstats.completed_submissions == 40,
+          "logical queues did not reuse one device channel");
+    printf("  PASS: 8 concurrent and 32 sequential queues, three constructors, one channel after setup retries\n");
 
     /* An overflowing range in the second command rejects the whole batch. */
     const uint8_t before = ((uint8_t *)buf2.contents)[0];
@@ -1061,6 +1136,8 @@ test_turing_rmapi_command_stream(void *handle, Class nvdDeviceClass)
           "ring wrap lost completion accounting");
 
     /* Run the real bounded fence wait against a mock that never completes. */
+    id<MTLCommandQueue> stalePeer = [rmDevice newCommandQueue];
+    CHECK(stalePeer && stalePeer != queue, "missing peer for timeout regression");
     CHECK(stall(rmBackend), "failed to inject a stalled GPU submission");
     __block unsigned completed = 0;
     id<MTLCommandBuffer> timedOut = [queue commandBuffer];
@@ -1083,6 +1160,22 @@ test_turing_rmapi_command_stream(void *handle, Class nvdDeviceClass)
     CHECK(afterTimeout.status == MTLCommandBufferStatusError, "failed queue accepted new work");
     fn_rm_stats(rmBackend, &rstats);
     CHECK(rstats.doorbell_writes == doorbells, "failed queue rang a new doorbell");
+    id<MTLCommandQueue> replacement = [rmDevice newCommandQueue];
+    CHECK(replacement, "failed to replace a retired channel");
+    id<MTLCommandBuffer> stale = [stalePeer commandBuffer];
+    [stale commit];
+    CHECK(stale.status == MTLCommandBufferStatusError, "old peer submitted to a replacement channel");
+    id<MTLCommandQueue> freshPeer = [rmDevice newCommandQueue];
+    CHECK(freshPeer, "replacement channel unavailable after stale submission");
+    for (id<MTLCommandQueue> fresh in @[replacement, freshPeer]) {
+        id<MTLCommandBuffer> work = [fresh commandBuffer];
+        [work commit];
+        CHECK(work.status == MTLCommandBufferStatusCompleted, "replacement queue failed");
+    }
+    fn_rm_stats(rmBackend, &rstats);
+    CHECK(rstats.queues_created == 2 && rstats.doorbell_writes == doorbells + 3 &&
+          rstats.last_fence == 2, "stale peer disturbed the replacement channel");
+    printf("  PASS: timeout retires shared channel, stale queues cannot evict replacement\n");
     printf("  queue regressions: token failures, rejected ranges, 1100 submissions across ring wrap, timeout and stopped queue passed\n");
 
     printf("  sub0 pushbuf: %zu dwords @ GPU VA 0x%llx (gp_entry=0x%016llx)\n",

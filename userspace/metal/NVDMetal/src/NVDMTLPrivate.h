@@ -80,8 +80,18 @@ NS_ASSUME_NONNULL_BEGIN
 @property (nonatomic) NSRange span;
 @end
 
+// The device owns the backend. Its queues retain both the device and the
+// channel, so retiring a channel cannot invalidate an in-flight submission.
+@interface NVDMTLSubmissionChannel : NSObject
+@property (nonatomic, readonly) nvd_queue_t *backendQueue;
+- (nullable instancetype)initWithBackend:(nvd_backend_t *)backend;
+@end
+
 @interface NVDMTLDevice : _MTLDevice <MTLDevice>
 @property (nonatomic, readonly) nvd_backend_t *backend;
+// Keep this reference out of autorelease pools that may outlive the backend.
+- (nullable NVDMTLSubmissionChannel *)acquireSubmissionChannel NS_RETURNS_RETAINED;
+- (void)retireSubmissionChannel:(NVDMTLSubmissionChannel *)channel;
 
 /* Standard Metal.framework entry point (docs/METAL-PLUGIN-ABI.md §1.1). */
 - (nullable instancetype)initWithAcceleratorPort:(io_service_t)port;
@@ -107,7 +117,7 @@ NS_ASSUME_NONNULL_BEGIN
 
 @interface NVDMTLCommandQueue : _MTLCommandQueue <MTLCommandQueue>
 @property (nonatomic, readonly, strong) NVDMTLDevice *nvdDevice;
-@property (nonatomic, readonly) nvd_queue_t *backendQueue;
+- (int)submitCommands:(const nvd_cmd_t * _Nullable)commands count:(size_t)count;
 - (void)setCompletionQueue:(nullable dispatch_queue_t)queue;
 - (nullable dispatch_queue_t)nvdCompletionQueue;
 - (nullable instancetype)initWithNVDDevice:(NVDMTLDevice *)device
@@ -162,7 +172,13 @@ NS_ASSUME_NONNULL_BEGIN
 - (nullable instancetype)initWithDevice:(NVDMTLDevice *)device descriptor:(MTLSamplerDescriptor *)descriptor;
 @end
 
-@interface NVDMTLBuffer : _MTLResource <MTLBuffer>
+// SkyLight MetalBacking::ApplyAnnotationData on 25G342 sets this PID before
+// the inherited label. MTLResourceSPI encodings are v20@0:8i16 and i16@0:8.
+@interface NVDMTLResource : _MTLResource
+@property (atomic) pid_t responsibleProcess;
+@end
+
+@interface NVDMTLBuffer : NVDMTLResource <MTLBuffer>
 @property (nonatomic, readonly) nvd_buffer_t *backendBuffer;
 @property (nonatomic, readonly, nullable) IOSurfaceRef importedSurface;
 - (nullable instancetype)initWithNVDDevice:(NVDMTLDevice *)device importingSurface:(IOSurfaceRef)surface;
@@ -176,7 +192,7 @@ NS_ASSUME_NONNULL_BEGIN
                                range:(NVDHeapRange *)range;
 @end
 
-@interface NVDMTLTexture : _MTLResource <MTLTexture>
+@interface NVDMTLTexture : NVDMTLResource <MTLTexture>
 - (nullable instancetype)initWithHeapBuffer:(NVDMTLBuffer *)buffer
                                 descriptor:(MTLTextureDescriptor *)descriptor
                                bytesPerRow:(NSUInteger)pitch;

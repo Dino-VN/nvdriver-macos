@@ -143,6 +143,7 @@ const DISPLAY_LAST_DATA: u32 = 2;
 const DISPLAY_WRAP_PUT: u32 = RING_PUT_LIMIT - 4;
 const HOST_PHYSICAL_DELTA: u64 = 0x40_0000;
 const MOCK_BAR1_ROOT: u64 = FB_BYTES - (16 << 20);
+const MOCK_VF_BIND_STATUS: u32 = 0xb8_0f50;
 const MOCK_VF_MMU_PDB: u32 = 0xb8_30a0;
 const MOCK_VF_MMU_UPPER_PDB: u32 = 0xb8_30a4;
 const MOCK_VF_MMU_INVALIDATE: u32 = 0xb8_30b0;
@@ -165,6 +166,7 @@ struct DisplayMock {
     stall_deallocation: bool,
     corrupt_instance_write: bool,
     fail_bar1_check: bool,
+    bind_samples: std::collections::VecDeque<u32>,
 }
 
 impl DisplayMock {
@@ -703,6 +705,15 @@ impl RegisterIo for MockIo {
     fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
         let hw = self.0.borrow();
         assert!(hw.mapped);
+        if offset == MOCK_VF_BIND_STATUS {
+            assert!(!hw.tlb_invalidations.is_empty());
+            drop(hw);
+            let mut hw = self.0.borrow_mut();
+            if let Some(sample) = hw.display.as_mut().unwrap().bind_samples.pop_front() {
+                hw.registers.insert(offset, sample);
+            }
+            return Ok(hw.register(offset));
+        }
         if (PROM..PROM + 0x10_0000).contains(&offset) {
             assert_eq!(hw.rom_shadow & 1, 0);
             return Ok(rd32(&hw.rom, (offset - PROM) as usize).unwrap_or(u32::MAX));
@@ -1006,6 +1017,7 @@ impl PciIo for MockIo {
         let mut hw = self.0.borrow_mut();
         assert_ne!(hw.command & PCI_MEMORY, 0);
         hw.bar1_mapped = true;
+        assert_eq!(hw.register(MOCK_VF_BIND_STATUS) & 3, 0);
         hw.bar1_window_offset = offset;
         Ok(())
     }
@@ -1022,7 +1034,8 @@ impl PciIo for MockIo {
             .as_ref()
             .is_some_and(|display| display.fail_bar1_check)
         {
-            return Ok(0xbad0_ac40);
+            // TU106 early-firmware trace, 22:46:13. Each retry invalidates once.
+            return Ok([0xbad0_acd7, 0xbad0_ac2c, 0xbad0_ac36][hw.tlb_invalidations.len() - 1]);
         }
         Ok(hw
             .translate_bar1(hw.bar1_window_offset + offset)
@@ -1623,6 +1636,47 @@ fn stage2_bar1_identity_maps_vram_and_adopts_live_boot_desktop() {
 }
 
 #[test]
+fn stage2_bar1_waits_for_pending_and_outstanding_but_ignores_bar2() {
+    let (mut gsp, shared) = mock_display(false);
+    shared.borrow_mut().display.as_mut().unwrap().bind_samples = [1, 2, 0xc].into();
+    let mut display = DisplaySession::new();
+    display.start(&mut gsp).unwrap();
+    let hw = shared.borrow();
+    assert_eq!(hw.register(MOCK_VF_BIND_STATUS), 0xc);
+    assert_eq!(hw.tlb_invalidations, [(MOCK_BAR1_ROOT, 0x8000_00c5)]);
+    let text = core::str::from_utf8(display.diagnostics()).unwrap();
+    assert!(text.contains("BAR1 bind first=Some(1) last=Some(c) result=Ok(())"));
+    assert!(text.contains("check=0x6a102b1a/0x51de0ba1"));
+}
+
+#[test]
+fn stage2_bar1_bind_failure_rolls_back_without_mapping_or_publishing() {
+    for (status, expected) in [
+        (1, NvStatus::TIMEOUT),
+        (2, NvStatus::TIMEOUT),
+        (0xbad0_acd7, NvStatus::INVALID_STATE),
+        (u32::MAX, NvStatus::GPU_IS_LOST),
+    ] {
+        let (mut gsp, shared) = mock_display(false);
+        let original = 0x1234_5678_9abc_def0;
+        {
+            let mut hw = shared.borrow_mut();
+            hw.write_vram_u64(MOCK_BAR1_ROOT, original);
+            hw.registers.insert(MOCK_VF_BIND_STATUS, status);
+        }
+        let mut display = DisplaySession::new();
+        assert!(matches!(display.start(&mut gsp), Err(StartError::Bar1(s)) if s == expected));
+        let hw = shared.borrow();
+        assert_eq!(hw.bar1_window_offset, 0);
+        assert_eq!(hw.vram_read64(MOCK_BAR1_ROOT), original);
+        assert_eq!(hw.tlb_invalidations, [(MOCK_BAR1_ROOT, 0x8000_00c5); 2]);
+        assert_eq!(gsp.gpu_bar1_mapped, 0);
+        assert!(hw.display.as_ref().unwrap().allocs.is_empty());
+        assert!(!display.desktop_scanout_ready());
+    }
+}
+
+#[test]
 fn stage2_bar1_identity_failure_restores_root_and_stops_before_display_publication() {
     let (mut gsp, shared) = mock_display(false);
     gsp.prepare_gpu_heap().unwrap();
@@ -1665,7 +1719,11 @@ fn stage2_bar1_identity_failure_restores_root_and_stops_before_display_publicati
     assert_eq!(hw.tlb_invalidations, [(MOCK_BAR1_ROOT, 0x8000_00c5); 4]);
     let text = core::str::from_utf8(display.diagnostics()).unwrap();
     assert!(text.contains("Stage 2 BAR1 identity failed"));
-    assert!(text.contains("got=0xbad0ac40 reverse skipped"));
+    for got in ["0xbad0acd7", "0xbad0ac2c", "0xbad0ac36"] {
+        assert!(text.contains(&alloc::format!("got={got} reverse skipped")));
+    }
+    assert_eq!(text.matches("BAR1 bind first=Some(0) last=Some(0)").count(), 3);
+    assert!(text.contains("bind=Ok(0) block=Ok(0) fault=Ok(0) info=Ok(0) addr=Ok(0)/Ok(0)"));
     assert!(!text.contains("Stage 2 live desktop scanout"));
     assert!(!text.contains("before PUT"));
     let mock = hw.display.as_ref().unwrap();

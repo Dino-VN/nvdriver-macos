@@ -187,6 +187,8 @@ void nvd_xnu_pci_info(void *pci, NvdPciInfo *info) {
 }
 
 static bool platformConsoleInfo(IOPCIDevice *device, NvdBootConsole *info) {
+    // Stage 2 calls this between GSP takeover and BAR1 validation. IOLog
+    // can draw on that same aperture while its mapping is unavailable.
     auto *platform = device->getPlatform();
     auto *bar1 = barMemory(device, 1);
     PE_Video video = {};
@@ -200,17 +202,10 @@ static bool platformConsoleInfo(IOPCIDevice *device, NvdBootConsole *info) {
         video.v_width > 0x7fff || video.v_height > 0x7fff ||
         (video.v_depth != 0 && video.v_depth != 32) ||
         video.v_rowBytes < video.v_width * 4) {
-        IOLog("NVDCore: PE_Video unavailable ret=%#x base=%#lx off=%#lx %lux%lu row=%lu depth=%lu bar1=%#llx+%#llx\n",
-              ret, video.v_baseAddr, video.v_offset, video.v_width, video.v_height,
-              video.v_rowBytes, video.v_depth,
-              bar1 ? static_cast<unsigned long long>(bar1->getPhysicalAddress()) : 0ULL,
-              bar1 ? static_cast<unsigned long long>(bar1->getLength()) : 0ULL);
         return false;
     }
     const uint64_t base = bar1->getPhysicalAddress();
     if (!base || video.v_baseAddr < base) {
-        IOLog("NVDCore: PE_Video base=%#lx below BAR1=%#llx\n",
-              video.v_baseAddr, static_cast<unsigned long long>(base));
         return false;
     }
     const uint64_t relative = video.v_baseAddr - base;
@@ -220,8 +215,6 @@ static bool platformConsoleInfo(IOPCIDevice *device, NvdBootConsole *info) {
     const uint64_t offset = relative + video.v_offset;
     const uint64_t length = bar1->getLength();
     if (offset >= length || video.v_height > (length - offset) / video.v_rowBytes) {
-        IOLog("NVDCore: PE_Video offset=%#llx outside BAR1 len=%#llx\n",
-              static_cast<unsigned long long>(offset), static_cast<unsigned long long>(length));
         return false;
     }
     info->bar1_offset = offset;

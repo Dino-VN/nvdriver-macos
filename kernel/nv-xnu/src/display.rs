@@ -42,6 +42,15 @@ const VF_MMU_INVALIDATE_PDB: u32 = 0xb8_30a0;
 const VF_MMU_INVALIDATE_UPPER_PDB: u32 = 0xb8_30a4;
 const VF_MMU_INVALIDATE: u32 = 0xb8_30b0;
 const VF_MMU_INVALIDATE_TURING_BAR1: u32 = 0x8000_00c5;
+// R580 tu102/dev_vm.h: NV_VIRTUAL_FUNCTION_FULL_PHYS_OFFSET plus
+// NV_VIRTUAL_FUNCTION_PRIV_{BIND_STATUS,BAR1_BLOCK,MMU_FAULT_*}.
+const VF_BIND_STATUS: u32 = 0xb8_0f50;
+const VF_BAR1_BIND_BUSY: u32 = 0x3; // BAR1_PENDING | BAR1_OUTSTANDING
+const VF_BAR1_BLOCK: u32 = 0xb8_0f40;
+const VF_MMU_FAULT_ADDR_LO: u32 = 0xb8_3080;
+const VF_MMU_FAULT_ADDR_HI: u32 = 0xb8_3084;
+const VF_MMU_FAULT_INFO: u32 = 0xb8_3090;
+const VF_MMU_FAULT_STATUS: u32 = 0xb8_3094;
 const BAR1_TLB_TIMEOUT_MS: u32 = 200;
 const BAR1_PROBE_ATTEMPTS: u8 = 3;
 const MMU_PAGE_BYTES: u64 = 0x1000;
@@ -814,6 +823,24 @@ impl<I: BootIo, B: DisplayDma> Backend<'_, I, B> {
         self.tlb_invalidate_turing_bar1(root)
     }
 
+    // R580 kern_bus_tu102.c:kbusBar1InstBlkBind_TU102 polls the VF alias.
+    // GSP owns the instance block. Neither FB_FLUSH nor TLB invalidation
+    // establishes that a pending bind has reached FB. Never rebind it here.
+    fn wait_bar1_bind(&mut self) -> Result<(), NvStatus> {
+        let mut first = None;
+        let mut last = None;
+        let result = self.gsp.poll_display(BAR1_TLB_TIMEOUT_MS, |bar0| {
+            let status = bar0.read32(VF_BIND_STATUS)?;
+            first.get_or_insert(status);
+            last = Some(status);
+            Ok(crate::hal_mmio::control_word(status)? & VF_BAR1_BIND_BUSY == 0)
+        });
+        self.display.buffer_diagnostic(format_args!(
+            "Stage 2 BAR1 bind first={first:x?} last={last:x?} result={result:x?}"
+        ));
+        result
+    }
+
     /// reference/nvdriver/src/nvidia/kernel/ga10x_mem.rs:bar1_check.
     fn bar1_check(
         &mut self,
@@ -822,6 +849,7 @@ impl<I: BootIo, B: DisplayDma> Backend<'_, I, B> {
         root: u64,
         entry: u64,
     ) -> Result<(u32, u32), NvStatus> {
+        self.wait_bar1_bind()?;
         self.gsp.bar0().io.map_bar1_range(probe_va, MMU_PAGE_BYTES)?;
         let result = (|| {
             for attempt in 1..=BAR1_PROBE_ATTEMPTS {
@@ -838,10 +866,19 @@ impl<I: BootIo, B: DisplayDma> Backend<'_, I, B> {
                     }
                     let got = self.gsp.bar0().io.bar1_read32(0)?;
                     if got != marker {
+                        // Capture volatile fault state before more PRAMIN traffic.
+                        // Leave acknowledgement and recovery to GSP-RM.
+                        let bar0 = self.gsp.bar0();
+                        let fault = bar0.read32(VF_MMU_FAULT_STATUS);
+                        let info = bar0.read32(VF_MMU_FAULT_INFO);
+                        let lo = bar0.read32(VF_MMU_FAULT_ADDR_LO);
+                        let hi = bar0.read32(VF_MMU_FAULT_ADDR_HI);
+                        let bind = bar0.read32(VF_BIND_STATUS);
+                        let block = bar0.read32(VF_BAR1_BLOCK);
                         let current = self.pramin_read64(root);
                         let invalidate = self.gsp.bar0().read32(VF_MMU_INVALIDATE);
                         self.display.buffer_diagnostic(format_args!(
-                            "Stage 2 BAR1 forward probe attempt={attempt} va={probe_va:#x} len={mapped_len:#x} got={got:#x} reverse skipped root_entry={current:x?} invalidate={invalidate:x?}"
+                            "Stage 2 BAR1 forward probe attempt={attempt} va={probe_va:#x} len={mapped_len:#x} got={got:#x} reverse skipped root_entry={current:x?} invalidate={invalidate:x?} bind={bind:x?} block={block:x?} fault={fault:x?} info={info:x?} addr={hi:x?}/{lo:x?}"
                         ));
                         if got == u32::MAX {
                             return Err(NvStatus::GPU_IS_LOST);
@@ -882,6 +919,7 @@ impl<I: BootIo, B: DisplayDma> Backend<'_, I, B> {
                 }
                 if attempt < BAR1_PROBE_ATTEMPTS {
                     self.tlb_invalidate_turing_bar1(root)?;
+                    self.wait_bar1_bind()?;
                 }
             }
             Err(NvStatus::INVALID_STATE)

@@ -121,6 +121,7 @@ typedef enum nvd_air_opcode {
     NVD_AIR_OP_SHUFFLEVEC = 15,
     NVD_AIR_OP_ALLOCA = 16,
     NVD_AIR_OP_EXTRACTVAL = 17,
+    NVD_AIR_OP_INSERTVAL = 18, /* operands: aggregate, value. subop: field index */
 } nvd_air_opcode_t;
 
 /* LLVM bitcode binary opcodes (LLVMBitCodes.h BinaryOpcodes). */

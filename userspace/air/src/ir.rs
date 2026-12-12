@@ -311,6 +311,11 @@ pub enum AirInstrKind {
     Phi {
         incoming: Vec<(u32, u32)>, // (val_id, bb_idx)
     },
+    InsertValue {
+        aggregate: u32,
+        value: u32,
+        indices: Vec<u32>,
+    },
     ExtractValue {
         aggregate: u32,
         indices: Vec<u32>,
@@ -607,6 +612,9 @@ impl AirModule {
                                 ins.result_ty.format_ir(),
                                 pairs.join(", ")
                             );
+                        }
+                        AirInstrKind::InsertValue { aggregate, value, indices } => {
+                            let _ = writeln!(out, "{}insertvalue %{}, %{}, {:?}", prefix, aggregate, value, indices);
                         }
                         AirInstrKind::ExtractValue { aggregate, indices } => {
                             let _ = writeln!(out, "{}extractvalue %{}, {:?}", prefix, aggregate, indices);

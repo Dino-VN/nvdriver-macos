@@ -82,6 +82,7 @@ const FUNC_CODE_INST_PHI: u32 = 16;
 const FUNC_CODE_INST_ALLOCA: u32 = 19;
 const FUNC_CODE_INST_LOAD: u32 = 20;
 const FUNC_CODE_INST_EXTRACTVAL: u32 = 26;
+const FUNC_CODE_INST_INSERTVAL: u32 = 27;
 const FUNC_CODE_INST_CMP2: u32 = 28;
 const FUNC_CODE_INST_VSELECT: u32 = 29;
 const FUNC_CODE_INST_CALL: u32 = 34;
@@ -93,7 +94,7 @@ const VST_CODE_ENTRY: u32 = 1;
 const VST_CODE_FNENTRY: u32 = 3;
 
 #[derive(Debug, Clone)]
-enum MdNode {
+pub(crate) enum MdNode {
     String(String),
     Value { _ty_id: u32, val_id: u32 },
     Tuple(Vec<Option<usize>>), // 0 in bitcode = None (null), n > 0 => Some(n - 1)
@@ -101,11 +102,11 @@ enum MdNode {
 }
 
 #[derive(Debug, Clone)]
-struct FuncDecl {
-    name: String,
-    value_id: u32,
-    func_ty: AirType,
-    is_proto: bool,
+pub(crate) struct FuncDecl {
+    pub(crate) name: String,
+    pub(crate) value_id: u32,
+    pub(crate) func_ty: AirType,
+    pub(crate) is_proto: bool,
 }
 
 fn decode_alignment(encoded: u64) -> Result<u32> {
@@ -268,7 +269,7 @@ fn parse_constants(block: &Block, types: &[AirType], values: &mut Vec<AirValue>)
                     src_elem_ty: elem.cloned().unwrap_or(AirType::Opaque),
                     ptr: ops[1] as u32,
                     indices: ops[2..]
-                        .chunks_exact(2)
+                        .as_chunks::<2>().0.iter()
                         .map(|pair| pair[1] as u32)
                         .collect(),
                 }
@@ -367,7 +368,7 @@ fn parse_metadata(
     Ok(())
 }
 
-fn md_as_str<'a>(nodes: &'a [MdNode], idx: Option<usize>) -> Option<&'a str> {
+fn md_as_str(nodes: &[MdNode], idx: Option<usize>) -> Option<&str> {
     match nodes.get(idx?)? {
         MdNode::String(s) => Some(s.as_str()),
         _ => None,
@@ -385,7 +386,7 @@ fn md_as_u32(nodes: &[MdNode], values: &[AirValue], idx: Option<usize>) -> Optio
     }
 }
 
-fn md_as_tuple<'a>(nodes: &'a [MdNode], idx: Option<usize>) -> Option<&'a [Option<usize>]> {
+fn md_as_tuple(nodes: &[MdNode], idx: Option<usize>) -> Option<&[Option<usize>]> {
     match nodes.get(idx?)? {
         MdNode::Tuple(t) => Some(t.as_slice()),
         _ => None,
@@ -398,6 +399,45 @@ fn resolve_rel(next_id: u32, encoded: u64, use_rel: bool) -> u32 {
     } else {
         encoded as u32
     }
+}
+
+// LLVM BitCodeFormat, FUNC_CODE_INST_{INSERT,EXTRACT}VAL. Only the
+// operands are value IDs. The remaining fields are literal aggregate indices.
+fn aggregate_instruction(
+    ops: &[u64], insert: bool, values: &[AirValue], use_rel: bool,
+) -> Result<AirInstr> {
+    let next = values.len() as u32;
+    let mut ops = ops.iter().copied();
+    let mut operand = || {
+        let encoded = ops.next().ok_or_else(|| err("missing aggregate operand"))?;
+        let id = resolve_rel(next, encoded, use_rel);
+        let ty = &values.get(id as usize).ok_or_else(|| err("invalid aggregate operand"))?.ty;
+        Ok((id, ty))
+    };
+    let (aggregate, aggregate_ty) = operand()?;
+    let inserted = insert.then(operand).transpose()?;
+    let mut ty = aggregate_ty;
+    let mut indices = Vec::new();
+    for index in ops {
+        indices.push(u32::try_from(index).map_err(|_| err("invalid aggregate index"))?);
+        ty = match ty {
+            AirType::Struct { fields, .. } => fields.get(index as usize),
+            AirType::Array { elem, len } if index < *len => Some(elem.as_ref()),
+            _ => None,
+        }.ok_or_else(|| err("invalid aggregate index"))?;
+    }
+    if indices.is_empty() {
+        return Err(err("missing aggregate index"));
+    }
+    let (kind, result_ty) = if let Some((value, value_ty)) = inserted {
+        if value_ty != ty {
+            return Err(err("INSERTVAL field type mismatch"));
+        }
+        (AirInstrKind::InsertValue { aggregate, value, indices }, aggregate_ty)
+    } else {
+        (AirInstrKind::ExtractValue { aggregate, indices }, ty)
+    };
+    Ok(AirInstr { result_id: Some(next), result_ty: result_ty.clone(), kind })
 }
 
 fn parse_function_body(
@@ -734,33 +774,12 @@ fn parse_function_body(
                             kind: AirInstrKind::Phi { incoming },
                         }
                     }
-                    FUNC_CODE_INST_EXTRACTVAL => {
-                        let Some((&operand, path)) = rec.ops.split_first() else {
-                            return Err(err("EXTRACTVAL has no aggregate"));
-                        };
-                        if path.is_empty() {
-                            return Err(err("EXTRACTVAL has no indices"));
-                        }
-                        let aggregate = resolve_rel(next_id, operand, use_rel);
-                        let mut ty = &values
-                            .get(aggregate as usize)
-                            .ok_or_else(|| err("invalid EXTRACTVAL aggregate"))?.ty;
-                        let mut indices = Vec::with_capacity(path.len());
-                        for &index in path {
-                            indices.push(u32::try_from(index).map_err(|_| err("invalid EXTRACTVAL index"))?);
-                            ty = match ty {
-                                AirType::Struct { fields, .. } => fields.get(index as usize),
-                                AirType::Array { elem, len } if index < *len => Some(elem.as_ref()),
-                                _ => None,
-                            }.ok_or_else(|| err("invalid EXTRACTVAL index"))?;
-                        }
-                        let result_ty = ty.clone();
-                        values.push(AirValue::ssa(result_ty.clone()));
-                        AirInstr {
-                            result_id: Some(next_id),
-                            result_ty,
-                            kind: AirInstrKind::ExtractValue { aggregate, indices },
-                        }
+                    FUNC_CODE_INST_EXTRACTVAL | FUNC_CODE_INST_INSERTVAL => {
+                        let ins = aggregate_instruction(
+                            &rec.ops, rec.code == FUNC_CODE_INST_INSERTVAL, &values, use_rel,
+                        )?;
+                        values.push(AirValue::ssa(ins.result_ty.clone()));
+                        ins
                     }
                     FUNC_CODE_INST_EXTRACTELT => {
                         if rec.ops.len() < 2 {
@@ -923,14 +942,24 @@ fn parse_function_body(
     Ok((blocks, values))
 }
 
-/// Parse an Apple AIR bitcode buffer (either `0x0B17C0DE`-wrapped or raw `BC\xC0\xDE`)
-/// into a decoded `AirModule`.
-pub fn parse_air_module(data: &[u8]) -> Result<AirModule> {
-    let top_blocks = parse_bitstream(data)?;
+// Shared by the IR decoder and reflection. Keep the raw metadata graph until
+// each consumer has decoded the information it needs.
+pub(crate) struct ModuleRecords<'a> {
+    version: u32,
+    target_triple: String,
+    data_layout: String,
+    types: Vec<AirType>,
+    func_blocks: Vec<&'a Block>,
+    pub(crate) module_values: Vec<AirValue>,
+    pub(crate) func_decls: Vec<FuncDecl>,
+    pub(crate) md_nodes: Vec<MdNode>,
+    pub(crate) named_md: HashMap<String, Vec<usize>>,
+}
 
+pub(crate) fn parse_module_records(top_blocks: &[Block]) -> Result<ModuleRecords<'_>> {
     // First extract top-level STRTAB_BLOCK (id=23) if present (LLVM >= 5 / AIR 2.x).
     let mut strtab: Vec<u8> = Vec::new();
-    for b in &top_blocks {
+    for b in top_blocks {
         if b.id == STRTAB_BLOCK_ID {
             for rec in b.records() {
                 if rec.code == 1 {
@@ -1115,6 +1144,59 @@ pub fn parse_air_module(data: &[u8]) -> Result<AirModule> {
             _ => {}
         }
     }
+
+    Ok(ModuleRecords {
+        version,
+        target_triple,
+        data_layout,
+        types,
+        func_blocks,
+        module_values,
+        func_decls,
+        md_nodes,
+        named_md,
+    })
+}
+
+// Decode a non-entry function only when a lowering pass needs its body.
+// Function parameters start immediately after the module values.
+#[cfg(any(test, feature = "mesa"))]
+pub(crate) fn helper_body(data: &[u8], name: &str) -> Result<(u32, Vec<AirBlock>, Vec<AirValue>)> {
+    let top = parse_bitstream(data)?;
+    let module = parse_module_records(&top)?;
+    let (decl, block) = module
+        .func_decls
+        .iter()
+        .filter(|f| !f.is_proto)
+        .zip(module.func_blocks)
+        .find(|(f, _)| f.name == name)
+        .ok_or_else(|| err("missing AIR helper definition"))?;
+    let (blocks, values) = parse_function_body(
+        block,
+        decl,
+        &module.types,
+        &module.module_values,
+        module.version >= 1,
+    )?;
+    Ok((module.module_values.len() as u32, blocks, values))
+}
+
+/// Parse an Apple AIR bitcode buffer (either `0x0B17C0DE`-wrapped or raw `BC\xC0\xDE`)
+/// into a decoded `AirModule`.
+pub fn parse_air_module(data: &[u8]) -> Result<AirModule> {
+    let top_blocks = parse_bitstream(data)?;
+
+    let ModuleRecords {
+        version,
+        target_triple,
+        data_layout,
+        types,
+        func_blocks,
+        module_values,
+        func_decls,
+        md_nodes,
+        named_md,
+    } = parse_module_records(&top_blocks)?;
 
     // Extract !air.version = !{!{maj, min, pat}}
     let air_version = named_md
@@ -1340,4 +1422,52 @@ pub fn parse_air_module(data: &[u8]) -> Result<AirModule> {
         air_version,
         kernels,
     })
+}
+
+#[cfg(test)]
+mod aggregate_tests {
+    use super::*;
+
+    #[test]
+    fn nested_insert_then_extract_uses_one_id_each() {
+        let ty = AirType::Struct {
+            fields: vec![AirType::Array { elem: Box::new(AirType::Float), len: 2 }],
+            name: None, packed: false,
+        };
+        let mut values = vec![AirValue::ssa(ty.clone()), AirValue::ssa(AirType::Float)];
+        let ins = aggregate_instruction(&[2, 1, 0, 1], true, &values, true).unwrap();
+        assert_eq!(ins.result_id, Some(2));
+        assert_eq!(ins.result_ty, ty);
+        assert!(matches!(ins.kind, AirInstrKind::InsertValue { aggregate: 0, value: 1, .. }));
+        values.push(AirValue::ssa(ins.result_ty));
+        let extract = aggregate_instruction(&[1, 0, 1], false, &values, true).unwrap();
+        assert_eq!(extract.result_id, Some(3));
+        assert_eq!(extract.result_ty, AirType::Float);
+        assert!(matches!(extract.kind, AirInstrKind::ExtractValue { aggregate: 2, .. }));
+        for ops in [&[0,1][..], &[0,1,0,2], &[0,0,0,1], &[0,1,1], &[0,1,u64::MAX]] {
+            assert!(aggregate_instruction(ops, true, &values, false).is_err());
+        }
+    }
+
+    #[test]
+    fn captured_aggregate_returns_if_present() {
+        let root = std::path::PathBuf::from(std::env::var_os("HOME").unwrap_or_default())
+            .join("nvd-build/air-3d-probe");
+        for (name, last, fields) in [("vs_main",49,3), ("vs_vid",30,2), ("fs_user",35,2), ("fs_mrt_depth",27,2)] {
+            let Ok(bytes) = std::fs::read(root.join(format!("{name}.air"))) else {continue};
+            let module = parse_air_module(&bytes).unwrap();
+            let k = &module.kernels[0];
+            let metadata = crate::metadata::parse_air_metadata(&bytes).unwrap();
+            assert_eq!(metadata.for_kernel(k).unwrap().outputs.len(), fields);
+            let (ret, body) = k.blocks[0].instrs.split_last().unwrap();
+            assert!(matches!(ret.kind, AirInstrKind::Ret { val: Some(id) } if id == last));
+            assert_eq!(k.values.len(), last as usize + 1);
+            for (i, ins) in body[body.len()-fields..].iter().enumerate() {
+                let id = last + 1 - (fields-i) as u32;
+                assert_eq!(ins.result_id, Some(id));
+                assert!(matches!(&ins.kind, AirInstrKind::InsertValue { aggregate, indices, .. }
+                    if (i == 0 || *aggregate == id-1) && indices == &[i as u32]));
+            }
+        }
+    }
 }

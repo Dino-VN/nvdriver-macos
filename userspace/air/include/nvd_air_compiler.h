@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: MIT
  *
- * Reusable C API for compiling Apple AIR bitcode compute kernels directly
+ * Reusable C API for compiling Apple AIR bitcode shaders directly
  * through Mesa NIR + NAK into Turing SM 75 SASS.
  */
 
@@ -16,7 +16,7 @@ extern "C" {
 #endif
 
 typedef struct nvd_air_compile_opts {
-    /* Optional fixed workgroup size; zeros default to 64x1x1. */
+    /* Zeros use AIR requirements or 64x1x1 within the AIR thread limit. */
     uint32_t workgroup_size[3];
     /* If true, populate result->nak_asm with NAK's assembly/IR dump. */
     bool want_nak_asm;
@@ -24,7 +24,10 @@ typedef struct nvd_air_compile_opts {
     bool dump_nir;
 } nvd_air_compile_opts_t;
 
-/* Sampled fragment shaders bind texture(0) and sampler(0) at pool index 1. */
+/* Bind each texture and sampler independently at pool index 1 + Metal slot.
+ * The bound sampler controls normalized vs pixel coordinates. */
+#define NVD_AIR_TEXTURE_SLOTS 16U
+#define NVD_AIR_SAMPLER_SLOTS 16U
 #define NVD_AIR_SAMPLE_POOL_INDEX 1U
 
 typedef struct nvd_air_compile_result {
@@ -37,7 +40,7 @@ typedef struct nvd_air_compile_result {
     uint32_t num_barriers;         /* Number of control barriers */
     uint32_t workgroup_size[3];    /* Compiled local workgroup dimensions */
     uint32_t buffer_binding_mask;  /* Bitmask of [[buffer(b)]] indices (b < 32) */
-    bool samples_texture_0;
+    bool samples_texture_0;       /* Sample or fetch from texture(0), excludes stores and queries. */
     char *nak_asm;                 /* Optional heap-allocated NAK IR dump (NULL if not requested) */
 } nvd_air_compile_result_t;
 
@@ -76,16 +79,20 @@ bool nvd_air_compile_compute_sm75_with_memory(
 /* Free heap-allocated fields inside a compile result and zero the struct. */
 void nvd_air_compile_result_free(nvd_air_compile_result_t *res);
 
-/* First graphics subset: vertex_id/instance_id and buffer inputs with a
- * single float4 position output, or a fragment shader returning color 0.
- * Stage is 1=vertex or 2=fragment. Other I/O fails with an explicit error.
- * Header layout comes from Mesa nak_shader_info::hdr (SPHv4 on SM75). */
+/* Stage is 1=vertex or 2=fragment. The header is Mesa nak_shader_info::hdr
+ * (SPHv4 on SM75). Free the embedded code with nvd_air_compile_result_free. */
 typedef struct nvd_air_graphics_result {
     nvd_air_compile_result_t code;
     uint32_t header[32];
 } nvd_air_graphics_result_t;
 bool nvd_air_compile_graphics_sm75(const uint8_t *air_bytes, size_t air_len,
     const char *entry_name, uint32_t stage, nvd_air_graphics_result_t *out_result,
+    char *err_buf, size_t err_buf_len);
+
+/* Optional NIR and NAK diagnostics. Workgroup dimensions are ignored. */
+bool nvd_air_compile_graphics_sm75_with_options(const uint8_t *air_bytes,
+    size_t air_len, const char *entry_name, uint32_t stage,
+    const nvd_air_compile_opts_t *opts, nvd_air_graphics_result_t *out_result,
     char *err_buf, size_t err_buf_len);
 
 #ifdef __cplusplus

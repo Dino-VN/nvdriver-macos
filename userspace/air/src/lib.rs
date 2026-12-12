@@ -1,20 +1,45 @@
 // SPDX-License-Identifier: MIT
 //
-// nvd-air: Clean-room LLVM Bitstream and Apple AIR bitcode parser.
+// nvd-air: Apple AIR parser and offline SM75 compiler through Mesa NIR and NAK.
 //
 // All bitstream/IR parsing modules forbid `unsafe` code; `unsafe` is strictly
-// isolated to the thin C FFI layer in `ffi.rs`.
+// isolated to the thin C FFI layers in `ffi.rs` and `nir_ffi.rs`.
 
 #![deny(unsafe_code)]
 
 pub mod bitstream;
+#[cfg(any(test, feature = "mesa"))]
+mod builtins;
+pub mod cache;
+pub mod cfg;
 pub mod ir;
+#[cfg(any(test, feature = "mesa"))]
+mod lower_air;
+#[cfg(any(test, feature = "mesa"))]
+mod lower_compute;
+#[cfg(any(test, feature = "mesa"))]
+mod lower_graphics;
+#[cfg(any(test, feature = "mesa"))]
+mod lower_texture;
+pub mod metadata;
+pub mod metallib;
 pub mod parser;
+#[cfg(any(test, feature = "mesa"))]
+pub mod pipeline;
+pub mod preflight;
+pub mod provenance;
 
 #[allow(unsafe_code)]
 pub mod ffi;
 
-pub use ir::{AirAccess, AirArg, AirArgKind, AirBlock, AirConstant, AirInstr, AirInstrKind, AirKernel, AirModule, AirType};
+#[cfg(any(test, feature = "mesa"))]
+#[allow(unsafe_code)]
+pub mod nir_ffi;
+
+pub use ir::{
+    AirAccess, AirArg, AirArgKind, AirBlock, AirConstant, AirInstr, AirInstrKind, AirKernel,
+    AirModule, AirType,
+};
 pub use parser::parse_air_module;
 
 #[cfg(test)]

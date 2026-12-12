@@ -3,8 +3,12 @@ name = "nvd-air"
 version = "0.1.0"
 edition = "2021"
 license = "MIT"
-description = "Clean-room LLVM Bitstream and Apple AIR bitcode parser for nvdriver-macos"
+description = "Apple AIR parser and offline Mesa NIR/NAK compiler for nvdriver-macos"
 
 [lib]
 name = "nvd_air"
 crate-type = ["rlib", "staticlib"]
+
+[features]
+# bridge/build.sh links these C entry points against the Mesa shim.
+mesa = []

@@ -1,0 +1,115 @@
+// SPDX-License-Identifier: MIT
+//! AIR stage semantics come from metadata.rs. Mesa slots are checked by nir_ffi.
+use crate::{
+    lower_air::{shape, Result},
+    metadata::{
+        AirArgDesc, AirEntryPoint, ArgSemantic as A, Interpolation as Mode,
+        InterpolationLocation as At, OutputSemantic as O,
+    },
+    nir_ffi::*,
+    AirType,
+};
+
+fn location(n: Option<u32>) -> Result<u8> {
+    n.filter(|&n| n < 32)
+        .map(|n| n as u8)
+        .ok_or_else(|| "missing or invalid varying location".into())
+}
+
+fn scalar(ty: &AirType) -> Scalar {
+    if ty.is_float_or_float_vec() {
+        Scalar::Float
+    } else {
+        Scalar::Uint
+    }
+}
+
+pub(crate) fn input<'id>(b: &mut NirBuilder<'id>, arg: &AirArgDesc) -> Result<NirDef<'id>> {
+    let (bits, c) = shape(&arg.arg.ty)?;
+    let ty = scalar(&arg.arg.ty);
+    Ok(match (b.stage(), arg.semantic) {
+        (Stage::Vertex, A::VertexId) => b.vertex_id(),
+        (Stage::Vertex, A::InstanceId) => b.instance_id(),
+        (Stage::Vertex, A::BaseVertex) => b.base_vertex(),
+        (Stage::Vertex, A::BaseInstance) => b.base_instance(),
+        (Stage::Fragment, A::Position) => b.frag_coord(),
+        (Stage::Fragment, A::SampleId) => b.sample_id(),
+        (Stage::Fragment, A::SampleMask) => b.sample_mask_in(),
+        (Stage::Fragment, A::PrimitiveId) => b.primitive_id(),
+        (Stage::Fragment, A::PointCoord) => b.point_coord(),
+        (Stage::Fragment, A::FrontFacing) => b.front_face(),
+        (Stage::Vertex, A::StageInput) if bits == 32 => {
+            b.load_input(Slot::Attribute(location(arg.varying.location)?), 0, c, ty)
+        }
+        (Stage::Fragment, A::StageInput) if bits == 32 && !arg.interpolation_function => {
+            let slot = Slot::Varying(location(arg.varying.location)?);
+            if arg.interpolation == Mode::Flat {
+                return Ok(b.load_input(slot, 0, c, ty));
+            }
+            if ty != Scalar::Float {
+                return Err("interpolated input must be float".into());
+            }
+            let mode = if arg.interpolation == Mode::Smooth {
+                Interpolation::Smooth
+            } else {
+                Interpolation::NoPerspective
+            };
+            let at = match arg.interpolation_location {
+                At::Center => InterpolateAt::Pixel,
+                At::Centroid => InterpolateAt::Centroid,
+                At::Sample => InterpolateAt::Sample,
+            };
+            b.load_interpolated_input(slot, 0, c, mode, at)
+        }
+        _ => return Err(format!("unsupported graphics input {:?}", arg.semantic)),
+    })
+}
+
+pub(crate) fn outputs<'id>(
+    b: &mut NirBuilder<'id>,
+    ep: &AirEntryPoint,
+    ty: &AirType,
+    values: &[NirDef<'id>],
+) -> Result<()> {
+    let fields = match ty {
+        AirType::Struct { fields, .. } => fields.as_slice(),
+        other => std::slice::from_ref(other),
+    };
+    if ep.outputs.len() != fields.len() || fields.len() != values.len() || fields.is_empty() {
+        return Err("return value does not match AIR output metadata".into());
+    }
+    let mut used = Vec::new();
+    for out in &ep.outputs {
+        let index = out.field_index as usize;
+        let ty = fields.get(index).ok_or("invalid AIR output field")?;
+        let v = values[index];
+        let scalar = scalar(ty);
+        if shape(ty)? != (32, v.components())
+            || v.bits() != 32
+            || out.blend_index != 0
+            || out.array_size.is_some()
+        {
+            return Err(format!("unsupported output field {index}"));
+        }
+        let slot = match (b.stage(), out.semantic) {
+            (Stage::Vertex, O::Position) if v.components() == 4 && scalar == Scalar::Float => {
+                Slot::Position
+            }
+            (Stage::Vertex, O::UserOutput) => Slot::Varying(location(out.varying.location)?),
+            (Stage::Fragment, O::RenderTarget) if out.index < 8 => Slot::Color(out.index as u8),
+            (Stage::Fragment, O::Depth) if v.components() == 1 && scalar == Scalar::Float => {
+                Slot::Depth
+            }
+            (Stage::Fragment, O::SampleMask) if v.components() == 1 && scalar == Scalar::Uint => {
+                Slot::SampleMask
+            }
+            _ => return Err(format!("unsupported AIR output {:?}", out.semantic)),
+        };
+        if used.contains(&slot) {
+            return Err("duplicate AIR output slot".into());
+        }
+        used.push(slot);
+        b.store_output(slot, 0, scalar, v, (1 << v.components()) - 1);
+    }
+    Ok(())
+}

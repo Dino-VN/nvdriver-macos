@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: MIT
 #
-# Build libnvd_air.a (Rust), libnvd_air_compiler.a (C AIR->NIR->NAK library),
+# Build libnvd_air.a (Rust), libnvd_air_compiler.a (C API + Mesa shim),
 # and nvd-air2sass (CLI) into $HOME/nvd-build/air. Never touches /Library or uses sudo.
 
 set -euo pipefail
@@ -18,7 +18,7 @@ AIR_BUILD="$NVD_BUILD/air"
 mkdir -p "$AIR_BUILD"
 
 echo "==> Building Rust staticlib nvd-air..."
-CARGO_TARGET_DIR="$AIR_BUILD" cargo build --release --manifest-path "$AIR_DIR/Cargo.toml"
+CARGO_TARGET_DIR="$AIR_BUILD" cargo build --offline --release --features mesa --manifest-path "$AIR_DIR/Cargo.toml"
 
 MESA_CFLAGS=(
    -std=c11 -O2 -g -Wall -Wextra -Wno-unused-parameter -Wno-missing-field-initializers
@@ -39,10 +39,31 @@ MESA_CFLAGS=(
 )
 
 echo "==> Building static library libnvd_air_compiler.a..."
-cc "${MESA_CFLAGS[@]}" \
+cc -std=c11 -O2 -g -Wall -Wextra -Werror -I"$AIR_DIR/include" \
    -c "$SCRIPT_DIR/nvd_air_compiler.c" \
    -o "$AIR_BUILD/nvd_air_compiler.o"
-ar rcs "$AIR_BUILD/libnvd_air_compiler.a" "$AIR_BUILD/nvd_air_compiler.o"
+cc "${MESA_CFLAGS[@]}" -Werror \
+   -c "$SCRIPT_DIR/nvd_nir_shim.c" \
+   -o "$AIR_BUILD/nvd_nir_shim.o"
+ar rcs "$AIR_BUILD/libnvd_air_compiler.a" "$AIR_BUILD/nvd_air_compiler.o" "$AIR_BUILD/nvd_nir_shim.o"
+
+MESA_LIBS=(
+   "$MESA_BUILD/src/compiler/nir/libnir.a"
+   "$MESA_BUILD/src/compiler/libcompiler.a"
+   "$MESA_BUILD/src/util/libmesa_util.a"
+   "$MESA_BUILD/src/util/libmesa_util_clflush.a"
+   "$MESA_BUILD/src/util/libmesa_util_clflushopt.a"
+   "$MESA_BUILD/src/util/libmesa_util_simd.a"
+   "$MESA_BUILD/src/util/blake3/libblake3.a"
+   "$MESA_BUILD/src/c11/impl/libmesa_util_c11.a"
+   "$MESA_BUILD/src/nouveau/compiler/libnak.a"
+   "$MESA_BUILD/src/nouveau/compiler/libnak_rs.a"
+   "$MESA_BUILD/src/compiler/rust/libcompiler_bindings.a"
+   "$MESA_BUILD/src/compiler/rust/libcompiler_c_helpers.a"
+   "$MESA_BUILD/src/nouveau/headers/libnvidia_headers_c.a"
+   "$MESA_BUILD/src/nouveau/nil/libnil.a"
+   "$MESA_BUILD/src/nouveau/nil/liblibnil_format_table.a"
+)
 
 echo "==> Compiling & linking nvd-air2sass against libnvd_air_compiler.a + Mesa NIR + NAK..."
 cc -std=c11 -O2 -g -Wall -Wextra -Wno-unused-parameter \
@@ -50,22 +71,40 @@ cc -std=c11 -O2 -g -Wall -Wextra -Wno-unused-parameter \
    "$SCRIPT_DIR/nvd_air2sass.c" \
    "$AIR_BUILD/libnvd_air_compiler.a" \
    "$AIR_BUILD/release/libnvd_air.a" \
-   "$MESA_BUILD/src/compiler/nir/libnir.a" \
-   "$MESA_BUILD/src/compiler/libcompiler.a" \
-   "$MESA_BUILD/src/util/libmesa_util.a" \
-   "$MESA_BUILD/src/util/libmesa_util_clflush.a" \
-   "$MESA_BUILD/src/util/libmesa_util_clflushopt.a" \
-   "$MESA_BUILD/src/util/libmesa_util_simd.a" \
-   "$MESA_BUILD/src/util/blake3/libblake3.a" \
-   "$MESA_BUILD/src/c11/impl/libmesa_util_c11.a" \
-   "$MESA_BUILD/src/nouveau/compiler/libnak.a" \
-   "$MESA_BUILD/src/nouveau/compiler/libnak_rs.a" \
-   "$MESA_BUILD/src/compiler/rust/libcompiler_bindings.a" \
-   "$MESA_BUILD/src/compiler/rust/libcompiler_c_helpers.a" \
-   "$MESA_BUILD/src/nouveau/headers/libnvidia_headers_c.a" \
-   "$MESA_BUILD/src/nouveau/nil/libnil.a" \
-   "$MESA_BUILD/src/nouveau/nil/liblibnil_format_table.a" \
+   "${MESA_LIBS[@]}" \
    -lm -lz -lpthread \
    -o "$AIR_BUILD/nvd-air2sass"
 
 echo "==> Built: $AIR_BUILD/libnvd_air_compiler.a and $AIR_BUILD/nvd-air2sass"
+
+# Keep ordinary Cargo builds independent of Mesa. Run the linked Rust tests
+# explicitly with bash userspace/air/bridge/build.sh --test-nir.
+if [[ "${1:-}" == --test-nir ]]; then
+   link_args=()
+   for lib in "$AIR_BUILD/libnvd_air_compiler.a" "${MESA_LIBS[@]}"; do
+      link_args+=(-C "link-arg=$lib")
+   done
+   rustc --edition=2021 --test "$AIR_DIR/tools/nir_smoke.rs" \
+      --extern "nvd_air=$AIR_BUILD/release/libnvd_air.rlib" \
+      "${link_args[@]}" -l m -l z -l pthread -o "$AIR_BUILD/nir-smoke"
+   "$AIR_BUILD/nir-smoke" --nocapture
+fi
+
+# Captures are local build products, so this is separate from --test-nir.
+if [[ "${1:-}" == --test-air ]]; then
+   # Capture only our own MSL with the offline bundle. Deny IOKit opens.
+   capture="$NVD_BUILD/air-tests/nvd-msl2air"
+   bundle="$NVD_BUILD/NVDMetal.bundle/Contents/MacOS/NVDMetal"
+   if [[ -x "$capture" && -f "$bundle" ]]; then
+      for shader in texture_compute texture_fragment; do
+         sandbox-exec -p '(version 1) (allow default) (deny iokit-open)' \
+            "$capture" "$bundle" "$AIR_DIR/tools/texture_smoke.metal" \
+            "$shader" "$AIR_BUILD/$shader.air"
+      done
+   fi
+   cc -std=c11 -O2 -Wall -Wextra -Werror -I"$AIR_DIR/include" \
+      "$AIR_DIR/tools/compiler_smoke.c" \
+      "$AIR_BUILD/libnvd_air_compiler.a" "$AIR_BUILD/release/libnvd_air.a" \
+      "${MESA_LIBS[@]}" -lm -lz -lpthread -o "$AIR_BUILD/compiler-smoke"
+   "$AIR_BUILD/compiler-smoke" "$NVD_BUILD"
+fi

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 //
 // Thin C FFI boundary for nvd-air. All `unsafe` code in this crate is confined
-// to this file and documented with `// SAFETY:` comments.
+// to this file and nir_ffi.rs and documented with `// SAFETY:` comments.
 
 use std::ffi::{c_char, c_int, CStr, CString};
 use std::ptr;
@@ -168,8 +168,10 @@ fn write_err(err_buf: *mut c_char, err_buf_len: usize, msg: &str) {
     }
 }
 
+/// # Safety
+/// Input and error buffers must be valid for their stated lengths and disjoint.
 #[no_mangle]
-pub extern "C" fn nvd_air_parse(
+pub unsafe extern "C" fn nvd_air_parse(
     data: *const u8,
     len: usize,
     err_buf: *mut c_char,
@@ -236,8 +238,10 @@ pub extern "C" fn nvd_air_parse(
     Box::into_raw(handle)
 }
 
+/// # Safety
+/// A non-null module must be uniquely owned and returned by nvd_air_parse.
 #[no_mangle]
-pub extern "C" fn nvd_air_free(mod_ptr: *mut NvdAirModuleHandle) {
+pub unsafe extern "C" fn nvd_air_free(mod_ptr: *mut NvdAirModuleHandle) {
     if !mod_ptr.is_null() {
         // SAFETY: `mod_ptr` was allocated by `Box::into_raw` in `nvd_air_parse`.
         unsafe {
@@ -246,8 +250,10 @@ pub extern "C" fn nvd_air_free(mod_ptr: *mut NvdAirModuleHandle) {
     }
 }
 
+/// # Safety
+/// A non-null module must remain live for the duration of the call.
 #[no_mangle]
-pub extern "C" fn nvd_air_dump_ir(mod_ptr: *const NvdAirModuleHandle) -> *mut c_char {
+pub unsafe extern "C" fn nvd_air_dump_ir(mod_ptr: *const NvdAirModuleHandle) -> *mut c_char {
     if mod_ptr.is_null() {
         return ptr::null_mut();
     }
@@ -257,8 +263,10 @@ pub extern "C" fn nvd_air_dump_ir(mod_ptr: *const NvdAirModuleHandle) -> *mut c_
     to_c_string_lossy(&text).into_raw()
 }
 
+/// # Safety
+/// A non-null string must be uniquely owned and returned by nvd_air_dump_ir.
 #[no_mangle]
-pub extern "C" fn nvd_air_free_string(s: *mut c_char) {
+pub unsafe extern "C" fn nvd_air_free_string(s: *mut c_char) {
     if !s.is_null() {
         // SAFETY: `s` was allocated by `CString::into_raw` in `nvd_air_dump_ir`.
         unsafe {
@@ -267,8 +275,12 @@ pub extern "C" fn nvd_air_free_string(s: *mut c_char) {
     }
 }
 
+/// # Safety
+/// A non-null module must remain live for the duration of the call.
 #[no_mangle]
-pub extern "C" fn nvd_air_target_triple(mod_ptr: *const NvdAirModuleHandle) -> *const c_char {
+pub unsafe extern "C" fn nvd_air_target_triple(
+    mod_ptr: *const NvdAirModuleHandle,
+) -> *const c_char {
     if mod_ptr.is_null() {
         return ptr::null();
     }
@@ -277,8 +289,10 @@ pub extern "C" fn nvd_air_target_triple(mod_ptr: *const NvdAirModuleHandle) -> *
     handle.target_triple_c.as_ptr()
 }
 
+/// # Safety
+/// A non-null module must remain live for the duration of the call.
 #[no_mangle]
-pub extern "C" fn nvd_air_kernel_count(mod_ptr: *const NvdAirModuleHandle) -> u32 {
+pub unsafe extern "C" fn nvd_air_kernel_count(mod_ptr: *const NvdAirModuleHandle) -> u32 {
     if mod_ptr.is_null() {
         return 0;
     }
@@ -287,8 +301,10 @@ pub extern "C" fn nvd_air_kernel_count(mod_ptr: *const NvdAirModuleHandle) -> u3
     handle.module.kernels.len() as u32
 }
 
+/// # Safety
+/// The module must be live and the name must be a valid C string.
 #[no_mangle]
-pub extern "C" fn nvd_air_find_kernel(
+pub unsafe extern "C" fn nvd_air_find_kernel(
     mod_ptr: *const NvdAirModuleHandle,
     name: *const c_char,
 ) -> c_int {
@@ -308,8 +324,10 @@ pub extern "C" fn nvd_air_find_kernel(
     -1
 }
 
+/// # Safety
+/// A non-null module must remain live for the duration of the call.
 #[no_mangle]
-pub extern "C" fn nvd_air_kernel_name(
+pub unsafe extern "C" fn nvd_air_kernel_name(
     mod_ptr: *const NvdAirModuleHandle,
     kidx: u32,
 ) -> *const c_char {
@@ -325,8 +343,13 @@ pub extern "C" fn nvd_air_kernel_name(
         .unwrap_or(ptr::null())
 }
 
+/// # Safety
+/// A non-null module must remain live for the duration of the call.
 #[no_mangle]
-pub extern "C" fn nvd_air_kernel_arg_count(mod_ptr: *const NvdAirModuleHandle, kidx: u32) -> u32 {
+pub unsafe extern "C" fn nvd_air_kernel_arg_count(
+    mod_ptr: *const NvdAirModuleHandle,
+    kidx: u32,
+) -> u32 {
     if mod_ptr.is_null() {
         return 0;
     }
@@ -340,8 +363,11 @@ pub extern "C" fn nvd_air_kernel_arg_count(mod_ptr: *const NvdAirModuleHandle, k
         .unwrap_or(0)
 }
 
+/// # Safety
+/// A non-null module must remain live for the duration of the call.
+/// Non-null outputs must be disjoint, aligned and writable.
 #[no_mangle]
-pub extern "C" fn nvd_air_kernel_arg_info(
+pub unsafe extern "C" fn nvd_air_kernel_arg_info(
     mod_ptr: *const NvdAirModuleHandle,
     kidx: u32,
     aidx: u32,
@@ -405,8 +431,13 @@ pub extern "C" fn nvd_air_kernel_arg_info(
     true
 }
 
+/// # Safety
+/// A non-null module must remain live for the duration of the call.
 #[no_mangle]
-pub extern "C" fn nvd_air_kernel_value_count(mod_ptr: *const NvdAirModuleHandle, kidx: u32) -> u32 {
+pub unsafe extern "C" fn nvd_air_kernel_value_count(
+    mod_ptr: *const NvdAirModuleHandle,
+    kidx: u32,
+) -> u32 {
     if mod_ptr.is_null() {
         return 0;
     }
@@ -437,8 +468,11 @@ fn constant_gep_offset(values: &[AirValue], elem: &AirType, indices: &[u32]) -> 
     Some(offset)
 }
 
+/// # Safety
+/// A non-null module must remain live for the duration of the call.
+/// Non-null outputs must be disjoint, aligned and writable.
 #[no_mangle]
-pub extern "C" fn nvd_air_value_info(
+pub unsafe extern "C" fn nvd_air_value_info(
     mod_ptr: *const NvdAirModuleHandle,
     kidx: u32,
     val_id: u32,
@@ -532,8 +566,11 @@ pub extern "C" fn nvd_air_value_info(
     true
 }
 
+/// # Safety
+/// A non-null module must remain live for the duration of the call.
+/// Non-null outputs must be disjoint, aligned and writable.
 #[no_mangle]
-pub extern "C" fn nvd_air_constant_lane(
+pub unsafe extern "C" fn nvd_air_constant_lane(
     mod_ptr: *const NvdAirModuleHandle,
     kidx: u32,
     val_id: u32,
@@ -580,8 +617,13 @@ pub extern "C" fn nvd_air_constant_lane(
     true
 }
 
+/// # Safety
+/// A non-null module must remain live for the duration of the call.
 #[no_mangle]
-pub extern "C" fn nvd_air_kernel_block_count(mod_ptr: *const NvdAirModuleHandle, kidx: u32) -> u32 {
+pub unsafe extern "C" fn nvd_air_kernel_block_count(
+    mod_ptr: *const NvdAirModuleHandle,
+    kidx: u32,
+) -> u32 {
     if mod_ptr.is_null() {
         return 0;
     }
@@ -595,8 +637,10 @@ pub extern "C" fn nvd_air_kernel_block_count(mod_ptr: *const NvdAirModuleHandle,
         .unwrap_or(0)
 }
 
+/// # Safety
+/// A non-null module must remain live for the duration of the call.
 #[no_mangle]
-pub extern "C" fn nvd_air_block_instr_count(
+pub unsafe extern "C" fn nvd_air_block_instr_count(
     mod_ptr: *const NvdAirModuleHandle,
     kidx: u32,
     bb_idx: u32,
@@ -615,8 +659,11 @@ pub extern "C" fn nvd_air_block_instr_count(
         .unwrap_or(0)
 }
 
+/// # Safety
+/// A non-null module must remain live for the duration of the call.
+/// Non-null outputs must be disjoint, aligned and writable.
 #[no_mangle]
-pub extern "C" fn nvd_air_block_instr(
+pub unsafe extern "C" fn nvd_air_block_instr(
     mod_ptr: *const NvdAirModuleHandle,
     kidx: u32,
     bb_idx: u32,
@@ -785,6 +832,18 @@ pub extern "C" fn nvd_air_block_instr(
             }
             c.num_operands = n as u32;
         }
+        AirInstrKind::InsertValue {
+            aggregate,
+            value,
+            indices,
+        } => {
+            if let [index] = indices.as_slice() {
+                c.opcode = 18;
+                c.num_operands = 2;
+                c.operands[..2].copy_from_slice(&[*aggregate, *value]);
+                c.subop = *index;
+            }
+        }
         AirInstrKind::ExtractValue { aggregate, indices } => {
             if let [index] = indices.as_slice() {
                 c.opcode = 17;
@@ -840,8 +899,11 @@ pub extern "C" fn nvd_air_block_instr(
     true
 }
 
+/// # Safety
+/// A non-null module must remain live for the duration of the call.
+/// Non-null outputs must be disjoint, aligned and writable.
 #[no_mangle]
-pub extern "C" fn nvd_air_phi_incoming(
+pub unsafe extern "C" fn nvd_air_phi_incoming(
     mod_ptr: *const NvdAirModuleHandle,
     kidx: u32,
     bb_idx: u32,
@@ -876,8 +938,13 @@ pub extern "C" fn nvd_air_phi_incoming(
     true
 }
 
+/// # Safety
+/// A non-null module must remain live for the duration of the call.
 #[no_mangle]
-pub extern "C" fn nvd_air_shader_stage(mod_ptr: *const NvdAirModuleHandle, index: u32) -> u32 {
+pub unsafe extern "C" fn nvd_air_shader_stage(
+    mod_ptr: *const NvdAirModuleHandle,
+    index: u32,
+) -> u32 {
     if mod_ptr.is_null() {
         return u32::MAX;
     }
@@ -890,8 +957,10 @@ pub extern "C" fn nvd_air_shader_stage(mod_ptr: *const NvdAirModuleHandle, index
         .map_or(u32::MAX, |entry| entry.stage)
 }
 
+/// # Safety
+/// A non-null module must remain live for the duration of the call.
 #[no_mangle]
-pub extern "C" fn nvd_air_shader_output_kind(
+pub unsafe extern "C" fn nvd_air_shader_output_kind(
     mod_ptr: *const NvdAirModuleHandle,
     index: u32,
 ) -> u32 {
@@ -905,4 +974,173 @@ pub extern "C" fn nvd_air_shader_output_kind(
         .kernels
         .get(index as usize)
         .map_or(0, |entry| entry.output_kind)
+}
+
+// Keep the parser-only static library independent of Mesa.
+#[cfg(feature = "mesa")]
+mod compiler {
+    use super::*;
+
+    // The public structs in include/nvd_air_compiler.h are shared with the C
+    // dispatchers in bridge/nvd_air_compiler.c. Mesa types stay inside nir_ffi.
+    #[repr(C)]
+    pub struct CompileOptions {
+        workgroup_size: [u32; 3],
+        want_nak_asm: bool,
+        dump_nir: bool,
+    }
+    #[repr(C)]
+    pub struct ThreadgroupMemory {
+        lengths: *const u32,
+        count: usize,
+    }
+    #[repr(C)]
+    #[derive(Default)]
+    pub struct CompileResult {
+        sass_code: *mut u8,
+        sass_size: u32,
+        sm_version: u32,
+        num_instrs: u32,
+        num_gprs: u32,
+        smem_bytes: u32,
+        num_barriers: u32,
+        workgroup_size: [u32; 3],
+        buffer_binding_mask: u32,
+        samples_texture_0: bool,
+        nak_asm: *mut c_char,
+    }
+
+    /// # Safety
+    /// C callers must supply live input buffers, an optional NUL-terminated name,
+    /// and disjoint writable outputs as documented in nvd_air_compiler.h.
+    /// A non-null header has room for all 32 SPH words.
+    #[no_mangle]
+    pub unsafe extern "C" fn nvd_air_rust_compile(
+        bytes: *const u8,
+        len: usize,
+        entry: *const c_char,
+        stage: u32,
+        opts: *const CompileOptions,
+        tg: *const ThreadgroupMemory,
+        out: *mut CompileResult,
+        scratch: *mut u32,
+        header: *mut u32,
+        err: *mut c_char,
+        err_len: usize,
+    ) -> bool {
+        use crate::{nir_ffi::Stage, pipeline};
+        // SAFETY: C supplies writable result storage, or null for optional outputs.
+        unsafe {
+            if !scratch.is_null() {
+                scratch.write(0)
+            }
+            if !out.is_null() {
+                out.write(CompileResult::default())
+            }
+        }
+        let result = std::panic::catch_unwind(|| -> Result<(), String> {
+            if out.is_null() {
+                return Err("out_result is NULL".into());
+            }
+            if bytes.is_null() || len < 4 || len > isize::MAX as usize {
+                return Err("invalid AIR bitcode buffer".into());
+            }
+            let stage = match stage {
+                0 => Stage::Compute,
+                1 => Stage::Vertex,
+                2 => Stage::Fragment,
+                _ => return Err("invalid shader stage".into()),
+            };
+            // SAFETY: caller keeps these C inputs alive through compilation. Null
+            // options select defaults, and lengths are checked before slicing.
+            let (data, name, options) = unsafe {
+                let data = slice::from_raw_parts(bytes, len);
+                let name = if entry.is_null() {
+                    None
+                } else {
+                    Some(
+                        CStr::from_ptr(entry)
+                            .to_str()
+                            .map_err(|_| "invalid UTF-8 entry name")?,
+                    )
+                };
+                let mut options = pipeline::Options::default();
+                if let Some(opts) = opts.as_ref() {
+                    options.workgroup_size = opts.workgroup_size;
+                    options.want_nak_asm = opts.want_nak_asm;
+                    options.dump_nir = opts.dump_nir;
+                }
+                if let Some(tg) = tg.as_ref().filter(|tg| tg.count != 0) {
+                    if tg.lengths.is_null() || tg.count > isize::MAX as usize / size_of::<u32>() {
+                        return Err("invalid threadgroup lengths".into());
+                    }
+                    options.threadgroup_lengths = slice::from_raw_parts(tg.lengths, tg.count);
+                }
+                (data, name, options)
+            };
+            let compiled = pipeline::compile_sm75(data, name, stage, &options)?;
+            let info = compiled.info;
+            if info.slm_size != 0 && scratch.is_null() {
+                return Err("shader requires a private scratch size output".into());
+            }
+            let sass_size =
+                u32::try_from(compiled.sass.len()).map_err(|_| "SASS binary too large")?;
+            let asm = compiled
+                .asm
+                .map(CString::new)
+                .transpose()
+                .map_err(|_| "invalid NAK assembly")?;
+            let result = CompileResult {
+                sass_code: Box::into_raw(compiled.sass.into_boxed_slice()).cast(),
+                sass_size,
+                sm_version: info.sm.into(),
+                num_instrs: info.num_instrs,
+                num_gprs: info.num_gprs.into(),
+                smem_bytes: info.smem_size.into(),
+                num_barriers: info.num_control_barriers.into(),
+                workgroup_size: info.local_size.map(u32::from),
+                buffer_binding_mask: compiled.buffer_binding_mask,
+                samples_texture_0: compiled.samples_texture_0,
+                nak_asm: asm.map_or(ptr::null_mut(), CString::into_raw),
+            };
+            // SAFETY: outputs have their declared sizes and never alias the inputs.
+            unsafe {
+                if !scratch.is_null() {
+                    scratch.write(info.slm_size)
+                }
+                if !header.is_null() {
+                    ptr::copy_nonoverlapping(info.sph.as_ptr(), header, info.sph.len())
+                }
+                out.write(result);
+            }
+            Ok(())
+        });
+        match result {
+            Ok(Ok(())) => return true,
+            Ok(Err(e)) => write_err(err, err_len, &e),
+            Err(_) => write_err(err, err_len, "internal AIR compiler error"),
+        }
+        false
+    }
+
+    /// # Safety
+    /// The pointer is null or a unique, unmodified result from this compiler.
+    #[no_mangle]
+    pub unsafe extern "C" fn nvd_air_compile_result_free(out: *mut CompileResult) {
+        // SAFETY: both allocations were transferred above. Restore the original
+        // slice length and clear the result so a repeated free is harmless.
+        unsafe {
+            let Some(out) = out.as_mut() else { return };
+            let old = std::mem::take(out);
+            if !old.sass_code.is_null() {
+                drop(Box::from_raw(ptr::slice_from_raw_parts_mut(
+                    old.sass_code,
+                    old.sass_size as usize,
+                )));
+            }
+            if !old.nak_asm.is_null() {
+                drop(CString::from_raw(old.nak_asm))
+            }
+        }
+    }
 }

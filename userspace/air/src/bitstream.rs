@@ -154,7 +154,7 @@ impl<'a> BitCursor<'a> {
     }
 
     pub fn read_vbr(&mut self, width: u32) -> Result<u64> {
-        if width < 2 || width > 32 {
+        if !(2..=32).contains(&width) {
             return Err(err(format!("invalid VBR width {}", width)));
         }
         let cont = 1u64 << (width - 1);

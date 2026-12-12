@@ -185,12 +185,17 @@ main(int argc, char **argv)
             fprintf(stderr, "  arg[%u] '%s' (%s): [[buffer(%u)]] addrspace=%u access=%u\n",
                     arg.arg_index, arg.name, arg.type_name,
                     arg.buffer_index, arg.address_space, arg.access);
+         } else if (arg.kind == NVD_AIR_ARG_TEXTURE || arg.kind == NVD_AIR_ARG_SAMPLER) {
+            fprintf(stderr, "  arg[%u] '%s' (%s): [[%s(%u)]]\n",
+                    arg.arg_index, arg.name, arg.type_name,
+                    arg.kind == NVD_AIR_ARG_TEXTURE ? "texture" : "sampler", arg.buffer_index);
          } else {
             fprintf(stderr, "  arg[%u] '%s' (%s): sysval kind=%u\n",
                     arg.arg_index, arg.name, arg.type_name, arg.kind);
          }
       }
    }
+   uint32_t stage = nvd_air_shader_stage(mod, (uint32_t)kidx);
    nvd_air_free(mod);
 
    nvd_air_compile_opts_t opts = {
@@ -199,12 +204,25 @@ main(int argc, char **argv)
       .dump_nir = dump_nir,
    };
    nvd_air_compile_result_t res;
-   uint32_t scratch_bytes;
+   uint32_t scratch_bytes = 0;
    err_buf[0] = '\0';
 
-   if (!nvd_air_compile_compute_sm75_with_memory(air_bytes, air_len, entry_name, &opts,
-                                                 &threadgroup, &res, &scratch_bytes,
-                                                 err_buf, sizeof(err_buf))) {
+   bool ok;
+   if (stage == 0) {
+      ok = nvd_air_compile_compute_sm75_with_memory(air_bytes, air_len, entry_name, &opts,
+                                                    &threadgroup, &res, &scratch_bytes,
+                                                    err_buf, sizeof(err_buf));
+   } else {
+      nvd_air_graphics_result_t graphics;
+      ok = nvd_air_compile_graphics_sm75_with_options(air_bytes, air_len, entry_name,
+                                                     stage, &opts, &graphics, err_buf, sizeof(err_buf));
+      res = graphics.code;
+      if (ok)
+         fprintf(stderr, "%s, SPH[0]=0x%08x, texture(0)=%s\n",
+                 stage == 1 ? "vertex" : "fragment", graphics.header[0],
+                 res.samples_texture_0 ? "yes" : "no");
+   }
+   if (!ok) {
       fprintf(stderr, "%s: compilation failed: %s\n", in_path, err_buf);
       free(air_bytes);
       return EXIT_FAILURE;
@@ -220,11 +238,13 @@ main(int argc, char **argv)
       goto cleanup;
    }
 
-   fprintf(stderr, "sm_%u, %u bytes, %u instructions, %u GPRs, "
-           "workgroup %ux%ux%u, %u B shared, %u control barriers, %u B scratch/thread\n",
-           res.sm_version, res.sass_size, res.num_instrs, res.num_gprs,
-           res.workgroup_size[0], res.workgroup_size[1], res.workgroup_size[2],
-           res.smem_bytes, res.num_barriers, scratch_bytes);
+   fprintf(stderr, "sm_%u, %u bytes, %u instructions, %u GPRs",
+           res.sm_version, res.sass_size, res.num_instrs, res.num_gprs);
+   if (stage == 0)
+      fprintf(stderr, ", workgroup %ux%ux%u, %u B shared, %u control barriers, %u B scratch/thread",
+              res.workgroup_size[0], res.workgroup_size[1], res.workgroup_size[2],
+              res.smem_bytes, res.num_barriers, scratch_bytes);
+   fputc('\n', stderr);
 
    exit_code = EXIT_SUCCESS;
 

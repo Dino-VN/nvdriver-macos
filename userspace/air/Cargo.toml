@@ -1,0 +1,10 @@
+[package]
+name = "nvd-air"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Clean-room LLVM Bitstream and Apple AIR bitcode parser for nvdriver-macos"
+
+[lib]
+name = "nvd_air"
+crate-type = ["rlib", "staticlib"]

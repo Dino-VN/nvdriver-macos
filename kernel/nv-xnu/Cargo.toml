@@ -1,0 +1,29 @@
+[package]
+name = "nv-xnu"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
+
+[lib]
+name = "nv_xnu"
+crate-type = ["staticlib"]
+
+[dependencies]
+nv-core = { path = "../../core/nv-core" }
+nv-core-abi = { path = "../../core/nv-core-abi" }
+nv-display = { path = "../nv-display" }
+nvd-uapi = { path = "../../userspace/rmapi/nvd-uapi", default-features = false }
+
+[profile.dev]
+panic = "abort"
+
+[profile.release]
+panic = "abort"
+codegen-units = 1
+opt-level = 2
+# Disable LTO so we can pass `-C embed-bitcode=no`: Rust nightly embeds LLVM 23
+# bitcode into non-LTO archive members (e.g. compiler_builtins), which Xcode's
+# Apple LLVM 21 `nm`/`ld` cannot parse.
+lto = false
+overflow-checks = true

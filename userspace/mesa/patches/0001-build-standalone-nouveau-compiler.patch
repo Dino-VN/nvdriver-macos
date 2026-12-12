@@ -1,0 +1,185 @@
+diff --git a/meson.build b/meson.build
+index 59d30c8..7a1af30 100644
+--- a/meson.build
++++ b/meson.build
+@@ -311,6 +311,7 @@ with_imagination_vk = _vulkan_drivers.contains('imagination')
+ with_imagination_srv = get_option('imagination-srv')
+ with_microsoft_vk = _vulkan_drivers.contains('microsoft-experimental')
+ with_nouveau_vk = _vulkan_drivers.contains('nouveau')
++with_nouveau_compiler = with_nouveau_vk or get_option('nouveau-compiler')
+ with_asahi_vk = _vulkan_drivers.contains('asahi')
+ with_gfxstream_vk = _vulkan_drivers.contains('gfxstream')
+ with_kosmickrisp_vk = _vulkan_drivers.contains('kosmickrisp')
+@@ -397,7 +398,7 @@ with_any_intel = [
+   with_intel_tools,
+   with_intel_vk,
+ ].contains(true)
+-with_any_nouveau = with_gallium_nouveau or with_nouveau_vk
++with_any_nouveau = with_gallium_nouveau or with_nouveau_compiler
+ with_any_panfrost = [
+   with_gallium_panfrost,
+   with_panfrost_vk,
+@@ -930,7 +931,7 @@ with_virtgpu_kumquat = get_option('virtgpu_kumquat') and with_gfxstream_vk
+
+ with_any_rust = [
+   with_gallium_rusticl,
+-  with_nouveau_vk,
++  with_nouveau_compiler,
+   with_panfrost_rust,
+   with_tools.contains('etnaviv'),
+   with_virtgpu_kumquat,
+@@ -1062,6 +1063,7 @@ endif
+ with_gfx_compute = [
+   with_any_opengl,
+   with_any_vk,
++  with_nouveau_compiler,
+   with_clc,
+   with_gallium_va and with_video_encode,
+   with_gallium_mediafoundation and with_video_encode,
+diff --git a/meson.options b/meson.options
+index beb2837..b5b7c3c 100644
+--- a/meson.options
++++ b/meson.options
+@@ -201,6 +201,13 @@ option(
+                 'will be built'
+ )
+
++option(
++  'nouveau-compiler',
++  type : 'boolean',
++  value : false,
++  description : 'Build the standalone Nouveau compiler and image layout libraries',
++)
++
+ # Note that the freedreno gallium driver doesn't support KGSL.
+ # On those systems, zink with Turnip should be used instead.
+ # WSL is only supported for the replay tool.
+diff --git a/src/compiler/meson.build b/src/compiler/meson.build
+index 68f0832..49eb231 100644
+--- a/src/compiler/meson.build
++++ b/src/compiler/meson.build
+@@ -73,6 +73,6 @@ if with_gallium
+ endif
+ subdir('isaspec')
+
+-if with_nouveau_vk or with_tools.contains('etnaviv') or with_panfrost_rust
++if with_nouveau_compiler or with_tools.contains('etnaviv') or with_panfrost_rust
+   subdir('rust')
+ endif
+diff --git a/src/compiler/nir/meson.build b/src/compiler/nir/meson.build
+index 436e371..324a88d 100644
+--- a/src/compiler/nir/meson.build
++++ b/src/compiler/nir/meson.build
+@@ -84,6 +84,7 @@ with_nir_headers_only = not with_gfx_compute or (
+   not [
+     with_gallium_va,
+     with_any_vk,
++    with_nouveau_compiler,
+     with_gallium_rusticl,
+     with_microsoft_clc,
+     with_spirv_to_dxil,
+diff --git a/src/nouveau/compiler/meson.build b/src/nouveau/compiler/meson.build
+index 98d2e46..995b4b8 100644
+--- a/src/nouveau/compiler/meson.build
++++ b/src/nouveau/compiler/meson.build
+@@ -40,12 +40,17 @@ libnak_deps = [
+   idep_nil_h,
+ ]
+
++nak_bindgen_c_args = pre_args
++nak_bindgen_deps = libnak_deps
++if with_nouveau_vk
++  nak_bindgen_c_args += '-DNAK_BINDGEN_NOUVEAU_DRM'
++  nak_bindgen_deps += [dep_libdrm, idep_nouveau_ws]
++endif
++
+ _nak_bindings_rs = rust.bindgen(
+   input : ['nak_bindings.h'],
+   output : 'nak_bindings.rs',
+-  c_args : [
+-    pre_args,
+-  ],
++  c_args : nak_bindgen_c_args,
+   args : [
+     bindgen_output_args,
+     compiler_rs_bindgen_blocklist,
+@@ -65,11 +70,7 @@ _nak_bindings_rs = rust.bindgen(
+     '--no-prepend-enum-name',
+     '--with-derive-default',
+   ],
+-  dependencies : [
+-    dep_libdrm,
+-    idep_nouveau_ws,
+-    libnak_deps,
+-  ],
++  dependencies : nak_bindgen_deps,
+ )
+
+ _libnak_bindings_rs = static_library(
+@@ -119,7 +120,7 @@ _libnak_rs = static_library(
+ #
+ # Also, don't build on Android because we do cross-builds and, unlike most
+ # tests, these depend on libdrm and that confuses the build system.
+-if with_tests and get_option('b_sanitize') == 'none' and not with_platform_android
++if with_nouveau_vk and with_tests and get_option('b_sanitize') == 'none' and not with_platform_android
+   rust.test(
+     'nak',
+     _libnak_rs,
+diff --git a/src/nouveau/compiler/nak_bindings.h b/src/nouveau/compiler/nak_bindings.h
+index e766da1..362ea29 100644
+--- a/src/nouveau/compiler/nak_bindings.h
++++ b/src/nouveau/compiler/nak_bindings.h
+@@ -5,6 +5,7 @@
+
+ #include "nak_private.h"
+
++#ifdef NAK_BINDGEN_NOUVEAU_DRM
+ #include "nouveau_bo.h"
+ #include "nouveau_context.h"
+ #include "nouveau_device.h"
+@@ -18,3 +19,4 @@
+ enum ENUM_PACKED drm_rs_ioctls {
+    DRM_RS_IOCTL(NOUVEAU_EXEC),
+ };
++#endif
+diff --git a/src/nouveau/headers/meson.build b/src/nouveau/headers/meson.build
+index b3a0273..18ffe0d 100644
+--- a/src/nouveau/headers/meson.build
++++ b/src/nouveau/headers/meson.build
+@@ -132,8 +132,8 @@ executable(
+ nouveau_util_py = files('util.py')
+ nouveau_util_py_path = meson.current_source_dir()
+
+-# Only generate Rust bindings for NVK
+-if with_nouveau_vk
++# Generate Rust bindings for NAK and NVK.
++if with_nouveau_compiler
+   cl_rs_generated = []
+   foreach cl : nv_classes
+     cl_rs_generated += custom_target(
+diff --git a/src/nouveau/meson.build b/src/nouveau/meson.build
+index de6d458..9913b6d 100644
+--- a/src/nouveau/meson.build
++++ b/src/nouveau/meson.build
+@@ -2,13 +2,18 @@
+ # SPDX-License-Identifier: MIT
+
+ subdir('headers')
+-subdir('drm')
+-subdir('winsys')
+-if with_nouveau_vk
++if with_gallium_nouveau or with_nouveau_vk
++  subdir('drm')
++  subdir('winsys')
++endif
++if with_nouveau_compiler
+   subdir('rust')
+   subdir('nil')
+   subdir('compiler')
+ endif
++if get_option('nouveau-compiler') and fs.is_file('nvd-shaderc/meson.build')
++  subdir('nvd-shaderc')
++endif
+ if with_tools.contains('drm-shim')
+   subdir('drm-shim')
+ endif

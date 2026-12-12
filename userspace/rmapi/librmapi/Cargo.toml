@@ -1,0 +1,17 @@
+[package]
+name = "librmapi"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Clean-room userspace NVIDIA RM API library over macOS NVDUserClient (IOKit) and MockTransport"
+
+[lib]
+name = "rmapi"
+crate-type = ["rlib", "staticlib"]
+
+[features]
+default = ["cabi"]
+cabi = []
+
+[dependencies]
+nvd-uapi = { path = "../nvd-uapi" }

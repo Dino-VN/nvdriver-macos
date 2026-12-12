@@ -1,0 +1,537 @@
+/* SPDX-License-Identifier: MIT
+ *
+ * NVDMTLDevice: subclass of Metal.framework's _MTLDevice (Option A in
+ * docs/METAL-PLUGIN-ABI.md).
+ */
+
+#import "NVDMTLPrivate.h"
+#import <objc/runtime.h>
+#include "nvd_mock_backend.h"
+#include "nvd_pcie_rate.h"
+#include "nvd_rmapi_backend.h"
+
+#include <string.h>
+
+static NSError *
+nvdMakeError(NSInteger code, NSString *message)
+{
+    return [NSError errorWithDomain:@"org.nvdriver.NVDMetal"
+                               code:code
+                           userInfo:@{ NSLocalizedDescriptionKey : message ?: @"NVDMetal error" }];
+}
+
+// IOPCIFamilyDefinitions.h publishes these numbers on the PCI service.
+// Read registry metadata only. Do not open the GPU or read configuration space.
+static uint32_t nvdLinkNumber(io_registry_entry_t entry, CFStringRef key)
+{
+    CFTypeRef value = IORegistryEntryCreateCFProperty(entry, key, kCFAllocatorDefault, 0);
+    if (!value) return 0;
+    int64_t number = 0;
+    BOOL valid = CFGetTypeID(value) == CFNumberGetTypeID() &&
+        CFNumberGetValue((CFNumberRef)value, kCFNumberSInt64Type, &number);
+    CFRelease(value);
+    return valid && number > 0 && number <= UINT32_MAX ? (uint32_t)number : 0;
+}
+
+static uint64_t nvdTransferRate(io_service_t accelerator)
+{
+    io_registry_entry_t gpu = IO_OBJECT_NULL, parent = IO_OBJECT_NULL;
+    if (!accelerator || IORegistryEntryGetParentEntry(accelerator, kIOServicePlane, &gpu) != KERN_SUCCESS)
+        return 0;
+    uint32_t capability = nvdLinkNumber(gpu, CFSTR("IOPCIExpressLinkCapabilities"));
+    uint32_t status = nvdLinkNumber(gpu, CFSTR("IOPCIExpressLinkStatus"));
+    uint32_t bridge = 0;
+    if (IORegistryEntryGetParentEntry(gpu, kIOServicePlane, &parent) == KERN_SUCCESS) {
+        bridge = nvdLinkNumber(parent, CFSTR("IOPCIExpressLinkCapabilities"));
+        IOObjectRelease(parent);
+    }
+    IOObjectRelease(gpu);
+    return nvd_pcie_max_rate(capability, bridge, status);
+}
+
+@implementation NVDMTLDevice {
+    nvd_backend_t *_backend;
+    BOOL _ownsBackend;
+    nvd_device_info_t _info;
+    io_service_t _acceleratorPort;
+    uint64_t _registryID;
+    uint64_t _maxTransferRate;
+}
+
+@synthesize backend = _backend;
+
++ (void)load
+{
+    // MTLAddDevice tests the canonical Metal.framework protocol identity.
+    // See docs/METAL-PLUGIN-ABI.md, System-device discovery.
+    Protocol *deviceSPI = objc_getProtocol("MTLDeviceSPI");
+    if (deviceSPI)
+        class_addProtocol(self, deviceSPI);
+}
+
+// Metal.framework's MTLIOAccelService records the service object on the
+// vendor device during system-device registration. NVDMetal owns the
+// accelerator transport directly, so the registration hook is intentionally
+// metadata-only.
+- (void)_setAcceleratorService:(id)service
+{
+    (void)service;
+}
+
++ (nullable instancetype)newOfflineMockDevice
+{
+    nvd_backend_t *mock = nvd_mock_backend_create();
+    if (!mock)
+        return nil;
+    return [[self alloc] initWithBackend:mock ownsBackend:YES];
+}
+
++ (nullable instancetype)newOfflineRmapiDevice
+{
+    nvd_backend_t *rmapi = nvd_rmapi_backend_create_mock();
+    if (!rmapi)
+        return nil;
+    return [[self alloc] initWithBackend:rmapi ownsBackend:YES];
+}
+
+/* Every failure path must run [super init] before returning nil. Under ARC a
+ * nil return releases self, which runs -[_MTLDevice dealloc]; on an object that
+ * never ran -[_MTLDevice init] that dealloc calls dispatch_release(NULL) and
+ * crashes. Measured on hardware 2026-12-09: WindowServer crash-looped in
+ * -[NVDMTLDevice initWithAcceleratorPort:] -> dealloc -> dispatch_release
+ * (/Library/Logs/DiagnosticReports/WindowServer-2026-12-09-011827.ips). */
+- (nullable instancetype)initWithBackend:(nvd_backend_t *)backend
+                             ownsBackend:(BOOL)ownsBackend
+{
+    self = [super init];
+    if (!self) {
+        if (backend && ownsBackend && backend->ops && backend->ops->destroy)
+            backend->ops->destroy(backend);
+        return nil;
+    }
+    if (!backend || !backend->ops)
+        return nil;
+
+    _backend = backend;
+    _ownsBackend = ownsBackend;
+    _acceleratorPort = IO_OBJECT_NULL;
+    _registryID = 0x4E56443032303630ULL; /* "NVD02060" synthetic ID for offline mode */
+    memset(&_info, 0, sizeof(_info));
+    _backend->ops->get_device_info(_backend, &_info);
+    return self;
+}
+
+- (nullable instancetype)initWithAcceleratorPort:(io_service_t)port
+{
+    if (port == IO_OBJECT_NULL) {
+        /* Backend may be NULL; initWithBackend: still runs [super init]. */
+        return [self initWithBackend:nvd_mock_backend_create() ownsBackend:YES];
+    }
+
+    nvd_backend_t *backend = IOObjectConformsTo(port, "NVDAccel2")
+        ? nvd_rmapi_backend_create_accelerator(port)
+        : nvd_rmapi_backend_create_live();
+    self = [self initWithBackend:backend ownsBackend:YES];
+    if (self) {
+        IOObjectRetain(port);
+        _acceleratorPort = port;
+        _maxTransferRate = nvdTransferRate(port);
+        uint64_t regID = 0;
+        if (IORegistryEntryGetRegistryEntryID(port, &regID) == KERN_SUCCESS && regID != 0) {
+            _registryID = regID;
+        }
+    }
+    return self;
+}
+
+- (void)dealloc
+{
+    if (_backend && _ownsBackend && _backend->ops && _backend->ops->destroy) {
+        _backend->ops->destroy(_backend);
+    }
+    _backend = NULL;
+    if (_acceleratorPort != IO_OBJECT_NULL) {
+        IOObjectRelease(_acceleratorPort);
+        _acceleratorPort = IO_OBJECT_NULL;
+    }
+}
+
+#pragma mark - Device Identity & Capabilities
+
+- (NSString *)name
+{
+    return [NSString stringWithUTF8String:_info.name[0] ? _info.name : "NVDMetal Device"];
+}
+
+- (NSString *)vendorName
+{
+    return [NSString stringWithUTF8String:_info.vendor[0] ? _info.vendor : "NVIDIA"];
+}
+
+- (NSString *)familyName
+{
+    return [NSString stringWithUTF8String:_info.family[0] ? _info.family : "Turing TU106"];
+}
+
+- (NSString *)productName
+{
+    return self.name;
+}
+
+- (NSUInteger)featureProfile
+{
+    /* macOS GPU Family 2 profile (matches MTLGPUFamilyMac2). */
+    return 10002;
+}
+
+- (NSUInteger)llvmVersion
+{
+    /* Matches /System/Library/PrivateFrameworks/GPUCompiler.framework/Versions/32023. */
+    return 32023;
+}
+
+// _MTLDevice's acceleratorPort SPI is I16@0:8 and its default returns zero.
+// QuartzCore/IOAccel callers need the retained service used by this device.
+- (io_service_t)acceleratorPort
+{
+    return _acceleratorPort;
+}
+
+- (uint64_t)registryID
+{
+    return _registryID;
+}
+
+- (MTLSize)maxThreadsPerThreadgroup
+{
+    NSUInteger m = _info.max_threads_per_threadgroup ? _info.max_threads_per_threadgroup : 1024;
+    return MTLSizeMake(m, m, 64);
+}
+
+- (NSUInteger)maxThreadgroupMemoryLength
+{
+    return _info.max_threadgroup_memory_bytes ? _info.max_threadgroup_memory_bytes : (48 * 1024);
+}
+
+// SDK MTLDevice.h: uint64_t, bytes per second. Unknown links and offline
+// devices report zero rather than advertising fabricated bandwidth.
+- (uint64_t)maxTransferRate
+{
+    return _maxTransferRate;
+}
+
+- (NSUInteger)maxBufferLength
+{
+    return _info.max_buffer_length ? (NSUInteger)_info.max_buffer_length : (256ULL * 1024 * 1024);
+}
+
+// SkyLight 25G342 queries these IOAccel SPI limits during compositor init.
+// _MTLDevice's unpopulated capability table otherwise returns zero. Match
+// NVDMTLTexture::initWithBuffer's existing 2D extent validation.
+- (NSUInteger)maxTextureWidth2D { return 16384; }
+- (NSUInteger)maxTextureHeight2D { return 16384; }
+
+- (uint64_t)recommendedMaxWorkingSetSize
+{
+    return _info.vram_bytes ? _info.vram_bytes : (6ULL * 1024 * 1024 * 1024);
+}
+
+// CoreImage also queries MTLIOAccelDevice's dedicatedMemorySize byte count.
+- (NSUInteger)dedicatedMemorySize
+{
+    return (NSUInteger)_info.vram_bytes;
+}
+
+// MTLIOAccelDevice's sharedMemorySize SPI returns a byte count (Q16@0:8).
+// CoreImage uses it when creating a device context. Shared buffers in this
+// backend use host system memory, whose physical capacity is reported here.
+- (NSUInteger)sharedMemorySize
+{
+    return (NSUInteger)NSProcessInfo.processInfo.physicalMemory;
+}
+
+// Metal 487.4.4 MTLIOAccelDevice declares c16@0:8. SkyLight's
+// CompositorMetal::new_compositor queries this at login (25G342 crash report
+// WindowServer-2026-12-11-170543.ips). Our queues have fixed priority and
+// reject priority changes, so the device must report no priority bands.
+- (BOOL)supportPriorityBand
+{
+    return NO;
+}
+
+- (BOOL)hasUnifiedMemory
+{
+    return _info.has_unified_memory ? YES : NO;
+}
+
+- (BOOL)isLowPower
+{
+    return NO;
+}
+
+- (BOOL)isHeadless
+{
+    return (_acceleratorPort == IO_OBJECT_NULL) ? YES : NO;
+}
+
+- (BOOL)isRemovable
+{
+    return NO;
+}
+
+- (BOOL)supportsFamily:(MTLGPUFamily)gpuFamily
+{
+    (void)gpuFamily;
+    // A Metal family promises every required feature in that family. This
+    // driver currently exposes a tested graphics/compute subset and does
+    // not yet meet a complete family, including Common1 or Mac2.
+    return NO;
+}
+
+- (BOOL)supportsFeatureSet:(MTLFeatureSet)featureSet
+{
+    (void)featureSet;
+    return NO;
+}
+
+- (BOOL)isDepth24Stencil8PixelFormatSupported
+{
+    // The render encoder currently supports color attachments only.
+    return NO;
+}
+
+- (BOOL)supportsTextureSampleCount:(NSUInteger)sampleCount
+{
+    return sampleCount == 1;
+}
+
+#pragma mark - Command Queues
+
+- (nullable id<MTLCommandQueue>)newCommandQueue
+{
+    return [[NVDMTLCommandQueue alloc] initWithNVDDevice:self maxCommandBufferCount:64];
+}
+
+- (nullable id<MTLCommandQueue>)newCommandQueueWithMaxCommandBufferCount:(NSUInteger)maxCommandBufferCount
+{
+    return [[NVDMTLCommandQueue alloc] initWithNVDDevice:self
+                                   maxCommandBufferCount:maxCommandBufferCount];
+}
+
+- (nullable id<MTLCommandQueue>)newCommandQueueWithDescriptor:(MTLCommandQueueDescriptor *)descriptor
+{
+    NSUInteger count = descriptor ? descriptor.maxCommandBufferCount : 64;
+    return [[NVDMTLCommandQueue alloc] initWithNVDDevice:self maxCommandBufferCount:count];
+}
+
+#pragma mark - Resources
+
+- (MTLSizeAndAlign)heapBufferSizeAndAlignWithLength:(NSUInteger)length options:(MTLResourceOptions)options
+{
+    return [NVDMTLHeap bufferLayout:length options:options limit:self.maxBufferLength];
+}
+
+- (MTLSizeAndAlign)heapTextureSizeAndAlignWithDescriptor:(MTLTextureDescriptor *)descriptor
+{
+    return [NVDMTLHeap textureLayout:descriptor limit:self.maxBufferLength];
+}
+
+- (nullable id<MTLHeap>)newHeapWithDescriptor:(MTLHeapDescriptor *)descriptor
+{
+    return [[NVDMTLHeap alloc] initWithDevice:self descriptor:descriptor];
+}
+
+
+- (nullable id<MTLDepthStencilState>)newDepthStencilStateWithDescriptor:(MTLDepthStencilDescriptor *)descriptor
+{
+    return [[NVDMTLDepthStencilState alloc] initWithDevice:self descriptor:descriptor];
+}
+
+- (NSUInteger)minimumLinearTextureAlignmentForPixelFormat:(MTLPixelFormat)format
+{
+    return (format == MTLPixelFormatRGBA8Unorm || format == MTLPixelFormatBGRA8Unorm) ? 128 : 0;
+}
+
+- (nullable id<MTLSamplerState>)newSamplerStateWithDescriptor:(MTLSamplerDescriptor *)descriptor
+{
+    return [[NVDMTLSamplerState alloc] initWithDevice:self descriptor:descriptor];
+}
+
+- (nullable id<MTLBuffer>)newBufferWithLength:(NSUInteger)length
+                                      options:(MTLResourceOptions)options
+{
+    return [[NVDMTLBuffer alloc] initWithNVDDevice:self
+                                            length:length
+                                           options:options
+                                      initialBytes:NULL];
+}
+
+- (nullable id<MTLBuffer>)newBufferWithBytes:(const void *)pointer
+                                      length:(NSUInteger)length
+                                     options:(MTLResourceOptions)options
+{
+    return [[NVDMTLBuffer alloc] initWithNVDDevice:self
+                                            length:length
+                                           options:options
+                                      initialBytes:pointer];
+}
+
+- (nullable id<MTLBuffer>)newBufferWithBytesNoCopy:(void *)pointer
+                                            length:(NSUInteger)length
+                                           options:(MTLResourceOptions)options
+                                       deallocator:(void (^_Nullable)(void *pointer, NSUInteger length))deallocator
+{
+    /* Skeleton copies into backend buffer and invokes deallocator on drop if needed. */
+    id<MTLBuffer> buf = [[NVDMTLBuffer alloc] initWithNVDDevice:self
+                                                         length:length
+                                                        options:options
+                                                   initialBytes:pointer];
+    if (deallocator && pointer) {
+        deallocator(pointer, length);
+    }
+    return buf;
+}
+
+- (nullable id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)descriptor
+{
+    return [[NVDMTLTexture alloc] initWithNVDDevice:self descriptor:descriptor];
+}
+
+- (nullable id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)descriptor
+                                         iosurface:(IOSurfaceRef)surface
+                                             plane:(NSUInteger)plane
+{
+    return [[NVDMTLTexture alloc] initWithNVDDevice:self descriptor:descriptor iosurface:surface plane:plane];
+}
+
+#pragma mark - Libraries & Compute Pipelines
+
+- (nullable id<MTLRenderPipelineState>)newRenderPipelineStateWithDescriptor:(MTLRenderPipelineDescriptor *)descriptor
+                                                                    error:(NSError *__autoreleasing _Nullable *)error
+{
+    return [[NVDMTLRenderPipelineState alloc] initWithDevice:self descriptor:descriptor error:error];
+}
+
+- (nullable id<MTLRenderPipelineState>)newRenderPipelineStateWithDescriptor:(MTLRenderPipelineDescriptor *)descriptor
+    options:(MTLPipelineOption)options reflection:(MTLAutoreleasedRenderPipelineReflection *_Nullable)reflection
+    error:(NSError *__autoreleasing _Nullable *)error
+{
+    (void)options;
+    if (reflection) *reflection = nil;
+    return [self newRenderPipelineStateWithDescriptor:descriptor error:error];
+}
+
+- (NVDMTLLibrary *)newOfflineLibraryWithFunctions:(NSDictionary<NSString *, NSData *> *)functions
+                                           irKind:(nvd_shader_ir_kind_t)irKind
+{
+    return [[NVDMTLLibrary alloc] initWithNVDDevice:self
+                                          functions:functions
+                                             irKind:irKind];
+}
+
+- (nullable id<MTLComputePipelineState>)newComputePipelineStateWithFunction:(id<MTLFunction>)computeFunction
+                                                                      error:(NSError *__autoreleasing _Nullable *)error
+{
+    MTLComputePipelineDescriptor *desc = [[MTLComputePipelineDescriptor alloc] init];
+    desc.computeFunction = computeFunction;
+    return [self newComputePipelineStateWithDescriptor:desc
+                                               options:MTLPipelineOptionNone
+                                            reflection:nil
+                                                 error:error];
+}
+
+- (nullable id<MTLComputePipelineState>)newComputePipelineStateWithFunction:(id<MTLFunction>)computeFunction
+                                                                    options:(MTLPipelineOption)options
+                                                                 reflection:(MTLAutoreleasedComputePipelineReflection *_Nullable)reflection
+                                                                      error:(NSError *__autoreleasing _Nullable *)error
+{
+    MTLComputePipelineDescriptor *desc = [[MTLComputePipelineDescriptor alloc] init];
+    desc.computeFunction = computeFunction;
+    return [self newComputePipelineStateWithDescriptor:desc
+                                               options:options
+                                            reflection:reflection
+                                                 error:error];
+}
+
+- (nullable id<MTLComputePipelineState>)newComputePipelineStateWithDescriptor:(MTLComputePipelineDescriptor *)descriptor
+                                                                      options:(MTLPipelineOption)options
+                                                                   reflection:(MTLAutoreleasedComputePipelineReflection *_Nullable)reflection
+                                                                        error:(NSError *__autoreleasing _Nullable *)error
+{
+    (void)options;
+    if (reflection)
+        *reflection = nil;
+
+    id<MTLFunction> fn = descriptor.computeFunction;
+    if (!fn) {
+        if (error)
+            *error = nvdMakeError(1, @"MTLComputePipelineDescriptor.computeFunction is nil");
+        return nil;
+    }
+
+    nvd_shader_compile_req_t req;
+    memset(&req, 0, sizeof(req));
+    req.entry_name = fn.name.UTF8String ?: "main";
+
+    NSData *irData = nil;
+    if ([fn isKindOfClass:[NVDMTLFunction class]]) {
+        NVDMTLFunction *nvdFn = (NVDMTLFunction *)fn;
+        req.ir_kind = nvdFn.irKind;
+        irData = [nvdFn bitcodeData];
+    } else if ([fn respondsToSelector:@selector(bitcodeData)]) {
+        irData = [(id)fn bitcodeData];
+        req.ir_kind = irData ? NVD_SHADER_IR_AIR : NVD_SHADER_IR_STUB;
+    } else {
+        req.ir_kind = NVD_SHADER_IR_STUB;
+    }
+
+    if (irData && irData.length > 0) {
+        req.ir_bytes = irData.bytes;
+        req.ir_size = irData.length;
+    }
+
+    nvd_shader_info_t shaderInfo;
+    memset(&shaderInfo, 0, sizeof(shaderInfo));
+    char errBuf[256];
+    errBuf[0] = '\0';
+
+    nvd_shader_t *shader = _backend->ops->shader_compile(
+        _backend, &req, &shaderInfo, errBuf, sizeof(errBuf));
+    if (!shader) {
+        if (error) {
+            NSString *msg = errBuf[0] ? [NSString stringWithUTF8String:errBuf] : @"shader compilation failed";
+            *error = nvdMakeError(2, msg);
+        }
+        return nil;
+    }
+
+    return [[NVDMTLComputePipelineState alloc] initWithNVDDevice:self
+                                                   backendShader:shader
+                                                      shaderInfo:&shaderInfo
+                                                           label:descriptor.label];
+}
+
+- (void)newComputePipelineStateWithFunction:(id<MTLFunction>)computeFunction
+                          completionHandler:(MTLNewComputePipelineStateCompletionHandler)completionHandler
+{
+    NSError *err = nil;
+    id<MTLComputePipelineState> pso = [self newComputePipelineStateWithFunction:computeFunction error:&err];
+    if (completionHandler)
+        completionHandler(pso, err);
+}
+
+- (void)newComputePipelineStateWithDescriptor:(MTLComputePipelineDescriptor *)descriptor
+                                      options:(MTLPipelineOption)options
+                            completionHandler:(MTLNewComputePipelineStateWithReflectionCompletionHandler)completionHandler
+{
+    NSError *err = nil;
+    MTLComputePipelineReflection *refl = nil;
+    id<MTLComputePipelineState> pso = [self newComputePipelineStateWithDescriptor:descriptor
+                                                                          options:options
+                                                                       reflection:&refl
+                                                                            error:&err];
+    if (completionHandler)
+        completionHandler(pso, refl, err);
+}
+
+@end

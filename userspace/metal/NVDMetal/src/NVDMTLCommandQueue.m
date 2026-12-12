@@ -1,0 +1,441 @@
+/* SPDX-License-Identifier: MIT
+ *
+ * NVDMTLCommandQueue & NVDMTLCommandBuffer.
+ */
+
+#import "NVDMTLPrivate.h"
+#import <IOSurface/IOSurface.h>
+#include "nvd_rmapi_backend.h"
+
+#include <stdlib.h>
+#include <stdatomic.h>
+#include <string.h>
+
+#pragma mark - NVDMTLCommandQueue
+
+@implementation NVDMTLCommandQueue {
+    NVDMTLDevice *_nvdDevice;
+    nvd_queue_t *_backendQueue;
+    dispatch_queue_t _completionQueue;
+}
+
+@synthesize nvdDevice = _nvdDevice;
+@synthesize backendQueue = _backendQueue;
+
+- (nullable instancetype)initWithNVDDevice:(NVDMTLDevice *)device
+                     maxCommandBufferCount:(NSUInteger)maxCount
+{
+    if (!device)
+        return nil;
+    self = [super initWithDevice:device maxCommandBufferCount:maxCount ? maxCount : 64];
+    if (!self)
+        return nil;
+
+    _nvdDevice = device;
+    nvd_backend_t *backend = device.backend;
+    _backendQueue = backend->ops->queue_create(backend, (uint32_t)(maxCount ? maxCount : 64));
+    if (!_backendQueue)
+        return nil;
+    return self;
+}
+
+- (void)dealloc
+{
+    if (_backendQueue && _nvdDevice && _nvdDevice.backend) {
+        _nvdDevice.backend->ops->queue_destroy(_nvdDevice.backend, _backendQueue);
+    }
+    _backendQueue = NULL;
+}
+
+- (id<MTLDevice>)device
+{
+    return _nvdDevice;
+}
+
+// MTLIOAccelCommandQueue SPI on 25G342: v24@0:8@16. SkyLight sets a
+// completion queue in CompositorMetal::new_compositor before submitting work.
+- (void)setCompletionQueue:(nullable dispatch_queue_t)queue
+{
+    @synchronized (self) { _completionQueue = queue; }
+}
+
+- (nullable dispatch_queue_t)nvdCompletionQueue
+{
+    @synchronized (self) { return _completionQueue; }
+}
+
+// Metal 487.4.4 MTLIOAccelCommandQueue SPI has c24@0:8Q16 for these
+// priority setters. CoreImage::CIMetalCommandQueueCreate and RenderBox call
+// them during queue creation. Return NO because the RM queue currently
+// exposes no priority update. Command submission remains available.
+// Fixed queue priority for the synchronous RM backend. Both getter ABIs are
+// Q16@0:8 on MTLIOAccelCommandQueue. The setters below reject changes.
+- (NSUInteger)getGPUPriority
+{
+    return 0;
+}
+
+- (NSUInteger)getBackgroundGPUPriority
+{
+    return 0;
+}
+
+- (BOOL)setBackgroundGPUPriority:(NSUInteger)priority
+{
+    (void)priority;
+    return NO;
+}
+
+- (BOOL)setGPUPriority:(NSUInteger)priority
+{
+    (void)priority;
+    return NO;
+}
+
+- (nullable id<MTLCommandBuffer>)commandBuffer
+{
+    return [[NVDMTLCommandBuffer alloc] initWithNVDQueue:self retainedReferences:YES];
+}
+
+- (nullable id<MTLCommandBuffer>)commandBufferWithUnretainedReferences
+{
+    return [[NVDMTLCommandBuffer alloc] initWithNVDQueue:self retainedReferences:NO];
+}
+
+- (nullable id<MTLCommandBuffer>)commandBufferWithDescriptor:(MTLCommandBufferDescriptor *)descriptor
+{
+    BOOL retained = descriptor ? descriptor.retainedReferences : YES;
+    return [[NVDMTLCommandBuffer alloc] initWithNVDQueue:self retainedReferences:retained];
+}
+
+@end
+
+#pragma mark - NVDMTLCommandBuffer
+
+@implementation NVDMTLCommandBuffer {
+    NVDMTLCommandQueue *_nvdQueue;
+    BOOL _retained;
+    NSMutableArray *_retainedObjects;
+    NSMutableArray<MTLCommandBufferHandler> *_scheduledHandlers;
+    NSMutableArray<MTLCommandBufferHandler> *_completedHandlers;
+    NSMutableArray<dispatch_block_t> *_presentations;
+    nvd_cmd_t *_cmds;
+    size_t _cmdCount;
+    size_t _cmdCapacity;
+    // Completion queues can observe status concurrently with the synchronous
+    // submitter. Atomic status publication also exposes the terminal error.
+    _Atomic(MTLCommandBufferStatus) _nvdStatus;
+    NSError *_nvdError;
+    NVDMTLTexture *_iosurfaceTarget;
+    NSMutableArray<NVDMTLTexture *> *_iosurfaceSources;
+    BOOL _loadIOSurface;
+    BOOL _encodeFailed;
+}
+
+@synthesize nvdQueue = _nvdQueue;
+
+- (nullable instancetype)initWithNVDQueue:(NVDMTLCommandQueue *)queue
+                       retainedReferences:(BOOL)retainedReferences
+{
+    if (!queue)
+        return nil;
+    self = [super initWithQueue:queue retainedReferences:retainedReferences];
+    if (!self)
+        return nil;
+
+    _nvdQueue = queue;
+    _retained = retainedReferences;
+    _retainedObjects = retainedReferences ? [NSMutableArray array] : nil;
+    _scheduledHandlers = [NSMutableArray array];
+    _completedHandlers = [NSMutableArray array];
+    _nvdStatus = MTLCommandBufferStatusNotEnqueued;
+    return self;
+}
+
+- (void)dealloc
+{
+    free(_cmds);
+    _cmds = NULL;
+}
+
+- (id<MTLDevice>)device
+{
+    return _nvdQueue.nvdDevice;
+}
+
+- (id<MTLCommandQueue>)commandQueue
+{
+    return _nvdQueue;
+}
+
+- (BOOL)retainedReferences
+{
+    return _retained;
+}
+
+- (MTLCommandBufferStatus)status
+{
+    return _nvdStatus;
+}
+
+- (nullable NSError *)error
+{
+    return _nvdError;
+}
+
+- (void)retainResourceIfNeeded:(id)object
+{
+    if (_retained && object) {
+        [_retainedObjects addObject:object];
+    }
+}
+
+// MTLRenderCommandEncoder.h and MTLComputeCommandEncoder.h require
+// set*Bytes to copy the data. The client never owns the temporary buffer,
+// including when commandBufferWithUnretainedReferences was used.
+- (nullable id<MTLBuffer>)copyInlineBytes:(const void *)bytes length:(NSUInteger)length
+{
+    id<MTLBuffer> buffer = nil;
+    if (bytes && length && length <= 4096)
+        buffer = [self.device newBufferWithBytes:bytes length:length options:MTLResourceStorageModeShared];
+    if (!buffer) {
+        _encodeFailed = YES;
+    } else if (!_retained) {
+        if (!_retainedObjects) _retainedObjects = [NSMutableArray array];
+        [_retainedObjects addObject:buffer];
+    }
+    return buffer;
+}
+
+- (void)appendCommand:(const nvd_cmd_t *)cmd
+{
+    if (!cmd)
+        return;
+    if (_cmdCount == _cmdCapacity) {
+        size_t newCap = _cmdCapacity ? _cmdCapacity * 2 : 16;
+        nvd_cmd_t *grown = realloc(_cmds, newCap * sizeof(*_cmds));
+        if (!grown) {
+            _encodeFailed = YES;
+            return;
+        }
+        _cmds = grown;
+        _cmdCapacity = newCap;
+    }
+    _cmds[_cmdCount++] = *cmd;
+}
+
+- (BOOL)useIOSurfaceRenderTarget:(NVDMTLTexture *)texture loadAction:(MTLLoadAction)loadAction
+{
+    if (_iosurfaceTarget && _iosurfaceTarget != texture) {
+        _encodeFailed = YES;
+        return NO;
+    }
+    for (NVDMTLTexture *source in _iosurfaceSources) {
+        if (IOSurfaceGetID(source.iosurface) == IOSurfaceGetID(texture.iosurface)) {
+            _encodeFailed = YES;
+            return NO;
+        }
+    }
+    if (!_iosurfaceTarget) {
+        _iosurfaceTarget = texture;
+        _loadIOSurface = loadAction == MTLLoadActionLoad;
+    }
+    return YES;
+}
+
+- (BOOL)useIOSurfaceSampleTexture:(NVDMTLTexture *)texture
+{
+    // Two Metal wrappers can refer to the same IOSurface. A staged target
+    // cannot publish to either kind of source midway through the batch.
+    if (!texture.iosurface || (_iosurfaceTarget &&
+        IOSurfaceGetID(texture.iosurface) == IOSurfaceGetID(_iosurfaceTarget.iosurface))) {
+        _encodeFailed = YES;
+        return NO;
+    }
+    if (!_iosurfaceSources)
+        _iosurfaceSources = [NSMutableArray array];
+    if ([_iosurfaceSources indexOfObjectIdenticalTo:texture] == NSNotFound)
+        [_iosurfaceSources addObject:texture];
+    return YES;
+}
+
+- (void)addScheduledHandler:(MTLCommandBufferHandler)block
+{
+    if (block)
+        [_scheduledHandlers addObject:[block copy]];
+}
+
+- (void)addCompletedHandler:(MTLCommandBufferHandler)block
+{
+    if (block)
+        [_completedHandlers addObject:[block copy]];
+}
+
+- (void)addPresentation:(dispatch_block_t)presentation
+{
+    if (_nvdStatus >= MTLCommandBufferStatusCommitted)
+        return;
+    if (!_presentations)
+        _presentations = [NSMutableArray array];
+    [_presentations addObject:[presentation copy]];
+}
+
+- (void)presentDrawable:(id<MTLDrawable>)drawable
+{
+    [self addPresentation:^{ [drawable present]; }];
+}
+
+- (void)presentDrawable:(id<MTLDrawable>)drawable atTime:(CFTimeInterval)time
+{
+    [self addPresentation:^{ [drawable presentAtTime:time]; }];
+}
+
+- (void)presentDrawable:(id<MTLDrawable>)drawable afterMinimumDuration:(CFTimeInterval)duration
+{
+    [self addPresentation:^{ [drawable presentAfterMinimumDuration:duration]; }];
+}
+
+- (nullable id<MTLBlitCommandEncoder>)blitCommandEncoder
+{
+    return [[NVDMTLBlitCommandEncoder alloc] initWithNVDCommandBuffer:self];
+}
+
+- (nullable id<MTLComputeCommandEncoder>)computeCommandEncoder
+{
+    return [[NVDMTLComputeCommandEncoder alloc] initWithNVDCommandBuffer:self];
+}
+
+- (nullable id<MTLRenderCommandEncoder>)renderCommandEncoderWithDescriptor:(MTLRenderPassDescriptor *)descriptor
+{
+    return [[NVDMTLRenderCommandEncoder alloc] initWithNVDCommandBuffer:self descriptor:descriptor];
+}
+
+- (nullable id<MTLComputeCommandEncoder>)computeCommandEncoderWithDispatchType:(MTLDispatchType)dispatchType
+{
+    (void)dispatchType;
+    return [[NVDMTLComputeCommandEncoder alloc] initWithNVDCommandBuffer:self];
+}
+
+- (nullable id<MTLComputeCommandEncoder>)computeCommandEncoderWithDescriptor:(MTLComputePassDescriptor *)computePassDescriptor
+{
+    (void)computePassDescriptor;
+    return [[NVDMTLComputeCommandEncoder alloc] initWithNVDCommandBuffer:self];
+}
+
+- (void)enqueue
+{
+    if (_nvdStatus == MTLCommandBufferStatusNotEnqueued) {
+        _nvdStatus = MTLCommandBufferStatusEnqueued;
+    }
+}
+
+- (void)dispatchHandlers:(NSMutableArray<MTLCommandBufferHandler> *)pending
+{
+    NSArray<MTLCommandBufferHandler> *handlers = [pending copy];
+    [pending removeAllObjects];
+    if (!handlers.count) return;
+    dispatch_queue_t completionQueue = [_nvdQueue nvdCompletionQueue];
+    dispatch_block_t callbacks = ^{
+        for (MTLCommandBufferHandler handler in handlers) handler(self);
+    };
+    if (completionQueue) dispatch_async(completionQueue, callbacks);
+    else callbacks();
+}
+
+- (void)commit
+{
+    if (_nvdStatus >= MTLCommandBufferStatusCommitted)
+        return;
+    if (_nvdStatus == MTLCommandBufferStatusNotEnqueued) {
+        _nvdStatus = MTLCommandBufferStatusEnqueued;
+    }
+    _nvdStatus = MTLCommandBufferStatusCommitted;
+    _nvdStatus = MTLCommandBufferStatusScheduled;
+
+    [self dispatchHandlers:_scheduledHandlers];
+
+    nvd_backend_t *backend = _nvdQueue.nvdDevice.backend;
+    int rc = NVD_RMAPI_ERROR_INVALID_COMMAND;
+    BOOL loadFailed = NO;
+    BOOL storeFailed = NO;
+    BOOL unlockFailed = NO;
+    if (!_encodeFailed) {
+        // Protect staging from refresh through fence and store across all
+        // queues on this device. A single lock avoids opposite lock orders
+        // when two batches exchange source and destination.
+        @synchronized ((_iosurfaceTarget || _iosurfaceSources.count) ? _nvdQueue.nvdDevice : nil) {
+            if (_loadIOSurface)
+                loadFailed = ![_iosurfaceTarget loadFromIOSurface];
+            // Acquire each source once in stable ID order. Aliased staged
+            // and direct views must see the same producer update. Unlock in
+            // reverse order even on a partial acquisition or failed submit.
+            [_iosurfaceSources sortUsingComparator:^NSComparisonResult(NVDMTLTexture *a, NVDMTLTexture *b) {
+                IOSurfaceID x = IOSurfaceGetID(a.iosurface), y = IOSurfaceGetID(b.iosurface);
+                return x < y ? NSOrderedAscending : x > y ? NSOrderedDescending : NSOrderedSame;
+            }];
+            NSMutableArray<NVDMTLTexture *> *locked = _iosurfaceSources.count ? [NSMutableArray array] : nil;
+            if (!loadFailed) {
+                for (NVDMTLTexture *source in _iosurfaceSources) {
+                    IOSurfaceRef surface = source.iosurface;
+                    if (!locked.count || IOSurfaceGetID(locked.lastObject.iosurface) != IOSurfaceGetID(surface)) {
+                        if (IOSurfaceLock(surface, kIOSurfaceLockReadOnly, NULL) != KERN_SUCCESS) {
+                            loadFailed = YES;
+                            break;
+                        }
+                        [locked addObject:source];
+                    }
+                    if (![source prepareLockedIOSurfaceSource]) {
+                        loadFailed = YES;
+                        break;
+                    }
+                }
+            }
+            if (!loadFailed)
+                rc = backend->ops->submit(backend, _nvdQueue.backendQueue, _cmds, _cmdCount);
+            for (NVDMTLTexture *source in locked.reverseObjectEnumerator) {
+                if (IOSurfaceUnlock(source.iosurface, kIOSurfaceLockReadOnly, NULL) != KERN_SUCCESS)
+                    unlockFailed = YES;
+            }
+            if (rc == 0 && !unlockFailed && _iosurfaceTarget)
+                storeFailed = ![_iosurfaceTarget storeToIOSurface];
+        }
+    }
+    if (rc == 0 && !unlockFailed && !storeFailed) {
+        // This backend submits synchronously. The drawable can consume the
+        // IOSurface once the fence and staging-to-surface store have finished.
+        for (dispatch_block_t presentation in _presentations)
+            presentation();
+        _nvdStatus = MTLCommandBufferStatusCompleted;
+    } else {
+        const BOOL timedOut = (rc == NVD_RMAPI_ERROR_TIMEOUT);
+        NSString *description = @"Backend command submission failed";
+        if (timedOut) description = @"GPU completion timed out; command queue retired";
+        if (loadFailed) description = @"Could not load existing pixels from IOSurface";
+        if (unlockFailed && rc == 0) description = @"Could not release IOSurface read lock";
+        if (storeFailed) description = @"Could not store rendered pixels to IOSurface";
+        _nvdError = [NSError errorWithDomain:MTLCommandBufferErrorDomain
+                                        code:timedOut ? MTLCommandBufferErrorTimeout : MTLCommandBufferErrorInternal
+                                    userInfo:@{
+                                        NSLocalizedDescriptionKey : description,
+                                        @"NVDBackendStatus" : @(rc)
+                                    }];
+        _nvdStatus = MTLCommandBufferStatusError;
+    }
+
+    _iosurfaceSources = nil;
+    _iosurfaceTarget = nil;
+    _presentations = nil;
+    [self dispatchHandlers:_completedHandlers];
+}
+
+- (void)waitUntilScheduled
+{
+    /* Synchronous submission in M5a mock backend; async wait arrives in M5b. */
+}
+
+- (void)waitUntilCompleted
+{
+    /* Synchronous submission in M5a mock backend; async wait arrives in M5b. */
+}
+
+@end

@@ -1,0 +1,797 @@
+/* SPDX-License-Identifier: MIT
+ *
+ * Turing TU106 GPFIFO pushbuffer encoder & decoder.
+ *
+ * Directly includes Mesa 26.3.1 MIT Nouveau class headers (`clc46f.h`,
+ * `clc56f.h`, `clc5c0.h`, `clc5b5.h`, `drf.h`) and verifies every method ID
+ * and bitfield constant at compile time.
+ */
+
+#include "nvd_pushbuf.h"
+#include "nvd_metal_backend.h"
+
+#include <math.h>
+#include <string.h>
+
+#include "nouveau/headers/drf.h"
+#include "nouveau/headers/nvidia/classes/cl9097tex.h"
+#include "nouveau/headers/nvidia/classes/cla097tex.h"
+#include "nouveau/headers/nvidia/classes/clb197tex.h"
+#include "nouveau/headers/nvidia/classes/clc46f.h"
+#include "nouveau/headers/nvidia/classes/clc56f.h"
+#include "nouveau/headers/nvidia/classes/clc5b5.h"
+#include "nouveau/headers/nvidia/classes/clc5c0.h"
+#include "nouveau/headers/nvidia/classes/clc597.h"
+
+/* Compile-time verification against Mesa Nouveau class headers. */
+_Static_assert(NVD_CLASS_TURING_GPFIFO_A == TURING_CHANNEL_GPFIFO_A, "C46F class mismatch");
+_Static_assert(NVD_CLASS_AMPERE_GPFIFO_A == AMPERE_CHANNEL_GPFIFO_A, "C56F class mismatch");
+_Static_assert(NVD_CLASS_TURING_DMA_COPY_A == TURING_DMA_COPY_A, "C5B5 class mismatch");
+_Static_assert(NVD_CLASS_TURING_COMPUTE_A == TURING_COMPUTE_A, "C5C0 class mismatch");
+_Static_assert(NVD_CLASS_TURING_3D_A == TURING_A, "C597 class mismatch");
+
+_Static_assert(NVD_PB_OP_INC == NVC56F_DMA_INCR_OPCODE_VALUE, "INC opcode mismatch");
+_Static_assert(NVD_PB_OP_NON_INC == NVC56F_DMA_NONINCR_OPCODE_VALUE, "NON_INC opcode mismatch");
+_Static_assert(NVD_PB_OP_IMMD == NVC56F_DMA_IMMD_OPCODE_VALUE, "IMMD opcode mismatch");
+_Static_assert(NVD_PB_OP_ONE_INC == NVC56F_DMA_ONEINCR_OPCODE_VALUE, "ONE_INC opcode mismatch");
+
+_Static_assert(NVD_MTHD_SET_OBJECT == NVC46F_SET_OBJECT &&
+                   NVD_MTHD_SET_OBJECT == NVC56F_SET_OBJECT &&
+                   NVD_MTHD_SET_OBJECT == NVC5C0_SET_OBJECT,
+               "SET_OBJECT mismatch");
+_Static_assert(NVD_MTHD_C56F_SEM_ADDR_LO == NVC46F_SEM_ADDR_LO &&
+                   NVD_MTHD_C56F_SEM_ADDR_LO == NVC56F_SEM_ADDR_LO,
+               "SEM_ADDR_LO mismatch");
+_Static_assert(NVD_MTHD_C56F_SEM_ADDR_HI == NVC46F_SEM_ADDR_HI &&
+                   NVD_MTHD_C56F_SEM_ADDR_HI == NVC56F_SEM_ADDR_HI,
+               "SEM_ADDR_HI mismatch");
+_Static_assert(NVD_MTHD_C56F_SEM_PAYLOAD_LO == NVC46F_SEM_PAYLOAD_LO &&
+                   NVD_MTHD_C56F_SEM_PAYLOAD_LO == NVC56F_SEM_PAYLOAD_LO,
+               "SEM_PAYLOAD_LO mismatch");
+_Static_assert(NVD_MTHD_C56F_SEM_PAYLOAD_HI == NVC46F_SEM_PAYLOAD_HI &&
+                   NVD_MTHD_C56F_SEM_PAYLOAD_HI == NVC56F_SEM_PAYLOAD_HI,
+               "SEM_PAYLOAD_HI mismatch");
+_Static_assert(NVD_MTHD_C56F_SEM_EXECUTE == NVC46F_SEM_EXECUTE &&
+                   NVD_MTHD_C56F_SEM_EXECUTE == NVC56F_SEM_EXECUTE,
+               "SEM_EXECUTE mismatch");
+_Static_assert(NVD_MTHD_C56F_WFI == NVC46F_WFI && NVD_MTHD_C56F_WFI == NVC56F_WFI,
+               "WFI mismatch");
+
+_Static_assert(NVD_MTHD_C5C0_WAIT_FOR_IDLE == NVC5C0_WAIT_FOR_IDLE, "C5C0 WFI mismatch");
+_Static_assert(NVD_MTHD_C5C0_INVALIDATE_SHADER_CACHES == NVC5C0_INVALIDATE_SHADER_CACHES,
+               "C5C0 INVALIDATE_SHADER_CACHES mismatch");
+_Static_assert(NVD_MTHD_C5C0_SET_SHADER_SHARED_MEM_WIN_A == NVC5C0_SET_SHADER_SHARED_MEMORY_WINDOW_A,
+               "C5C0 SHARED_MEM_WIN_A mismatch");
+_Static_assert(NVD_MTHD_C5C0_SET_SHADER_SHARED_MEM_WIN_B == NVC5C0_SET_SHADER_SHARED_MEMORY_WINDOW_B,
+               "C5C0 SHARED_MEM_WIN_B mismatch");
+_Static_assert(NVD_MTHD_C5C0_SEND_PCAS_A == NVC5C0_SEND_PCAS_A, "C5C0 SEND_PCAS_A mismatch");
+_Static_assert(NVD_MTHD_C5C0_SEND_SIGNALING_PCAS_B == NVC5C0_SEND_SIGNALING_PCAS_B,
+               "C5C0 SEND_SIGNALING_PCAS_B mismatch");
+_Static_assert(NVD_MTHD_C5C0_SET_SHADER_LOCAL_MEM_WIN_A == NVC5C0_SET_SHADER_LOCAL_MEMORY_WINDOW_A,
+               "C5C0 LOCAL_MEM_WIN_A mismatch");
+_Static_assert(NVD_MTHD_C5C0_SET_SHADER_LOCAL_MEM_WIN_B == NVC5C0_SET_SHADER_LOCAL_MEMORY_WINDOW_B,
+               "C5C0 LOCAL_MEM_WIN_B mismatch");
+
+_Static_assert(NVD_MTHD_C5B5_LAUNCH_DMA == NVC5B5_LAUNCH_DMA, "C5B5 LAUNCH_DMA mismatch");
+_Static_assert(NVD_MTHD_C5B5_OFFSET_IN_UPPER == NVC5B5_OFFSET_IN_UPPER, "C5B5 OFFSET_IN_UPPER mismatch");
+_Static_assert(NVD_MTHD_C5B5_OFFSET_IN_LOWER == NVC5B5_OFFSET_IN_LOWER, "C5B5 OFFSET_IN_LOWER mismatch");
+_Static_assert(NVD_MTHD_C5B5_OFFSET_OUT_UPPER == NVC5B5_OFFSET_OUT_UPPER, "C5B5 OFFSET_OUT_UPPER mismatch");
+_Static_assert(NVD_MTHD_C5B5_OFFSET_OUT_LOWER == NVC5B5_OFFSET_OUT_LOWER, "C5B5 OFFSET_OUT_LOWER mismatch");
+_Static_assert(NVD_MTHD_C5B5_PITCH_IN == NVC5B5_PITCH_IN, "C5B5 PITCH_IN mismatch");
+_Static_assert(NVD_MTHD_C5B5_PITCH_OUT == NVC5B5_PITCH_OUT, "C5B5 PITCH_OUT mismatch");
+_Static_assert(NVD_MTHD_C5B5_LINE_LENGTH_IN == NVC5B5_LINE_LENGTH_IN, "C5B5 LINE_LENGTH_IN mismatch");
+_Static_assert(NVD_MTHD_C5B5_LINE_COUNT == NVC5B5_LINE_COUNT, "C5B5 LINE_COUNT mismatch");
+_Static_assert(NVD_MTHD_C5B5_SET_REMAP_CONST_A == NVC5B5_SET_REMAP_CONST_A, "C5B5 REMAP_CONST_A mismatch");
+_Static_assert(NVD_MTHD_C5B5_SET_REMAP_CONST_B == NVC5B5_SET_REMAP_CONST_B, "C5B5 REMAP_CONST_B mismatch");
+_Static_assert(NVD_MTHD_C5B5_SET_REMAP_COMPONENTS == NVC5B5_SET_REMAP_COMPONENTS, "C5B5 REMAP_COMPONENTS mismatch");
+
+/* Single-line copy chunk cap matching Mesa nvk_cmd_copy.c:392 (128 KiB). */
+#define NVD_COPY_CHUNK_BYTES (1ULL << 17)
+
+uint32_t
+nvd_pb_hdr_inc(uint32_t subch, uint32_t method_bytes, uint16_t count)
+{
+    return (uint32_t)(NVDEF(NVC56F, DMA_INCR, OPCODE, VALUE) |
+                      NVVAL(NVC56F, DMA_INCR, COUNT, count) |
+                      NVVAL(NVC56F, DMA_INCR, SUBCHANNEL, subch) |
+                      NVVAL(NVC56F, DMA_INCR, ADDRESS, method_bytes >> 2));
+}
+
+uint32_t
+nvd_pb_hdr_non_inc(uint32_t subch, uint32_t method_bytes, uint16_t count)
+{
+    return (uint32_t)(NVDEF(NVC56F, DMA_NONINCR, OPCODE, VALUE) |
+                      NVVAL(NVC56F, DMA_NONINCR, COUNT, count) |
+                      NVVAL(NVC56F, DMA_NONINCR, SUBCHANNEL, subch) |
+                      NVVAL(NVC56F, DMA_NONINCR, ADDRESS, method_bytes >> 2));
+}
+
+uint32_t
+nvd_pb_hdr_immd(uint32_t subch, uint32_t method_bytes, uint16_t imm13)
+{
+    return (uint32_t)(NVDEF(NVC56F, DMA_IMMD, OPCODE, VALUE) |
+                      NVVAL(NVC56F, DMA_IMMD, DATA, imm13) |
+                      NVVAL(NVC56F, DMA_IMMD, SUBCHANNEL, subch) |
+                      NVVAL(NVC56F, DMA_IMMD, ADDRESS, method_bytes >> 2));
+}
+
+uint32_t
+nvd_pb_hdr_one_inc(uint32_t subch, uint32_t method_bytes, uint16_t count)
+{
+    return (uint32_t)(NVDEF(NVC56F, DMA_ONEINCR, OPCODE, VALUE) |
+                      NVVAL(NVC56F, DMA_ONEINCR, COUNT, count) |
+                      NVVAL(NVC56F, DMA_ONEINCR, SUBCHANNEL, subch) |
+                      NVVAL(NVC56F, DMA_ONEINCR, ADDRESS, method_bytes >> 2));
+}
+
+nvd_pb_hdr_decoded_t
+nvd_pb_hdr_decode(uint32_t hdr)
+{
+    nvd_pb_hdr_decoded_t d;
+    d.op = (uint32_t)NVVAL_GET(hdr, NVC56F, DMA, SEC_OP);
+    d.count_or_imm = (uint32_t)NVVAL_GET(hdr, NVC56F, DMA, METHOD_COUNT);
+    d.subch = (uint32_t)NVVAL_GET(hdr, NVC56F, DMA, METHOD_SUBCHANNEL);
+    d.method = (uint32_t)(NVVAL_GET(hdr, NVC56F, DMA, METHOD_ADDRESS) << 2);
+    return d;
+}
+
+uint64_t
+nvd_gpfifo_entry_encode(uint64_t pb_gpu_va, uint32_t num_dwords, bool sync_wait)
+{
+    uint32_t gp0 = (uint32_t)(NVDEF(NVC56F, GP_ENTRY0, FETCH, UNCONDITIONAL) |
+                              NVVAL(NVC56F, GP_ENTRY0, GET, (pb_gpu_va & 0xFFFFFFFFULL) >> 2));
+    uint32_t gp1 = (uint32_t)(NVVAL(NVC56F, GP_ENTRY1, GET_HI, (pb_gpu_va >> 32) & 0xFFULL) |
+                              NVDEF(NVC56F, GP_ENTRY1, LEVEL, MAIN) |
+                              NVVAL(NVC56F, GP_ENTRY1, LENGTH, num_dwords) |
+                              (sync_wait ? NVDEF(NVC56F, GP_ENTRY1, SYNC, WAIT)
+                                         : NVDEF(NVC56F, GP_ENTRY1, SYNC, PROCEED)));
+    return (uint64_t)gp0 | ((uint64_t)gp1 << 32);
+}
+
+void
+nvd_gpfifo_entry_decode(uint64_t entry,
+                        uint64_t *out_pb_gpu_va,
+                        uint32_t *out_num_dwords,
+                        bool *out_sync_wait)
+{
+    uint32_t gp0 = (uint32_t)(entry & 0xFFFFFFFFULL);
+    uint32_t gp1 = (uint32_t)(entry >> 32);
+    uint64_t lo = (uint64_t)(NVVAL_GET(gp0, NVC56F, GP_ENTRY0, GET) << 2);
+    uint64_t hi = (uint64_t)NVVAL_GET(gp1, NVC56F, GP_ENTRY1, GET_HI);
+    if (out_pb_gpu_va)
+        *out_pb_gpu_va = lo | (hi << 32);
+    if (out_num_dwords)
+        *out_num_dwords = (uint32_t)NVVAL_GET(gp1, NVC56F, GP_ENTRY1, LENGTH);
+    if (out_sync_wait)
+        *out_sync_wait = NVVAL_GET(gp1, NVC56F, GP_ENTRY1, SYNC) == NVC56F_GP_ENTRY1_SYNC_WAIT;
+}
+
+void
+nvd_pushbuf_init(nvd_pushbuf_t *pb, uint32_t *words, size_t capacity_dwords)
+{
+    if (!pb)
+        return;
+    pb->words = words;
+    pb->count = 0;
+    pb->capacity = capacity_dwords;
+    pb->overflowed = false;
+}
+
+static bool
+emit_3d_target(nvd_pushbuf_t *pb, uint64_t va, uint32_t width,
+                        uint32_t height, uint32_t pitch, bool bgra,
+                        const float color[4])
+{
+    /* Mesa nvk_cmd_draw.c: linear render targets require 128-byte-aligned
+     * base and pitch. In PITCH layout WIDTH is row pitch in bytes. */
+    if (!pb || !va || va >= (1ULL << 40) || (va & 127) ||
+        !width || !height || width > 16384 || height > 16384 ||
+        pitch < width * 4 || pitch >= (1U << 28) || (pitch & 127))
+        return false;
+    if (va + (uint64_t)pitch * height > (1ULL << 40))
+        return false;
+    const size_t needed = 2 + 2 + 3 + 8 * 12 + 4 + 2 + 3 + 5 + 2 + 2;
+    if (!pb->words || pb->overflowed || pb->count > pb->capacity || needed > pb->capacity - pb->count)
+        return false;
+    if (!nvd_pushbuf_mthd1(pb, 0, NVC597_SET_OBJECT, TURING_A)) return false;
+    // nvk_cmd_draw.c::nvk_push_draw_state_init / rendering state: a fresh GR
+    // context must enable rendering and set the surface extent explicitly.
+    if (!nvd_pushbuf_mthd1(pb, 0, NVC597_SET_RENDER_ENABLE_C,
+            NVDEF(NVC597, SET_RENDER_ENABLE_C, MODE, TRUE))) return false;
+    uint32_t surface_clip[2] = {width << 16, height << 16};
+    if (!nvd_pushbuf_inc(pb, 0, NVC597_SET_SURFACE_CLIP_HORIZONTAL, surface_clip, 2)) return false;
+    for (unsigned i = 0; i < 8; i++) {
+        uint32_t rt[9] = {
+            i ? 0 : va >> 32, i ? 0 : (uint32_t)va,
+            i ? 64 : pitch, i ? 0 : height,
+            i ? NVC597_SET_COLOR_TARGET_FORMAT_V_DISABLED :
+                (bgra ? NVC597_SET_COLOR_TARGET_FORMAT_V_A8R8G8B8 :
+                        NVC597_SET_COLOR_TARGET_FORMAT_V_A8B8G8R8),
+            NVDEF(NVC597, SET_COLOR_TARGET_MEMORY, LAYOUT, PITCH),
+            1, 0, 0
+        };
+        if (!nvd_pushbuf_inc(pb, 0, NVC597_SET_COLOR_TARGET_A(i), rt, 9)) return false;
+        if (!nvd_pushbuf_mthd1(pb, 0, NVC597_SET_COLOR_COMPRESSION(i),
+                NVDEF(NVC597, SET_COLOR_COMPRESSION, ENABLE, FALSE))) return false;
+    }
+    if (!nvd_pushbuf_mthd1(pb, 0, NVC597_SET_SINGLE_CT_WRITE_CONTROL, 1)) return false;
+    if (!nvd_pushbuf_mthd1(pb, 0, NVC597_SET_CT_WRITE(0), 0x1111)) return false;
+    if (!nvd_pushbuf_mthd1(pb, 0, NVC597_SET_CT_SELECT, 1)) return false;
+    if (!color) return true;
+    uint32_t rect[2] = {width << 16, height << 16};
+    if (!nvd_pushbuf_inc(pb, 0, NVC597_SET_CLEAR_RECT_HORIZONTAL, rect, 2)) return false;
+    uint32_t rgba[4];
+    memcpy(rgba, color, sizeof(rgba));
+    if (!nvd_pushbuf_inc(pb, 0, NVC597_SET_COLOR_CLEAR_VALUE(0), rgba, 4)) return false;
+    /* nvk_cmd_clear.c: use the clear rectangle, independently of scissor and
+     * viewport; unorm targets take float bit patterns, not packed RGBA bytes. */
+    if (!nvd_pushbuf_mthd1(pb, 0, NVC597_SET_CLEAR_SURFACE_CONTROL,
+                         NVDEF(NVC597, SET_CLEAR_SURFACE_CONTROL, USE_CLEAR_RECT, TRUE))) return false;
+    return nvd_pushbuf_mthd1(pb, 0, NVC597_CLEAR_SURFACE,
+        NVDEF(NVC597, CLEAR_SURFACE, R_ENABLE, TRUE) |
+        NVDEF(NVC597, CLEAR_SURFACE, G_ENABLE, TRUE) |
+        NVDEF(NVC597, CLEAR_SURFACE, B_ENABLE, TRUE) |
+        NVDEF(NVC597, CLEAR_SURFACE, A_ENABLE, TRUE));
+}
+
+bool
+nvd_pushbuf_emit_3d_clear(nvd_pushbuf_t *pb, uint64_t va, uint32_t width,
+                        uint32_t height, uint32_t pitch, bool bgra, const float color[4])
+{
+    return color && emit_3d_target(pb, va, width, height, pitch, bgra, color);
+}
+
+bool
+nvd_encode_sampler(const nvd_sampler_desc_t *sampler, uint32_t words[8])
+{
+    // Mesa nvk_sampler.c::nvk_sampler_get_header, normalized coordinates, one LOD.
+    const uint32_t modes[] = {
+        [NVD_SAMPLER_CLAMP_TO_EDGE] = NV9097_TEXSAMP0_ADDRESS_U_CLAMP_TO_EDGE,
+        [NVD_SAMPLER_REPEAT] = NV9097_TEXSAMP0_ADDRESS_U_WRAP,
+        [NVD_SAMPLER_MIRROR_REPEAT] = NV9097_TEXSAMP0_ADDRESS_U_MIRROR,
+        [NVD_SAMPLER_MIRROR_CLAMP_TO_EDGE] = NV9097_TEXSAMP0_ADDRESS_U_MIRROR_ONCE_CLAMP_TO_EDGE,
+    };
+    for (unsigned axis = 0; axis < 3; axis++) {
+        if ((unsigned)sampler->address[axis] >= sizeof(modes) / sizeof(modes[0]))
+            return false;
+    }
+    memset(words, 0, 8 * sizeof(*words));
+    words[0] = NVVAL(NV9097, TEXSAMP0, ADDRESS_U, modes[sampler->address[0]]) |
+        NVVAL(NV9097, TEXSAMP0, ADDRESS_V, modes[sampler->address[1]]) |
+        NVVAL(NV9097, TEXSAMP0, ADDRESS_P, modes[sampler->address[2]]) |
+        NVVAL(NV9097, TEXSAMP0, S_R_G_B_CONVERSION, 1) |
+        NVDEF(NV9097, TEXSAMP0, FONT_FILTER_WIDTH, SIZE_2) |
+        NVDEF(NV9097, TEXSAMP0, FONT_FILTER_HEIGHT, SIZE_2);
+    words[1] = NVVAL(NV9097, TEXSAMP1, MIN_FILTER, sampler->min_linear ?
+                         NV9097_TEXSAMP1_MIN_FILTER_MIN_LINEAR : NV9097_TEXSAMP1_MIN_FILTER_MIN_POINT) |
+        NVVAL(NV9097, TEXSAMP1, MAG_FILTER, sampler->mag_linear ?
+                  NV9097_TEXSAMP1_MAG_FILTER_MAG_LINEAR : NV9097_TEXSAMP1_MAG_FILTER_MAG_POINT) |
+        NVDEF(NV9097, TEXSAMP1, MIP_FILTER, MIP_NONE) |
+        NVDEF(NVA097, TEXSAMP1, CUBEMAP_INTERFACE_FILTERING, AUTO_SPAN_SEAM) |
+        NVDEF(NVA097, TEXSAMP1, FLOAT_COORD_NORMALIZATION, USE_HEADER_SETTING) |
+        NVDEF(NVB197, TEXSAMP1, REDUCTION_FILTER, RED_NONE);
+    return true;
+}
+
+static uint32_t float_bits(float value) { uint32_t bits; memcpy(&bits, &value, 4); return bits; }
+
+bool
+nvd_pushbuf_emit_3d_draw(nvd_pushbuf_t *pb, uint64_t va, uint32_t width, uint32_t height,
+    uint32_t pitch, bool bgra, uint64_t vs, uint64_t fs, uint32_t vs_gprs, uint32_t fs_gprs,
+    uint64_t vs_cb, uint64_t fs_cb, uint32_t first, uint32_t count,
+    bool triangle_strip, bool premultiplied_alpha, uint64_t checkpoint_va,
+    uint64_t texture_pool, uint64_t sampler_pool, uint32_t descriptor_max_index,
+    const nvd_scissor_rect_t *scissor, const nvd_viewport_t *vp)
+{
+    if (!vp || !isfinite(vp->x) || !isfinite(vp->y) ||
+        !isfinite(vp->x + vp->width) || !isfinite(vp->y + vp->height) ||
+        vp->width <= 0 || vp->height <= 0 ||
+        !(vp->znear >= 0 && vp->znear <= 1 && vp->zfar >= 0 && vp->zfar <= 1))
+        return false;
+    if (!vs || !fs || (vs & 127) || (fs & 127) || vs >= (1ULL << 40) || fs >= (1ULL << 40) ||
+        !vs_cb || !fs_cb || (vs_cb & 255) || (fs_cb & 255) || count < 3 || (!triangle_strip && count % 3) ||
+        !vs_gprs || !fs_gprs || vs_gprs > 255 || fs_gprs > 255)
+        return false;
+    if (checkpoint_va && ((checkpoint_va & 7) || checkpoint_va >= (1ULL << 40))) return false;
+    if (!pb || pb->count > pb->capacity || pb->capacity - pb->count < 430) return false;
+    if (!emit_3d_target(pb, va, width, height, pitch, bgra, NULL)) return false;
+    if (checkpoint_va && !nvd_pushbuf_emit_gpfifo_sem_release(pb, checkpoint_va, 10, true, true)) return false;
+    /* Mesa nvk_cmd_draw.c initial/dynamic state and nvk_shader.c::stage bind.
+     * Triangle list/strip per clc597.h, no depth/stencil or multisampling. */
+#define M(method, value) do { if (!nvd_pushbuf_mthd1(pb, 0, (method), (value))) return false; } while (0)
+    if (texture_pool) {
+        // Mesa nvk_queue.c binds both descriptor heaps and invalidates the caches.
+        uint32_t tic[3] = {texture_pool >> 32, (uint32_t)texture_pool, descriptor_max_index};
+        uint32_t tsc[3] = {sampler_pool >> 32, (uint32_t)sampler_pool, descriptor_max_index};
+        M(NVC597_WAIT_FOR_IDLE, 0);
+        M(NVC597_SET_SAMPLER_BINDING, NVC597_SET_SAMPLER_BINDING_V_INDEPENDENTLY);
+        if (!nvd_pushbuf_inc(pb, 0, NVC597_SET_TEX_HEADER_POOL_A, tic, 3) ||
+            !nvd_pushbuf_inc(pb, 0, NVC597_SET_TEX_SAMPLER_POOL_A, tsc, 3))
+            return false;
+        M(NVC597_INVALIDATE_TEXTURE_HEADER_CACHE, NVC597_INVALIDATE_TEXTURE_HEADER_CACHE_LINES_ALL);
+        M(NVC597_INVALIDATE_SAMPLER_CACHE, NVC597_INVALIDATE_SAMPLER_CACHE_LINES_ALL);
+        M(NVC597_INVALIDATE_TEXTURE_DATA_CACHE, NVC597_INVALIDATE_TEXTURE_DATA_CACHE_LINES_ALL);
+    }
+    /* nvk_cmd_draw.c::nvk_push_draw_state_init: do not rely on firmware's
+     * golden-context defaults for shader versions or primitive assembly. */
+    M(NVC597_SET_SHADER_CACHE_CONTROL, 0); /* Pre-Ada. */
+    M(NVC597_CHECK_SPH_VERSION,
+        NVVAL(NVC597, CHECK_SPH_VERSION, CURRENT, 3) |
+        NVVAL(NVC597, CHECK_SPH_VERSION, OLDEST_SUPPORTED, 3));
+    M(NVC597_CHECK_AAM_VERSION,
+        NVVAL(NVC597, CHECK_AAM_VERSION, CURRENT, 2) |
+        NVVAL(NVC597, CHECK_AAM_VERSION, OLDEST_SUPPORTED, 2));
+    M(NVC597_SET_DA_OUTPUT, NVDEF(NVC597, SET_DA_OUTPUT, VERTEX_ID_USES_ARRAY_START, TRUE));
+    M(NVC597_SET_RENDER_ENABLE_CONTROL,
+        NVDEF(NVC597, SET_RENDER_ENABLE_CONTROL, CONDITIONAL_LOAD_CONSTANT_BUFFER, FALSE));
+    M(NVC597_SET_PS_OUTPUT_SAMPLE_MASK_USAGE,
+        NVDEF(NVC597, SET_PS_OUTPUT_SAMPLE_MASK_USAGE, ENABLE, TRUE) |
+        NVDEF(NVC597, SET_PS_OUTPUT_SAMPLE_MASK_USAGE, QUALIFY_BY_ANTI_ALIAS_ENABLE, ENABLE));
+    M(NVC597_SET_BLEND_STATE_PER_TARGET, NVDEF(NVC597, SET_BLEND_STATE_PER_TARGET, ENABLE, TRUE));
+    M(NVC597_SET_ATTRIBUTE_DEFAULT,
+        NVDEF(NVC597, SET_ATTRIBUTE_DEFAULT, COLOR_FRONT_DIFFUSE, VECTOR_0001) |
+        NVDEF(NVC597, SET_ATTRIBUTE_DEFAULT, COLOR_FRONT_SPECULAR, VECTOR_0001) |
+        NVDEF(NVC597, SET_ATTRIBUTE_DEFAULT, GENERIC_VECTOR, VECTOR_0001) |
+        NVDEF(NVC597, SET_ATTRIBUTE_DEFAULT, FIXED_FNC_TEXTURE, VECTOR_0001) |
+        NVDEF(NVC597, SET_ATTRIBUTE_DEFAULT, DX9_COLOR0, VECTOR_0001) |
+        NVDEF(NVC597, SET_ATTRIBUTE_DEFAULT, DX9_COLOR1_TO_COLOR15, VECTOR_0000));
+    M(NVC597_SET_SHADER_LOCAL_MEMORY_WINDOW, 0xffu << 24);
+    M(NVC597_SET_EDGE_FLAG, NVDEF(NVC597, SET_EDGE_FLAG, V, TRUE));
+    M(NVC597_SET_DA_PRIMITIVE_RESTART, 0);
+    M(NVC597_SET_DA_PRIMITIVE_RESTART_VERTEX_ARRAY, 0);
+    M(NVC597_SET_PRIMITIVE_TOPOLOGY_CONTROL,
+        NVDEF(NVC597, SET_PRIMITIVE_TOPOLOGY_CONTROL, OVERRIDE, USE_SEPARATE_TOPOLOGY_STATE));
+    M(NVC597_SET_PRIMITIVE_TOPOLOGY, triangle_strip ?
+        NVC597_SET_PRIMITIVE_TOPOLOGY_V_TRIANGLESTRIP : NVC597_SET_PRIMITIVE_TOPOLOGY_V_TRIANGLELIST);
+    /* nvk_push_draw_state_init, using nouveau_device.c's SM75/chipset 0x166
+     * values: max_warps_per_mp=32 and mp_per_tpc=2. */
+    M(NVC597_SET_PS_WARP_WATERMARKS,
+        NVVAL(NVC597, SET_PS_WARP_WATERMARKS, LOW, 8) |
+        NVVAL(NVC597, SET_PS_WARP_WATERMARKS, HIGH, 32 * 2));
+    M(NVC597_SET_PS_REGISTER_WATERMARKS,
+        NVVAL(NVC597, SET_PS_REGISTER_WATERMARKS, LOW, 0x80) |
+        NVVAL(NVC597, SET_PS_REGISTER_WATERMARKS, HIGH, 0x1000));
+    M(NVC597_SET_RT_LAYER, NVDEF(NVC597, SET_RT_LAYER, CONTROL, V_SELECTS_LAYER));
+    M(NVC597_SET_USER_CLIP_ENABLE, 0); M(NVC597_SET_USER_CLIP_OP, 0);
+    /* Vertex input comes from explicit shader buffer loads, not vertex fetch. */
+    for (unsigned stream = 0; stream < 32; stream++) M(NVC597_SET_VERTEX_STREAM_A_FORMAT(stream), 0);
+    M(NVC597_SET_RASTER_ENABLE, 1);
+    M(NVC597_SET_MESH_CONTROL, 0);
+    M(NVC597_OGL_SET_CULL, 0);
+    M(NVC597_SET_FRONT_POLYGON_MODE, NVC597_SET_FRONT_POLYGON_MODE_V_FILL);
+    M(NVC597_SET_BACK_POLYGON_MODE, NVC597_SET_BACK_POLYGON_MODE_V_FILL);
+    M(NVC597_SET_DEPTH_TEST, 0); M(NVC597_SET_DEPTH_WRITE, 0);
+    M(NVC597_SET_STENCIL_TEST, 0); M(NVC597_SET_ALPHA_TEST, 0); M(NVC597_SET_ZT_SELECT, 0);
+    M(NVC597_SET_LOGIC_OP, 0);
+    M(NVC597_SET_BLEND(0), premultiplied_alpha);
+    M(NVC597_SET_SINGLE_ROP_CONTROL, 0);
+    if (premultiplied_alpha) {
+        // Mesa nvk_cmd_draw.c color blend equations for attachment 0.
+        const uint32_t blend[] = {
+            NVC597_SET_BLEND_PER_TARGET_SEPARATE_FOR_ALPHA_ENABLE_TRUE,
+            NVC597_SET_BLEND_PER_TARGET_COLOR_OP_V_OGL_FUNC_ADD,
+            NVC597_SET_BLEND_PER_TARGET_COLOR_SOURCE_COEFF_V_OGL_ONE,
+            NVC597_SET_BLEND_PER_TARGET_COLOR_DEST_COEFF_V_OGL_ONE_MINUS_SRC_ALPHA,
+            NVC597_SET_BLEND_PER_TARGET_ALPHA_OP_V_OGL_FUNC_ADD,
+            NVC597_SET_BLEND_PER_TARGET_ALPHA_SOURCE_COEFF_V_OGL_ONE,
+            NVC597_SET_BLEND_PER_TARGET_ALPHA_DEST_COEFF_V_OGL_ONE_MINUS_SRC_ALPHA,
+        };
+        if (!nvd_pushbuf_inc(pb, 0, NVC597_SET_BLEND_PER_TARGET_SEPARATE_FOR_ALPHA(0),
+                blend, sizeof(blend) / sizeof(blend[0]))) return false;
+    }
+    M(NVC597_SET_COLOR_CLAMP, 1); M(NVC597_SET_CT_MRT_ENABLE, 1);
+    /* nvk_cmd_draw.c::nvk_cmd_set_sample_layout uses SET_ANTI_ALIAS.
+     * SET_ANTI_ALIAS_RASTER, although listed in clc597.h, stalls this
+     * non-privileged TU106 channel (isolated with WFI checkpoints). */
+    M(NVC597_SET_ANTI_ALIAS, 0);
+    M(NVC597_SET_ANTI_ALIAS_ENABLE, 1);
+    M(NVC597_SET_ANTI_ALIAS_ALPHA_CONTROL, 0);
+    /* nvk_mme_set_anti_alias: one sample and no sample shading => one
+     * rasterization pass, centroid per fragment. A zero pass count is invalid. */
+    M(NVC597_SET_HYBRID_ANTI_ALIAS_CONTROL,
+        NVVAL(NVC597, SET_HYBRID_ANTI_ALIAS_CONTROL, PASSES, 1) |
+        NVDEF(NVC597, SET_HYBRID_ANTI_ALIAS_CONTROL, CENTROID, PER_FRAGMENT));
+    M(NVC597_SET_POST_PS_INITIAL_COVERAGE, 1);
+    for (unsigned i = 0; i < 16; i++) M(NVC597_SET_VARIABLE_PIXEL_RATE_SHADING_CONTROL(i), 0);
+    const uint32_t sample_masks[4] = {0xffff, 0xffff, 0xffff, 0xffff};
+    if (!nvd_pushbuf_inc(pb, 0, NVC597_SET_SAMPLE_MASK_X0_Y0, sample_masks, 4)) return false;
+    M(NVC597_SET_WINDOW_ORIGIN, 0);
+    M(NVC597_SET_WINDOW_OFFSET_X, 0); M(NVC597_SET_WINDOW_OFFSET_Y, 0);
+    M(NVC597_SET_WINDOW_CLIP_ENABLE, 0);
+    M(NVC597_SET_CLIP_ID_TEST, 0);
+    M(NVC597_SET_VIEWPORT_PIXEL, 0); M(NVC597_SET_VIEWPORT_SCALE_OFFSET, 1);
+    M(NVC597_SET_VIEWPORT_CLIP_CONTROL,
+        NVDEF(NVC597, SET_VIEWPORT_CLIP_CONTROL, MIN_Z_ZERO_MAX_Z_ONE, TRUE) |
+        NVDEF(NVC597, SET_VIEWPORT_CLIP_CONTROL, PIXEL_MIN_Z, CLAMP) |
+        NVDEF(NVC597, SET_VIEWPORT_CLIP_CONTROL, PIXEL_MAX_Z, CLAMP));
+    // Mesa src/nouveau/vulkan/nvk_cmd_draw.c:2588-2657, zero-to-one Z.
+    // Metal maps NDC +Y to the top edge of the viewport.
+    float half_w = vp->width * 0.5f, half_h = vp->height * 0.5f;
+    uint32_t viewport[6] = {float_bits(half_w), float_bits(-half_h),
+        float_bits(vp->zfar - vp->znear), float_bits(vp->x + half_w),
+        float_bits(vp->y + half_h), float_bits(vp->znear)};
+    if (!nvd_pushbuf_inc(pb, 0, NVC597_SET_VIEWPORT_SCALE_X(0), viewport, 6)) return false;
+    M(NVC597_SET_VIEWPORT_COORDINATE_SWIZZLE(0),
+        NVDEF(NVC597, SET_VIEWPORT_COORDINATE_SWIZZLE, X, POS_X) |
+        NVDEF(NVC597, SET_VIEWPORT_COORDINATE_SWIZZLE, Y, POS_Y) |
+        NVDEF(NVC597, SET_VIEWPORT_COORDINATE_SWIZZLE, Z, POS_Z) |
+        NVDEF(NVC597, SET_VIEWPORT_COORDINATE_SWIZZLE, W, POS_W));
+    float x0 = fminf(65535, fmaxf(0, vp->x));
+    float y0 = fminf(65535, fmaxf(0, vp->y));
+    float x1 = fminf(65535, fmaxf(0, vp->x + vp->width));
+    float y1 = fminf(65535, fmaxf(0, vp->y + vp->height));
+    uint32_t clip[4] = {
+        NVVAL(NVC597, SET_VIEWPORT_CLIP_HORIZONTAL, X0, (uint32_t)x0) |
+            NVVAL(NVC597, SET_VIEWPORT_CLIP_HORIZONTAL, WIDTH, (uint32_t)(x1 - x0)),
+        NVVAL(NVC597, SET_VIEWPORT_CLIP_VERTICAL, Y0, (uint32_t)y0) |
+            NVVAL(NVC597, SET_VIEWPORT_CLIP_VERTICAL, HEIGHT, (uint32_t)(y1 - y0)),
+        float_bits(fminf(vp->znear, vp->zfar)), float_bits(fmaxf(vp->znear, vp->zfar))};
+    if (!nvd_pushbuf_inc(pb, 0, NVC597_SET_VIEWPORT_CLIP_HORIZONTAL(0), clip, 4)) return false;
+    for (unsigned i = 0; i < 16; i++)
+        M(NVC597_SET_SCISSOR_ENABLE(i), i == 0 && scissor && scissor->enabled);
+    if (scissor && scissor->enabled) {
+        // Mesa nvk_cmd_draw.c dynamic scissor state and clc597.h bounds fields.
+        uint32_t bounds[2] = {
+            NVVAL(NVC597, SET_SCISSOR_HORIZONTAL, XMIN, scissor->x) |
+                NVVAL(NVC597, SET_SCISSOR_HORIZONTAL, XMAX, scissor->x + scissor->width),
+            NVVAL(NVC597, SET_SCISSOR_VERTICAL, YMIN, scissor->y) |
+                NVVAL(NVC597, SET_SCISSOR_VERTICAL, YMAX, scissor->y + scissor->height),
+        };
+        if (!nvd_pushbuf_inc(pb, 0, NVC597_SET_SCISSOR_HORIZONTAL(0), bounds, 2))
+            return false;
+    }
+    for (unsigned stage = 0; stage < 6; stage++) {
+        if (stage == 1 || stage == 5) continue;
+        M(NVC597_SET_PIPELINE_SHADER(stage), stage << 4);
+    }
+    for (unsigned i = 0; i < 2; i++) {
+        unsigned stage = i ? 5 : 1, group = i ? 4 : 0;
+        uint64_t address = i ? fs : vs, cb = i ? fs_cb : vs_cb;
+        M(NVC597_SET_PIPELINE_SHADER(stage), 1 | (stage << 4));
+        uint32_t program[2] = {address >> 32, (uint32_t)address};
+        if (!nvd_pushbuf_inc(pb, 0, NVC597_SET_PIPELINE_PROGRAM_ADDRESS_A(stage), program, 2)) return false;
+        M(NVC597_SET_PIPELINE_REGISTER_COUNT(stage), i ? fs_gprs : vs_gprs);
+        M(NVC597_SET_PIPELINE_BINDING(stage), group);
+        uint32_t select[3] = {256, cb >> 32, (uint32_t)cb};
+        if (!nvd_pushbuf_inc(pb, 0, NVC597_SET_CONSTANT_BUFFER_SELECTOR_A, select, 3)) return false;
+        M(NVC597_BIND_GROUP_CONSTANT_BUFFER(group), 1);
+    }
+    M(NVC597_SET_SUBTILING_PERF_KNOB_A, 0x20164010);
+    M(NVC597_SET_SUBTILING_PERF_KNOB_B, 0x20);
+    M(NVC597_SET_API_MANDATED_EARLY_Z, 0); M(NVC597_SET_POST_Z_PS_IMASK, 0);
+    M(NVC597_SET_ZCULL_BOUNDS, 0);
+    M(NVC597_SET_GLOBAL_BASE_VERTEX_INDEX, 0); M(NVC597_SET_GLOBAL_BASE_INSTANCE_INDEX, 0);
+    M(NVC597_INVALIDATE_SHADER_CACHES,
+        NVDEF(NVC597, INVALIDATE_SHADER_CACHES, INSTRUCTION, TRUE) |
+        NVDEF(NVC597, INVALIDATE_SHADER_CACHES, DATA, TRUE) |
+        NVDEF(NVC597, INVALIDATE_SHADER_CACHES, CONSTANT, TRUE) |
+        NVDEF(NVC597, INVALIDATE_SHADER_CACHES, FLUSH_DATA, TRUE));
+    /* Use the same public host semaphore mechanism as the submission fence
+     * to distinguish state/clear failures from a draw that never completes. */
+    if (checkpoint_va && !nvd_pushbuf_emit_gpfifo_sem_release(pb, checkpoint_va, 50, true, true)) return false;
+    M(NVC597_SET_DRAW_CONTROL_A,
+        NVDEF(NVC597, SET_DRAW_CONTROL_A, PRIMITIVE_ID, FIRST) |
+        NVDEF(NVC597, SET_DRAW_CONTROL_A, INSTANCE_ID, FIRST) |
+        NVDEF(NVC597, SET_DRAW_CONTROL_A, SPLIT_MODE, NORMAL_BEGIN_NORMAL_END) |
+        NVDEF(NVC597, SET_DRAW_CONTROL_A, INSTANCE_ITERATE_ENABLE, TRUE));
+    M(NVC597_SET_DRAW_CONTROL_B, 1);
+    M(NVC597_DRAW_VERTEX_ARRAY_BEGIN_END_A, first);
+    M(NVC597_DRAW_VERTEX_ARRAY_BEGIN_END_B, count);
+    if (checkpoint_va && !nvd_pushbuf_emit_gpfifo_sem_release(pb, checkpoint_va, 60, true, true)) return false;
+#undef M
+    return true;
+}
+
+static bool
+pb_reserve(nvd_pushbuf_t *pb, size_t needed)
+{
+    if (!pb || !pb->words || pb->overflowed || pb->count + needed > pb->capacity) {
+        if (pb)
+            pb->overflowed = true;
+        return false;
+    }
+    return true;
+}
+
+bool
+nvd_pushbuf_inc(nvd_pushbuf_t *pb,
+                uint32_t subch,
+                uint32_t method_bytes,
+                const uint32_t *data,
+                uint16_t count)
+{
+    if (count == 0 || count > NVD_PB_MAX_COUNT || !data || (method_bytes & 3U) != 0)
+        return false;
+    if (!pb_reserve(pb, (size_t)1U + count))
+        return false;
+    pb->words[pb->count++] = nvd_pb_hdr_inc(subch, method_bytes, count);
+    memcpy(&pb->words[pb->count], data, (size_t)count * sizeof(uint32_t));
+    pb->count += count;
+    return true;
+}
+
+bool
+nvd_pushbuf_non_inc(nvd_pushbuf_t *pb,
+                    uint32_t subch,
+                    uint32_t method_bytes,
+                    const uint32_t *data,
+                    uint16_t count)
+{
+    if (count == 0 || count > NVD_PB_MAX_COUNT || !data || (method_bytes & 3U) != 0)
+        return false;
+    if (!pb_reserve(pb, (size_t)1U + count))
+        return false;
+    pb->words[pb->count++] = nvd_pb_hdr_non_inc(subch, method_bytes, count);
+    memcpy(&pb->words[pb->count], data, (size_t)count * sizeof(uint32_t));
+    pb->count += count;
+    return true;
+}
+
+bool
+nvd_pushbuf_one_inc(nvd_pushbuf_t *pb,
+                    uint32_t subch,
+                    uint32_t method_bytes,
+                    const uint32_t *data,
+                    uint16_t count)
+{
+    if (count == 0 || count > NVD_PB_MAX_COUNT || !data || (method_bytes & 3U) != 0)
+        return false;
+    if (!pb_reserve(pb, (size_t)1U + count))
+        return false;
+    pb->words[pb->count++] = nvd_pb_hdr_one_inc(subch, method_bytes, count);
+    memcpy(&pb->words[pb->count], data, (size_t)count * sizeof(uint32_t));
+    pb->count += count;
+    return true;
+}
+
+bool
+nvd_pushbuf_immd(nvd_pushbuf_t *pb,
+                 uint32_t subch,
+                 uint32_t method_bytes,
+                 uint16_t imm13)
+{
+    if (imm13 > NVD_PB_MAX_COUNT || (method_bytes & 3U) != 0)
+        return false;
+    if (!pb_reserve(pb, 1U))
+        return false;
+    pb->words[pb->count++] = nvd_pb_hdr_immd(subch, method_bytes, imm13);
+    return true;
+}
+
+bool
+nvd_pushbuf_mthd1(nvd_pushbuf_t *pb,
+                  uint32_t subch,
+                  uint32_t method_bytes,
+                  uint32_t value)
+{
+    return nvd_pushbuf_inc(pb, subch, method_bytes, &value, 1U);
+}
+
+bool
+nvd_pushbuf_emit_init_subchannels(nvd_pushbuf_t *pb,
+                                  uint64_t shared_window_va,
+                                  uint64_t local_window_va)
+{
+    if (!nvd_pushbuf_mthd1(pb, NVD_SUBCH_COMPUTE, NVC5C0_SET_OBJECT, TURING_COMPUTE_A))
+        return false;
+
+    const uint32_t shared_win[2] = {
+        (uint32_t)NVVAL(NVC5C0, SET_SHADER_SHARED_MEMORY_WINDOW_A, BASE_ADDRESS_UPPER,
+                        (shared_window_va >> 32) & 0x1FFFFULL),
+        (uint32_t)(shared_window_va & 0xFFFFFFFFULL),
+    };
+    if (!nvd_pushbuf_inc(pb, NVD_SUBCH_COMPUTE,
+                         NVC5C0_SET_SHADER_SHARED_MEMORY_WINDOW_A, shared_win, 2U))
+        return false;
+
+    const uint32_t local_win[2] = {
+        (uint32_t)NVVAL(NVC5C0, SET_SHADER_LOCAL_MEMORY_WINDOW_A, BASE_ADDRESS_UPPER,
+                        (local_window_va >> 32) & 0x1FFFFULL),
+        (uint32_t)(local_window_va & 0xFFFFFFFFULL),
+    };
+    if (!nvd_pushbuf_inc(pb, NVD_SUBCH_COMPUTE,
+                         NVC5C0_SET_SHADER_LOCAL_MEMORY_WINDOW_A, local_win, 2U))
+        return false;
+
+    if (!nvd_pushbuf_mthd1(pb, NVD_SUBCH_COPY, NVC46F_SET_OBJECT, TURING_DMA_COPY_A))
+        return false;
+
+    return true;
+}
+
+bool
+nvd_pushbuf_emit_invalidate_shader_caches(nvd_pushbuf_t *pb,
+                                          bool instruction,
+                                          bool data,
+                                          bool constant,
+                                          bool flush_data)
+{
+    uint32_t val = 0;
+    if (instruction)
+        val |= (uint32_t)NVDEF(NVC5C0, INVALIDATE_SHADER_CACHES, INSTRUCTION, TRUE);
+    if (data)
+        val |= (uint32_t)NVDEF(NVC5C0, INVALIDATE_SHADER_CACHES, DATA, TRUE);
+    if (constant)
+        val |= (uint32_t)NVDEF(NVC5C0, INVALIDATE_SHADER_CACHES, CONSTANT, TRUE);
+    if (flush_data)
+        val |= (uint32_t)NVDEF(NVC5C0, INVALIDATE_SHADER_CACHES, FLUSH_DATA, TRUE);
+
+    return nvd_pushbuf_immd(pb, NVD_SUBCH_COMPUTE,
+                            NVC5C0_INVALIDATE_SHADER_CACHES, (uint16_t)val);
+}
+
+bool
+nvd_pushbuf_emit_compute_wfi(nvd_pushbuf_t *pb)
+{
+    return nvd_pushbuf_immd(pb, NVD_SUBCH_COMPUTE, NVC5C0_WAIT_FOR_IDLE, 0U);
+}
+
+bool
+nvd_pushbuf_emit_compute_dispatch(nvd_pushbuf_t *pb,
+                                  uint64_t qmd_gpu_va,
+                                  bool invalidate_caches)
+{
+    if (qmd_gpu_va == 0 || (qmd_gpu_va & 0xFFULL) != 0 || qmd_gpu_va >= (1ULL << 40))
+        return false;
+
+    if (invalidate_caches) {
+        if (!nvd_pushbuf_emit_invalidate_shader_caches(pb, true, true, true, false))
+            return false;
+    }
+
+    /* NVC5C0_SEND_PCAS_A takes QMD VA >> 8 (clc5c0.h:356-357). */
+    uint32_t pcas_a = (uint32_t)(qmd_gpu_va >> 8);
+    if (!nvd_pushbuf_mthd1(pb, NVD_SUBCH_COMPUTE, NVC5C0_SEND_PCAS_A, pcas_a))
+        return false;
+
+    /* Turing (NVC5C0) uses SEND_SIGNALING_PCAS_B (0x02BC) with INVALIDATE_TRUE |
+     * SCHEDULE_TRUE (clc5c0.h:363-369; nvk_cmd_dispatch.c:344-348). */
+    uint16_t pcas_b = (uint16_t)(NVDEF(NVC5C0, SEND_SIGNALING_PCAS_B, INVALIDATE, TRUE) |
+                                 NVDEF(NVC5C0, SEND_SIGNALING_PCAS_B, SCHEDULE, TRUE));
+    return nvd_pushbuf_immd(pb, NVD_SUBCH_COMPUTE, NVC5C0_SEND_SIGNALING_PCAS_B, pcas_b);
+}
+
+bool
+nvd_pushbuf_emit_copy_buffer(nvd_pushbuf_t *pb,
+                             uint64_t src_gpu_va,
+                             uint64_t dst_gpu_va,
+                             uint64_t size_bytes)
+{
+    if (size_bytes == 0)
+        return true;
+    if (src_gpu_va == 0 || dst_gpu_va == 0 ||
+        src_gpu_va >= (1ULL << 49) || dst_gpu_va >= (1ULL << 49))
+        return false;
+
+    const uint16_t launch = (uint16_t)(
+        NVDEF(NVC5B5, LAUNCH_DMA, DATA_TRANSFER_TYPE, PIPELINED) |
+        NVDEF(NVC5B5, LAUNCH_DMA, FLUSH_ENABLE, TRUE) |
+        NVDEF(NVC5B5, LAUNCH_DMA, SRC_MEMORY_LAYOUT, PITCH) |
+        NVDEF(NVC5B5, LAUNCH_DMA, DST_MEMORY_LAYOUT, PITCH) |
+        NVDEF(NVC5B5, LAUNCH_DMA, MULTI_LINE_ENABLE, TRUE) |
+        NVDEF(NVC5B5, LAUNCH_DMA, SRC_TYPE, VIRTUAL) |
+        NVDEF(NVC5B5, LAUNCH_DMA, DST_TYPE, VIRTUAL));
+
+    uint64_t src = src_gpu_va;
+    uint64_t dst = dst_gpu_va;
+    uint64_t rem = size_bytes;
+
+    while (rem > 0) {
+        uint64_t chunk = rem < NVD_COPY_CHUNK_BYTES ? rem : NVD_COPY_CHUNK_BYTES;
+
+        const uint32_t addrs[4] = {
+            (uint32_t)NVVAL(NVC5B5, OFFSET_IN_UPPER, UPPER, (src >> 32) & 0x1FFFFULL),
+            (uint32_t)(src & 0xFFFFFFFFULL),
+            (uint32_t)NVVAL(NVC5B5, OFFSET_OUT_UPPER, UPPER, (dst >> 32) & 0x1FFFFULL),
+            (uint32_t)(dst & 0xFFFFFFFFULL),
+        };
+        if (!nvd_pushbuf_inc(pb, NVD_SUBCH_COPY, NVC5B5_OFFSET_IN_UPPER, addrs, 4U))
+            return false;
+
+        const uint32_t dims[2] = { (uint32_t)chunk, 1U };
+        if (!nvd_pushbuf_inc(pb, NVD_SUBCH_COPY, NVC5B5_LINE_LENGTH_IN, dims, 2U))
+            return false;
+
+        if (!nvd_pushbuf_immd(pb, NVD_SUBCH_COPY, NVC5B5_LAUNCH_DMA, launch))
+            return false;
+
+        src += chunk;
+        dst += chunk;
+        rem -= chunk;
+    }
+    return true;
+}
+
+bool
+nvd_pushbuf_emit_fill_buffer(nvd_pushbuf_t *pb,
+                             uint64_t dst_gpu_va,
+                             uint64_t size_bytes,
+                             uint8_t value)
+{
+    if (size_bytes == 0)
+        return true;
+    if (dst_gpu_va == 0 || dst_gpu_va >= (1ULL << 49))
+        return false;
+
+    const uint32_t fill32 = (uint32_t)value * 0x01010101U;
+    const bool aligned4 = ((dst_gpu_va & 3ULL) == 0) && ((size_bytes & 3ULL) == 0);
+    const uint32_t elem_size = aligned4 ? 4U : 1U;
+
+    const uint32_t remap_comp = aligned4
+        ? (uint32_t)(NVDEF(NVC5B5, SET_REMAP_COMPONENTS, DST_X, CONST_A) |
+                     NVDEF(NVC5B5, SET_REMAP_COMPONENTS, COMPONENT_SIZE, FOUR) |
+                     NVDEF(NVC5B5, SET_REMAP_COMPONENTS, NUM_SRC_COMPONENTS, ONE) |
+                     NVDEF(NVC5B5, SET_REMAP_COMPONENTS, NUM_DST_COMPONENTS, ONE))
+        : (uint32_t)(NVDEF(NVC5B5, SET_REMAP_COMPONENTS, DST_X, CONST_B) |
+                     NVDEF(NVC5B5, SET_REMAP_COMPONENTS, COMPONENT_SIZE, ONE) |
+                     NVDEF(NVC5B5, SET_REMAP_COMPONENTS, NUM_SRC_COMPONENTS, ONE) |
+                     NVDEF(NVC5B5, SET_REMAP_COMPONENTS, NUM_DST_COMPONENTS, ONE));
+
+    const uint32_t remap[3] = { fill32, fill32, remap_comp };
+    if (!nvd_pushbuf_inc(pb, NVD_SUBCH_COPY, NVC5B5_SET_REMAP_CONST_A, remap, 3U))
+        return false;
+
+    const uint16_t launch = (uint16_t)(
+        NVDEF(NVC5B5, LAUNCH_DMA, DATA_TRANSFER_TYPE, PIPELINED) |
+        NVDEF(NVC5B5, LAUNCH_DMA, FLUSH_ENABLE, TRUE) |
+        NVDEF(NVC5B5, LAUNCH_DMA, SRC_MEMORY_LAYOUT, PITCH) |
+        NVDEF(NVC5B5, LAUNCH_DMA, DST_MEMORY_LAYOUT, PITCH) |
+        NVDEF(NVC5B5, LAUNCH_DMA, REMAP_ENABLE, TRUE) |
+        NVDEF(NVC5B5, LAUNCH_DMA, DST_TYPE, VIRTUAL));
+
+    uint64_t dst = dst_gpu_va;
+    uint64_t rem = size_bytes;
+    while (rem > 0) {
+        uint64_t chunk = rem < NVD_COPY_CHUNK_BYTES ? rem : NVD_COPY_CHUNK_BYTES;
+        uint32_t elems = (uint32_t)(chunk / elem_size);
+
+        const uint32_t out_addr[2] = {
+            (uint32_t)NVVAL(NVC5B5, OFFSET_OUT_UPPER, UPPER, (dst >> 32) & 0x1FFFFULL),
+            (uint32_t)(dst & 0xFFFFFFFFULL),
+        };
+        if (!nvd_pushbuf_inc(pb, NVD_SUBCH_COPY, NVC5B5_OFFSET_OUT_UPPER, out_addr, 2U))
+            return false;
+
+        const uint32_t dims[2] = { elems, 1U };
+        if (!nvd_pushbuf_inc(pb, NVD_SUBCH_COPY, NVC5B5_LINE_LENGTH_IN, dims, 2U))
+            return false;
+
+        if (!nvd_pushbuf_immd(pb, NVD_SUBCH_COPY, NVC5B5_LAUNCH_DMA, launch))
+            return false;
+
+        dst += chunk;
+        rem -= chunk;
+    }
+    return true;
+}
+
+bool
+nvd_pushbuf_emit_gpfifo_sem_release(nvd_pushbuf_t *pb,
+                                    uint64_t sem_gpu_va,
+                                    uint64_t payload,
+                                    bool is_64bit,
+                                    bool wfi)
+{
+    if (sem_gpu_va == 0 || (sem_gpu_va & 3ULL) != 0 || sem_gpu_va >= (1ULL << 40))
+        return false;
+    if (is_64bit && (sem_gpu_va & 7ULL) != 0)
+        return false;
+
+    uint32_t sem_exec = (uint32_t)(
+        NVDEF(NVC56F, SEM_EXECUTE, OPERATION, RELEASE) |
+        (wfi ? NVDEF(NVC56F, SEM_EXECUTE, RELEASE_WFI, EN)
+             : NVDEF(NVC56F, SEM_EXECUTE, RELEASE_WFI, DIS)) |
+        (is_64bit ? NVDEF(NVC56F, SEM_EXECUTE, PAYLOAD_SIZE, 64BIT)
+                  : NVDEF(NVC56F, SEM_EXECUTE, PAYLOAD_SIZE, 32BIT)) |
+        NVDEF(NVC56F, SEM_EXECUTE, RELEASE_TIMESTAMP, DIS));
+
+    const uint32_t words[5] = {
+        (uint32_t)NVVAL(NVC56F, SEM_ADDR_LO, OFFSET, (sem_gpu_va & 0xFFFFFFFFULL) >> 2),
+        (uint32_t)NVVAL(NVC56F, SEM_ADDR_HI, OFFSET, (sem_gpu_va >> 32) & 0xFFULL),
+        (uint32_t)(payload & 0xFFFFFFFFULL),
+        (uint32_t)(payload >> 32),
+        sem_exec,
+    };
+
+    return nvd_pushbuf_inc(pb, NVD_SUBCH_HOST, NVC56F_SEM_ADDR_LO, words, 5U);
+}

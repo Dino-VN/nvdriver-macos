@@ -1,0 +1,665 @@
+/* SPDX-License-Identifier: MIT
+ *
+ * NVDMTLBuffer & NVDMTLTexture (subclasses of _MTLResource).
+ */
+
+#import "NVDMTLPrivate.h"
+#import <IOSurface/IOSurface.h>
+
+#include <math.h>
+#include <string.h>
+
+// Metal 487.4.4 MTLTextureDescriptorInternal SPI, measured with the ObjC
+// runtime: isDrawable c16@0:8. Preserve QuartzCore's descriptor metadata.
+@interface MTLTextureDescriptor (NVDDrawableMetadata)
+- (BOOL)isDrawable;
+@end
+
+static BOOL
+nvdSamplerAddressMode(MTLSamplerAddressMode mode, nvd_sampler_address_mode_t *out)
+{
+    switch (mode) {
+    case MTLSamplerAddressModeClampToEdge: *out = NVD_SAMPLER_CLAMP_TO_EDGE; return YES;
+    case MTLSamplerAddressModeRepeat: *out = NVD_SAMPLER_REPEAT; return YES;
+    case MTLSamplerAddressModeMirrorRepeat: *out = NVD_SAMPLER_MIRROR_REPEAT; return YES;
+    case MTLSamplerAddressModeMirrorClampToEdge: *out = NVD_SAMPLER_MIRROR_CLAMP_TO_EDGE; return YES;
+    default: return NO;
+    }
+}
+
+@implementation NVDMTLSamplerState {
+    NVDMTLDevice *_device;
+    NSString *_label;
+}
+
+- (nullable instancetype)initWithDevice:(NVDMTLDevice *)device descriptor:(MTLSamplerDescriptor *)d
+{
+    if (!device || !d || !d.normalizedCoordinates || d.supportArgumentBuffers ||
+        d.compareFunction != MTLCompareFunctionNever || d.maxAnisotropy != 1 ||
+        d.lodMinClamp != 0 || isnan(d.lodMaxClamp) || d.lodMaxClamp < 0 ||
+        d.minFilter > MTLSamplerMinMagFilterLinear || d.magFilter > MTLSamplerMinMagFilterLinear ||
+        d.mipFilter > MTLSamplerMipFilterLinear)
+        return nil;
+    if (@available(macOS 26.0, *)) {
+        if (d.lodBias != 0)
+            return nil;
+    }
+
+    nvd_sampler_desc_t sampler = {
+        .min_linear = d.minFilter == MTLSamplerMinMagFilterLinear,
+        .mag_linear = d.magFilter == MTLSamplerMinMagFilterLinear,
+    };
+    if (!nvdSamplerAddressMode(d.sAddressMode, &sampler.address[0]) ||
+        !nvdSamplerAddressMode(d.tAddressMode, &sampler.address[1]) ||
+        !nvdSamplerAddressMode(d.rAddressMode, &sampler.address[2]))
+        return nil;
+
+    self = [super init];
+    if (self) {
+        _device = device;
+        _label = [d.label copy];
+        _sampler = sampler;
+    }
+    return self;
+}
+
+- (NSString *)label { return _label; }
+- (id<MTLDevice>)device { return _device; }
+// Metal documents this as an argument-buffer handle. This sampler only supports direct binding.
+- (MTLResourceID)gpuResourceID { return (MTLResourceID){0}; }
+@end
+
+static nvd_storage_mode_t
+nvdStorageModeFromMTL(MTLStorageMode mode)
+{
+    switch (mode) {
+    case MTLStorageModeShared:
+        return NVD_STORAGE_SHARED;
+    case MTLStorageModeManaged:
+        return NVD_STORAGE_MANAGED;
+    case MTLStorageModePrivate:
+        return NVD_STORAGE_PRIVATE;
+    case MTLStorageModeMemoryless:
+        return NVD_STORAGE_MEMORYLESS;
+    default:
+        return NVD_STORAGE_SHARED;
+    }
+}
+
+static uint32_t
+nvdBytesPerPixel(MTLPixelFormat fmt)
+{
+    switch (fmt) {
+    case MTLPixelFormatR8Unorm:
+    case MTLPixelFormatR8Snorm:
+    case MTLPixelFormatR8Uint:
+    case MTLPixelFormatR8Sint:
+        return 1;
+    case MTLPixelFormatR16Unorm:
+    case MTLPixelFormatR16Snorm:
+    case MTLPixelFormatR16Uint:
+    case MTLPixelFormatR16Sint:
+    case MTLPixelFormatR16Float:
+    case MTLPixelFormatRG8Unorm:
+        return 2;
+    case MTLPixelFormatRGBA16Float:
+    case MTLPixelFormatRGBA16Unorm:
+    case MTLPixelFormatRGBA16Uint:
+    case MTLPixelFormatRG32Float:
+        return 8;
+    case MTLPixelFormatRGBA32Float:
+    case MTLPixelFormatRGBA32Uint:
+    case MTLPixelFormatRGBA32Sint:
+        return 16;
+    default:
+        return 4; /* RGBA8Unorm / BGRA8Unorm / R32Float / R32Uint etc. */
+    }
+}
+
+#pragma mark - NVDMTLBuffer
+
+@implementation NVDMTLBuffer {
+    NVDMTLDevice *_nvdDevice;
+    nvd_buffer_t *_backendBuffer;
+    MTLResourceOptions _options;
+    NVDMTLHeap *_heap;
+    NVDHeapRange *_range;
+    BOOL _aliasable;
+}
+
+@synthesize backendBuffer = _backendBuffer;
+
+- (nullable instancetype)initWithNVDDevice:(NVDMTLDevice *)device
+                                    length:(NSUInteger)length
+                                   options:(MTLResourceOptions)options
+                              initialBytes:(nullable const void *)bytes
+{
+    if (!device)
+        return nil;
+    self = [super init];
+    if (!self)
+        return nil;
+
+    _nvdDevice = device;
+    _options = options;
+
+    MTLStorageMode mtlMode = (MTLStorageMode)((options & MTLResourceStorageModeMask) >> MTLResourceStorageModeShift);
+    nvd_backend_t *backend = device.backend;
+    _backendBuffer = backend->ops->buffer_alloc(backend,
+                                                length,
+                                                nvdStorageModeFromMTL(mtlMode),
+                                                bytes);
+    if (!_backendBuffer)
+        return nil;
+    return self;
+}
+
+- (nullable instancetype)initWithNVDDevice:(NVDMTLDevice *)device importingSurface:(IOSurfaceRef)surface
+{
+    nvd_backend_t *backend = device.backend;
+    if (!surface || !backend || !backend->ops->buffer_import_iosurface)
+        return nil;
+    self = [super init];
+    if (!self) return nil;
+    _nvdDevice = device;
+    _options = MTLResourceStorageModeShared;
+    _importedSurface = (IOSurfaceRef)CFRetain(surface);
+    _backendBuffer = backend->ops->buffer_import_iosurface(backend, IOSurfaceGetID(surface),
+        IOSurfaceGetAllocSize(surface), IOSurfaceGetBaseAddress(surface));
+    return _backendBuffer ? self : nil;
+}
+
+- (nullable instancetype)initWithHeap:(NVDMTLHeap *)heap
+                             backing:(NVDMTLBuffer *)backing
+                              length:(NSUInteger)length
+                               range:(NVDHeapRange *)range
+{
+    self = [super init];
+    if (!self) return nil;
+    _nvdDevice = (NVDMTLDevice *)backing.device;
+    nvd_backend_t *b = _nvdDevice.backend;
+    _backendBuffer = b->ops->buffer_view(b, backing.backendBuffer, range.span.location, length);
+    if (!_backendBuffer) return nil;
+    _heap = heap;
+    _options = heap.resourceOptions;
+    _range = range;
+    return self;
+}
+
+- (id<MTLHeap>)heap { return _heap; }
+- (NSUInteger)heapOffset { return _heap.type == MTLHeapTypePlacement ? _range.span.location : 0; }
+- (MTLHazardTrackingMode)hazardTrackingMode
+{
+    return (_options & MTLResourceHazardTrackingModeMask) >> MTLResourceHazardTrackingModeShift;
+}
+
+- (BOOL)isAliasable
+{
+    @synchronized (_heap) { return _aliasable; }
+}
+
+- (void)makeAliasable
+{
+    if (!_heap || _heap.type != MTLHeapTypeAutomatic) return;
+    @synchronized (_heap) {
+        if (!_aliasable) [_heap releaseRange:_range];
+        _aliasable = YES;
+    }
+}
+
+- (void)dealloc
+{
+    if (_backendBuffer && _nvdDevice && _nvdDevice.backend) {
+        _nvdDevice.backend->ops->buffer_free(_nvdDevice.backend, _backendBuffer);
+    }
+    _backendBuffer = NULL;
+    if (!_aliasable) [_heap releaseRange:_range];
+    if (_importedSurface) CFRelease(_importedSurface);
+}
+
+- (id<MTLDevice>)device
+{
+    return _nvdDevice;
+}
+
+- (MTLResourceOptions)resourceOptions
+{
+    return _options;
+}
+
+- (MTLStorageMode)storageMode
+{
+    return (MTLStorageMode)((_options & MTLResourceStorageModeMask) >> MTLResourceStorageModeShift);
+}
+
+- (MTLCPUCacheMode)cpuCacheMode
+{
+    return (MTLCPUCacheMode)((_options & MTLResourceCPUCacheModeMask) >> MTLResourceCPUCacheModeShift);
+}
+
+- (void *)contents
+{
+    nvd_backend_t *backend = _nvdDevice.backend;
+    return backend->ops->buffer_cpu_ptr(backend, _backendBuffer);
+}
+
+- (NSUInteger)length
+{
+    nvd_backend_t *backend = _nvdDevice.backend;
+    return (NSUInteger)backend->ops->buffer_length(backend, _backendBuffer);
+}
+
+- (NSUInteger)allocatedSize
+{
+    return _range ? _range.span.length : self.length;
+}
+
+- (uint64_t)gpuAddress
+{
+    nvd_backend_t *backend = _nvdDevice.backend;
+    return backend->ops->buffer_gpu_va(backend, _backendBuffer);
+}
+
+- (void)didModifyRange:(NSRange)range
+{
+    nvd_backend_t *backend = _nvdDevice.backend;
+    backend->ops->buffer_did_modify(backend, _backendBuffer, range.location, range.length);
+}
+
+- (nullable id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)descriptor
+                                           offset:(NSUInteger)offset
+                                      bytesPerRow:(NSUInteger)bytesPerRow
+{
+    return [[NVDMTLTexture alloc] initWithBuffer:self descriptor:descriptor offset:offset bytesPerRow:bytesPerRow];
+}
+
+@end
+
+#pragma mark - NVDMTLTexture
+
+@implementation NVDMTLTexture {
+    NVDMTLDevice *_nvdDevice;
+    nvd_texture_t *_backendTexture;
+    nvd_nil_layout_t _nilLayout;
+    MTLTextureType _textureType;
+    MTLPixelFormat _pixelFormat;
+    NSUInteger _width;
+    NSUInteger _height;
+    NSUInteger _depth;
+    NSUInteger _mipmapLevelCount;
+    NSUInteger _sampleCount;
+    NSUInteger _arrayLength;
+    MTLTextureUsage _usage;
+    BOOL _drawable;
+    MTLStorageMode _storageMode;
+    MTLCPUCacheMode _cpuCacheMode;
+    NVDMTLBuffer *_linearBuffer;
+    NSUInteger _bufferOffset, _bufferBytesPerRow;
+    BOOL _deviceAllocated;
+    IOSurfaceRef _surface;
+    NSUInteger _surfaceRowPitch;
+}
+
+@synthesize backendTexture = _backendTexture;
+@synthesize linearBuffer = _linearBuffer;
+@synthesize bufferOffset = _bufferOffset;
+
+- (nullable instancetype)initWithHeapBuffer:(NVDMTLBuffer *)buffer
+                                descriptor:(MTLTextureDescriptor *)descriptor
+                               bytesPerRow:(NSUInteger)pitch
+{
+    self = [self initWithBuffer:buffer descriptor:descriptor offset:0 bytesPerRow:pitch];
+    if (self) _deviceAllocated = YES;
+    return self;
+}
+
+- (id<MTLHeap>)heap { return _linearBuffer.heap; }
+- (NSUInteger)heapOffset { return _linearBuffer.heapOffset; }
+- (BOOL)isAliasable { return [_linearBuffer isAliasable]; }
+- (void)makeAliasable { if (_deviceAllocated) [_linearBuffer makeAliasable]; }
+- (MTLHazardTrackingMode)hazardTrackingMode { return _linearBuffer.hazardTrackingMode; }
+- (MTLResourceOptions)resourceOptions
+{
+    return (_storageMode << MTLResourceStorageModeShift) | (_cpuCacheMode << MTLResourceCPUCacheModeShift) |
+           (self.hazardTrackingMode << MTLResourceHazardTrackingModeShift);
+}
+
+- (nullable instancetype)initWithBuffer:(NVDMTLBuffer *)buffer
+                              descriptor:(MTLTextureDescriptor *)d
+                                  offset:(NSUInteger)offset bytesPerRow:(NSUInteger)pitch
+{
+    if (!buffer || !d || (!buffer.contents && !(buffer.heap && buffer.storageMode == MTLStorageModePrivate &&
+                                               buffer.gpuAddress)) || d.textureType != MTLTextureType2D ||
+        (d.pixelFormat != MTLPixelFormatRGBA8Unorm && d.pixelFormat != MTLPixelFormatBGRA8Unorm) ||
+        !d.width || !d.height || d.width > 16384 || d.height > 16384 ||
+        d.depth != 1 || d.arrayLength != 1 || d.mipmapLevelCount != 1 || d.sampleCount != 1 ||
+        (offset & 127) || (pitch & 127) || pitch < d.width * 4 || pitch >= (1U << 28) ||
+        offset > buffer.length || pitch > (buffer.length - offset) / d.height)
+        return nil;
+    self = [super init];
+    if (!self) return nil;
+    _linearBuffer = buffer;
+    _nvdDevice = (NVDMTLDevice *)buffer.device;
+    _bufferOffset = offset;
+    _bufferBytesPerRow = pitch;
+    _textureType = d.textureType; _pixelFormat = d.pixelFormat;
+    _width = d.width; _height = d.height; _depth = 1;
+    _mipmapLevelCount = 1; _sampleCount = 1; _arrayLength = 1;
+    _drawable = [d respondsToSelector:@selector(isDrawable)] && [(id)d isDrawable];
+    _usage = d.usage; _storageMode = buffer.storageMode; _cpuCacheMode = buffer.cpuCacheMode;
+    _nilLayout.valid = true; _nilLayout.is_linear = true;
+    _nilLayout.size_B = pitch * d.height; _nilLayout.align_B = 128;
+    _nilLayout.row_stride_B = pitch; _nilLayout.num_levels = 1;
+    return self;
+}
+
+- (nullable instancetype)initWithNVDDevice:(NVDMTLDevice *)device
+                                descriptor:(MTLTextureDescriptor *)d
+                                 iosurface:(IOSurfaceRef)surface
+                                     plane:(NSUInteger)plane
+{
+    // IOSurfaceRef.h defines the packed, non-planar layout accessors.
+    // QuartzCore CAMetalLayer on 25G342 requests Managed/Unknown for its
+    // BGRA8 drawable. Keep the staging allocation CPU-visible for IOSurface copies.
+    if (!device || !d || !surface || plane || IOSurfaceGetPlaneCount(surface) ||
+        d.textureType != MTLTextureType2D ||
+        (d.storageMode != MTLStorageModeShared && d.storageMode != MTLStorageModeManaged) ||
+        (d.usage & ~(MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead)) ||
+        d.depth != 1 || d.arrayLength != 1 ||
+        d.mipmapLevelCount != 1 || d.sampleCount != 1 || !d.width || !d.height ||
+        d.width > 16384 || d.height > 16384 || d.width != IOSurfaceGetWidth(surface) ||
+        d.height != IOSurfaceGetHeight(surface) || IOSurfaceGetBytesPerElement(surface) != 4 ||
+        IOSurfaceGetElementWidth(surface) != 1 || IOSurfaceGetElementHeight(surface) != 1)
+        return nil;
+    OSType format = IOSurfaceGetPixelFormat(surface);
+    if (!((d.pixelFormat == MTLPixelFormatBGRA8Unorm && format == 'BGRA') ||
+          (d.pixelFormat == MTLPixelFormatRGBA8Unorm && format == 'RGBA')))
+        return nil;
+    NSUInteger rowBytes = d.width * 4;
+    NSUInteger surfacePitch = IOSurfaceGetBytesPerRow(surface);
+    if (surfacePitch < rowBytes || surfacePitch > IOSurfaceGetAllocSize(surface) / d.height)
+        return nil;
+    // Import only read-only sampler inputs. Unknown usage may be a drawable.
+    // Stage all render targets to publish only after successful completion.
+    NSUInteger pitch = surfacePitch;
+    NVDMTLBuffer *buffer = nil;
+    if (d.usage == MTLTextureUsageShaderRead && !(pitch & 127) && pitch < (1U << 22)) {
+        buffer = [[NVDMTLBuffer alloc] initWithNVDDevice:device importingSurface:surface];
+        uint32_t descriptor[8];
+        if (buffer && !nvd_nil_linear_texture_descriptor(buffer.gpuAddress, (uint32_t)d.width,
+                (uint32_t)d.height, (uint32_t)pitch, format == 'BGRA', descriptor))
+            buffer = nil;
+    }
+    if (!buffer) {
+        pitch = (rowBytes + 127) & ~(NSUInteger)127;
+        buffer = (NVDMTLBuffer *)[device newBufferWithLength:pitch * d.height
+            options:MTLResourceStorageModeShared];
+    }
+    self = [self initWithBuffer:buffer descriptor:d offset:0 bytesPerRow:pitch];
+    if (self) {
+        _surface = (IOSurfaceRef)CFRetain(surface);
+        _surfaceRowPitch = surfacePitch;
+        _storageMode = d.storageMode;
+    }
+    return self;
+}
+
+- (id<MTLBuffer>)buffer { return (_surface || _deviceAllocated) ? nil : _linearBuffer; }
+- (NSUInteger)bufferBytesPerRow { return (_surface || _deviceAllocated) ? 0 : _bufferBytesPerRow; }
+- (NSUInteger)linearRowPitch { return _bufferBytesPerRow; }
+- (IOSurfaceRef)iosurface { return _surface; }
+- (NSUInteger)iosurfacePlane { return 0; }
+
+- (BOOL)storeToIOSurface
+{
+    return _surface && !_linearBuffer.importedSurface && [self transferLinear:MTLRegionMake2D(0, 0, _width, _height)
+        level:0 slice:0 bytes:_linearBuffer.contents pitch:_bufferBytesPerRow upload:YES];
+}
+
+- (BOOL)loadFromIOSurface
+{
+    if (!_surface || _linearBuffer.importedSurface || ![self transferLinear:MTLRegionMake2D(0, 0, _width, _height)
+        level:0 slice:0 bytes:_linearBuffer.contents pitch:_bufferBytesPerRow upload:NO])
+        return NO;
+    [_linearBuffer didModifyRange:NSMakeRange(_bufferOffset, _bufferBytesPerRow * _height)];
+    return YES;
+}
+
+// Called once per wrapper under a shared read lock for the surface ID.
+- (BOOL)prepareLockedIOSurfaceSource
+{
+    const uint8_t *base = IOSurfaceGetBaseAddress(_surface);
+    uint8_t *dest = _linearBuffer.contents;
+    if (!base || !dest) return NO;
+    if (_linearBuffer.importedSurface)
+        return dest == base && IOSurfaceGetAllocSize(_surface) == _linearBuffer.length;
+    for (NSUInteger y = 0; y < _height; y++)
+        memcpy(dest + y * _bufferBytesPerRow, base + y * _surfaceRowPitch, _width * 4);
+    [_linearBuffer didModifyRange:NSMakeRange(0, _bufferBytesPerRow * _height)];
+    return YES;
+}
+
+- (BOOL)transferLinear:(MTLRegion)region level:(NSUInteger)level slice:(NSUInteger)slice
+                 bytes:(void *)bytes pitch:(NSUInteger)pitch upload:(BOOL)upload
+{
+    if (!bytes || level || slice || region.origin.z || region.size.depth != 1 ||
+        region.origin.x > _width || region.size.width > _width - region.origin.x ||
+        region.origin.y > _height || region.size.height > _height - region.origin.y ||
+        region.size.width > pitch / 4 || (region.size.height && pitch > NSUIntegerMax / region.size.height))
+        return NO;
+    IOSurfaceLockOptions lock = upload ? 0 : kIOSurfaceLockReadOnly;
+    if (_surface && IOSurfaceLock(_surface, lock, NULL) != KERN_SUCCESS)
+        return NO;
+    uint8_t *base = _surface ? IOSurfaceGetBaseAddress(_surface) : _linearBuffer.contents;
+    if (base && !_surface) base += _bufferOffset;
+    NSUInteger targetPitch = _surface ? _surfaceRowPitch : _bufferBytesPerRow;
+    if (base) {
+        for (NSUInteger y = 0; y < region.size.height; y++) {
+            void *target = base + (region.origin.y + y) * targetPitch + region.origin.x * 4;
+            void *source = (uint8_t *)bytes + y * pitch;
+            if (upload) memmove(target, source, region.size.width * 4);
+            else memmove(source, target, region.size.width * 4);
+        }
+    }
+    if (_surface && IOSurfaceUnlock(_surface, lock, NULL) != KERN_SUCCESS)
+        return NO;
+    return base != NULL;
+}
+
+- (nullable instancetype)initWithNVDDevice:(NVDMTLDevice *)device
+                                descriptor:(MTLTextureDescriptor *)descriptor
+{
+    if (!device || !descriptor)
+        return nil;
+    // RenderBox and CoreImage create render targets through the device factory.
+    // Use the existing GPU-backed linear path for the supported single-level
+    // color formats. Preserve the descriptor's public storage-mode metadata.
+    // The C597 sampler consumes nvd_nil_linear_texture_descriptor. A CPU
+    // shadow of a block-linear allocation cannot supply its texture data.
+    BOOL sampled = device.backend->ops->linear_color_sampling &&
+        (descriptor.usage == MTLTextureUsageShaderRead || descriptor.usage == MTLTextureUsageUnknown);
+    if (((descriptor.usage & MTLTextureUsageRenderTarget) || sampled) &&
+        descriptor.textureType == MTLTextureType2D &&
+        (descriptor.pixelFormat == MTLPixelFormatRGBA8Unorm || descriptor.pixelFormat == MTLPixelFormatBGRA8Unorm) &&
+        descriptor.width && descriptor.width <= 16384 && descriptor.height && descriptor.height <= 16384 &&
+        descriptor.depth == 1 && descriptor.arrayLength == 1 &&
+        descriptor.mipmapLevelCount == 1 && descriptor.sampleCount == 1 &&
+        descriptor.storageMode != MTLStorageModeMemoryless) {
+        NSUInteger pitch = (descriptor.width * 4 + 127) & ~(NSUInteger)127;
+        NVDMTLBuffer *buffer = (NVDMTLBuffer *)[device newBufferWithLength:pitch * descriptor.height
+            options:MTLResourceStorageModeShared];
+        self = [self initWithBuffer:buffer descriptor:descriptor offset:0 bytesPerRow:pitch];
+        if (self) {
+            _deviceAllocated = YES;
+            _storageMode = descriptor.storageMode;
+            _cpuCacheMode = descriptor.cpuCacheMode;
+        }
+        return self;
+    }
+    self = [super init];
+    if (!self)
+        return nil;
+
+    _nvdDevice = device;
+    _textureType = descriptor.textureType;
+    _pixelFormat = descriptor.pixelFormat;
+    _width = descriptor.width;
+    _height = descriptor.height;
+    _depth = descriptor.depth;
+    _mipmapLevelCount = descriptor.mipmapLevelCount;
+    _sampleCount = descriptor.sampleCount;
+    _arrayLength = descriptor.arrayLength;
+    _drawable = [descriptor respondsToSelector:@selector(isDrawable)] && [(id)descriptor isDrawable];
+    _usage = descriptor.usage;
+    _storageMode = descriptor.storageMode;
+    _cpuCacheMode = descriptor.cpuCacheMode;
+
+    nvd_texture_desc_t desc;
+    memset(&desc, 0, sizeof(desc));
+    desc.texture_type = (uint32_t)_textureType;
+    desc.pixel_format = (uint32_t)_pixelFormat;
+    desc.width = (uint32_t)_width;
+    desc.height = (uint32_t)_height;
+    desc.depth = (uint32_t)_depth;
+    desc.mipmap_level_count = (uint32_t)_mipmapLevelCount;
+    desc.sample_count = (uint32_t)_sampleCount;
+    desc.array_length = (uint32_t)_arrayLength;
+    desc.usage = (uint32_t)_usage;
+    desc.bytes_per_pixel = nvdBytesPerPixel(_pixelFormat);
+    desc.storage_mode = nvdStorageModeFromMTL(_storageMode);
+
+    nvd_backend_t *backend = device.backend;
+    _backendTexture = backend->ops->texture_alloc(backend, &desc);
+    if (!_backendTexture)
+        return nil;
+
+    memset(&_nilLayout, 0, sizeof(_nilLayout));
+    if (!backend->ops->texture_get_layout ||
+        !backend->ops->texture_get_layout(backend, _backendTexture, &_nilLayout)) {
+        (void)nvd_nil_compute_layout(&desc, false, &_nilLayout);
+    }
+    return self;
+}
+
+- (void)dealloc
+{
+    if (_surface)
+        CFRelease(_surface);
+    if (_backendTexture && _nvdDevice && _nvdDevice.backend) {
+        _nvdDevice.backend->ops->texture_free(_nvdDevice.backend, _backendTexture);
+    }
+    _backendTexture = NULL;
+}
+
+- (id<MTLDevice>)device { return _nvdDevice; }
+- (MTLTextureType)textureType { return _textureType; }
+- (MTLPixelFormat)pixelFormat { return _pixelFormat; }
+- (NSUInteger)width { return _width; }
+- (NSUInteger)height { return _height; }
+- (NSUInteger)depth { return _depth; }
+- (NSUInteger)mipmapLevelCount { return _mipmapLevelCount; }
+- (NSUInteger)sampleCount { return _sampleCount; }
+- (NSUInteger)arrayLength { return _arrayLength; }
+- (BOOL)isDrawable { return _drawable; }
+
+- (MTLTextureUsage)usage { return _usage; }
+- (MTLStorageMode)storageMode { return _storageMode; }
+- (MTLCPUCacheMode)cpuCacheMode { return _cpuCacheMode; }
+
+- (BOOL)nilLayoutValid { return _nilLayout.valid ? YES : NO; }
+- (uint64_t)nilSizeBytes { return _nilLayout.size_B; }
+- (uint32_t)nilAlignBytes { return _nilLayout.align_B; }
+- (uint16_t)nilTileMode { return _nilLayout.tile_mode; }
+- (uint32_t)nilGobHeight { return _nilLayout.gob_height; }
+- (uint8_t)nilGobType { return _nilLayout.gob_type; }
+
+- (NSUInteger)allocatedSize
+{
+    if (_deviceAllocated && self.heap) return _linearBuffer.allocatedSize;
+    if (_nilLayout.valid)
+        return (NSUInteger)_nilLayout.size_B;
+    return (NSUInteger)(_width * _height * _depth * (_arrayLength ? _arrayLength : 1) *
+                        nvdBytesPerPixel(_pixelFormat));
+}
+
+- (void)replaceRegion:(MTLRegion)region
+          mipmapLevel:(NSUInteger)level
+                slice:(NSUInteger)slice
+            withBytes:(const void *)pixelBytes
+          bytesPerRow:(NSUInteger)bytesPerRow
+        bytesPerImage:(NSUInteger)bytesPerImage
+{
+    if (_linearBuffer) {
+        [self transferLinear:region level:level slice:slice bytes:(void *)pixelBytes pitch:bytesPerRow upload:YES];
+        return;
+    }
+    nvd_backend_t *backend = _nvdDevice.backend;
+    backend->ops->texture_upload(backend,
+                                 _backendTexture,
+                                 (uint32_t)level,
+                                 (uint32_t)slice,
+                                 (uint32_t)region.origin.x,
+                                 (uint32_t)region.origin.y,
+                                 (uint32_t)region.origin.z,
+                                 (uint32_t)region.size.width,
+                                 (uint32_t)region.size.height,
+                                 (uint32_t)region.size.depth,
+                                 pixelBytes,
+                                 bytesPerRow,
+                                 bytesPerImage);
+}
+
+- (void)replaceRegion:(MTLRegion)region
+          mipmapLevel:(NSUInteger)level
+            withBytes:(const void *)pixelBytes
+          bytesPerRow:(NSUInteger)bytesPerRow
+{
+    [self replaceRegion:region
+            mipmapLevel:level
+                  slice:0
+              withBytes:pixelBytes
+            bytesPerRow:bytesPerRow
+          bytesPerImage:0];
+}
+
+- (void)getBytes:(void *)pixelBytes
+     bytesPerRow:(NSUInteger)bytesPerRow
+   bytesPerImage:(NSUInteger)bytesPerImage
+      fromRegion:(MTLRegion)region
+     mipmapLevel:(NSUInteger)level
+           slice:(NSUInteger)slice
+{
+    if (_linearBuffer) {
+        [self transferLinear:region level:level slice:slice bytes:pixelBytes pitch:bytesPerRow upload:NO];
+        return;
+    }
+    nvd_backend_t *backend = _nvdDevice.backend;
+    backend->ops->texture_download(backend,
+                                   _backendTexture,
+                                   (uint32_t)level,
+                                   (uint32_t)slice,
+                                   (uint32_t)region.origin.x,
+                                   (uint32_t)region.origin.y,
+                                   (uint32_t)region.origin.z,
+                                   (uint32_t)region.size.width,
+                                   (uint32_t)region.size.height,
+                                   (uint32_t)region.size.depth,
+                                   pixelBytes,
+                                   bytesPerRow,
+                                   bytesPerImage);
+}
+
+- (void)getBytes:(void *)pixelBytes
+     bytesPerRow:(NSUInteger)bytesPerRow
+      fromRegion:(MTLRegion)region
+     mipmapLevel:(NSUInteger)level
+{
+    [self getBytes:pixelBytes
+       bytesPerRow:bytesPerRow
+     bytesPerImage:0
+        fromRegion:region
+       mipmapLevel:level
+             slice:0];
+}
+
+@end

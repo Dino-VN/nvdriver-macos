@@ -1,0 +1,9 @@
+[package]
+name = "nv-display"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "OS-independent Turing NVDisplay engine"
+
+[lib]
+path = "src/lib.rs"

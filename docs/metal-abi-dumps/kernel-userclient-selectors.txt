@@ -1,0 +1,233 @@
+================ com.apple.iokit.IOAcceleratorFamily2 ================
+
+--- IOAccel2DContext2::s2DContextMethods [IOExternalMethod x3] @ 0x14bd0dc0 ---
+  [ 0] IOAccel2DContext2::set_surface(unsigned int, eIOAccelContextModeBits)          ScalarIScalarO  c0=2 c1=0
+  [ 1] IOAccel2DContext2::finish(unsigned int)                                        ScalarIScalarO  c0=1 c1=0
+  [ 2] IOAccel2DContext2::blit(IOAccel2DBlitCommand*, unsigned long long)             ScalarIStructI+O? c0=0 c1=var
+
+--- IOAccelContext2::sContextMethods [IOExternalMethod x8] @ 0x14bd33a0 ---
+  [ 0] IOAccelContext2::finish()                                                      ScalarIScalarO  c0=0 c1=0
+  [ 1] IOAccelContext2::set_client_info(IOAccelClientInfo*, unsigned long long)       ScalarIStructI+O? c0=0 c1=var
+  [ 2] IOAccelContext2::submit_data_buffers(IOAccelContextSubmitDataBuffersIn*, IOAccelContextSubmitDataBuffersOut*, unsigned long long, unsigned long long*) ScalarIStructI  c0=136 c1=var
+  [ 3] IOAccelContext2::get_data_buffer(IOAccelContextGetDataBufferIn*, IOAccelContextGetDataBufferOut*, unsigned long long, unsigned long long*) ScalarIStructI  c0=8 c1=var
+  [ 4] IOAccelContext2::reclaim_resources()                                           ScalarIScalarO  c0=0 c1=0
+  [ 5] IOAccelContext2::finish_fence_event(unsigned int)                              ScalarIScalarO  c0=1 c1=0
+  [ 6] <NULL>
+  [ 7] IOAccelContext2::set_background_rendering(unsigned int)                        ScalarIScalarO  c0=1 c1=0
+
+--- IOAccelContext2::externalMethod(unsigned int, IOExternalMethodArguments*, IOExternalMethodDispatch*, OSObject*, void*)::enableBlockFencesDispatch [IOExternalMethodDispatch x1] @ 0x14bd3550 ---
+  [ 0] IOAccelContext2::s_enable_block_fences(IOAccelContext2*, void*, IOExternalMethodArguments*) in=(0sc,0B) out=(0sc,0B)
+
+--- IOAccelDevice2::sDeviceMethods [IOExternalMethod x10] @ 0x14bd4bb0 ---
+  [ 0] IOAccelDevice2::get_config(IOAccelDeviceConfigData*)                           StructIStructO  c0=0 c1=64
+  [ 1] IOAccelDevice2::get_name(char*)                                                StructIStructO  c0=0 c1=64
+  [ 2] IOAccelDevice2::get_event_machine(IOAccelDeviceEventMachineData*)              StructIStructO  c0=0 c1=600
+  [ 3] IOAccelDevice2::get_surface_info(unsigned int, IOAccelDeviceSurfaceData*)      StructIStructO  c0=1 c1=24
+  [ 4] IOAccelDevice2::set_stereo(unsigned int, unsigned int)                         ScalarIScalarO  c0=2 c1=0
+  [ 5] IOAccelDevice2::get_next_global_object_id(IOAccelDeviceGlobalObjectIDData*)    StructIStructO  c0=0 c1=8
+  [ 6] IOAccelDevice2::get_current_trace_filter(IOAccelDeviceTraceFilterData*)        StructIStructO  c0=0 c1=8
+  [ 7] IOAccelDevice2::get_device_info(IOAccelDeviceInfoReturnData*)                  StructIStructO  c0=0 c1=24
+  [ 8] IOAccelDevice2::get_next_gid_group(IOAccelDeviceGIDGroupData*)                 StructIStructO  c0=0 c1=16
+  [ 9] IOAccelDevice2::set_api_property(IOAccelDeviceAPIProperty*)                    ScalarIStructI  c0=16 c1=var
+
+--- IOAccelSurfaceMTL::sSurfaceMethods [IOExternalMethod x19] @ 0x14bd6260 ---
+  [ 0] IOAccelSurfaceMTL::surface_read_lock_options(unsigned int, IOAccelSurfaceInformation*, unsigned long long) StructIStructO  c0=1 c1=var
+  [ 1] IOAccelSurfaceMTL::surface_read_unlock_options(unsigned int)                   ScalarIScalarO  c0=1 c1=0
+  [ 2] IOAccelSurfaceMTL::get_state(eIOAccelSurfaceStateBits*)                        ScalarIScalarO  c0=0 c1=1
+  [ 3] IOAccelSurfaceMTL::surface_write_lock_options(unsigned int, IOAccelSurfaceInformation*, unsigned long long) StructIStructO  c0=1 c1=var
+  [ 4] IOAccelSurfaceMTL::surface_write_unlock_options(unsigned int)                  ScalarIScalarO  c0=1 c1=0
+  [ 5] IOAccelSurfaceMTL::surface_read(IOAccelSurfaceReadData*, unsigned long long)   ScalarIStructI+O? c0=0 c1=var
+  [ 6] 0x0                                                                            ScalarIStructI+O? c0=4 c1=var
+  [ 7] IOAccelSurfaceMTL::set_id_mode(unsigned int, unsigned int)                     ScalarIScalarO  c0=2 c1=0
+  [ 8] IOAccelSurfaceMTL::set_scale(unsigned int, IOAccelSurfaceScaling*, unsigned long long) ScalarIStructI+O? c0=1 c1=var
+  [ 9] IOAccelSurfaceMTL::set_shape(eIOAccelSurfaceShapeBits, unsigned int, IOAccelDeviceRegion*, unsigned long long) ScalarIStructI+O? c0=2 c1=var
+  [10] IOAccelSurfaceMTL::surface_flush(unsigned int, unsigned int)                   ScalarIScalarO  c0=2 c1=0
+  [11] IOAccelSurfaceMTL::surface_query_lock()                                        ScalarIScalarO  c0=0 c1=0
+  [12] IOAccelSurfaceMTL::surface_read_lock(IOAccelSurfaceInformation*, unsigned long long) StructIStructO  c0=0 c1=var
+  [13] IOAccelSurfaceMTL::surface_read_unlock()                                       ScalarIScalarO  c0=0 c1=0
+  [14] IOAccelSurfaceMTL::surface_write_lock(IOAccelSurfaceInformation*, unsigned long long) StructIStructO  c0=0 c1=var
+  [15] IOAccelSurfaceMTL::surface_write_unlock()                                      ScalarIScalarO  c0=0 c1=0
+  [16] IOAccelSurfaceMTL::surface_control(unsigned int, unsigned int, unsigned int*)  ScalarIScalarO  c0=2 c1=1
+  [17] 0x0                                                                            ScalarIStructI+O? c0=5 c1=var
+  [18] 0x0                                                                            ScalarIScalarO  c0=0 c1=1
+
+--- IOAccelSurfaceMTL::externalMethod(unsigned int, IOExternalMethodArguments*, IOExternalMethodDispatch*, OSObject*, void*)::newResourceDispatch [IOExternalMethodDispatch x1] @ 0x14bd65f0 ---
+  [ 0] IOAccelSurfaceMTL::s_set_shape(IOAccelSurfaceMTL*, void*, IOExternalMethodArguments*) in=(2sc,varB) out=(0sc,0B)
+
+--- IOAccelSharedUserClient2::sSharedMethods [IOExternalMethod x21] @ 0x14bdccb0 ---
+  [ 0] IOAccelSharedUserClient2::new_resource(IOAccelNewResourceArgs*, IOAccelNewResourceReturnData*, unsigned long long, unsigned int*) ScalarIStructI  c0=var c1=var
+  [ 1] IOAccelSharedUserClient2::delete_resource(unsigned int)                        ScalarIScalarO  c0=1 c1=0
+  [ 2] IOAccelSharedUserClient2::page_off_resource(IOAccelSharedPageoffResourceArgs*) ScalarIStructI+O? c0=0 c1=8
+  [ 3] IOAccelSharedUserClient2::finish_object_event(unsigned int, unsigned int)      ScalarIScalarO  c0=2 c1=0
+  [ 4] IOAccelSharedUserClient2::set_resource_purgeable(unsigned int, eIOAccelResourcePurgeable, eIOAccelResourcePurgeable*) ScalarIScalarO  c0=2 c1=1
+  [ 5] IOAccelSharedUserClient2::get_surface_info(unsigned int, unsigned int*, unsigned int*, unsigned int*, unsigned int*, unsigned int*) ScalarIScalarO  c0=1 c1=5
+  [ 6] IOAccelSharedUserClient2::get_resource_info(unsigned int, IOAccelGetResourceInfoReturnData*, unsigned int*) StructIStructO  c0=1 c1=var
+  [ 7] IOAccelSharedUserClient2::create_shmem(unsigned int, IOAccelDeviceShmemData*)  StructIStructO  c0=1 c1=16
+  [ 8] IOAccelSharedUserClient2::destroy_shmem(unsigned int)                          ScalarIScalarO  c0=1 c1=0
+  [ 9] IOAccelSharedUserClient2::get_shared_info(IOAccelSharedGetInfoReturnData*)     StructIStructO  c0=0 c1=16
+  [10] IOAccelSharedUserClient2::setup_dirty_ring(IOAccelSharedSetupDirtyRingReturnData*) StructIStructO  c0=0 c1=24
+  [11] IOAccelSharedUserClient2::process_dirty_commands()                             ScalarIScalarO  c0=0 c1=0
+  [12] IOAccelSharedUserClient2::allocate_fence_memory(unsigned long long*, unsigned long long*) ScalarIStructI  c0=8 c1=8
+  [13] IOAccelSharedUserClient2::create_mtlevent(unsigned long long*, IOAccelCreateMTLEventResult*) ScalarIStructI  c0=8 c1=24
+  [14] IOAccelSharedUserClient2::destroy_mtlevent(unsigned int)                       ScalarIScalarO  c0=1 c1=0
+  [15] IOAccelSharedUserClient2::get_memory_data(IOAccelMemoryData*)                  StructIStructO  c0=0 c1=48
+  [16] IOAccelSharedUserClient2::disconnect_peer(unsigned int)                        ScalarIScalarO  c0=1 c1=0
+  [17] IOAccelSharedUserClient2::set_resources_purgeable(unsigned int const*, eIOAccelResourcePurgeable, eIOAccelResourcePurgeable*, int) ScalarIStructI  c0=var c1=var
+  [18] IOAccelSharedUserClient2::get_resource_offset(unsigned long long*, unsigned long long*) ScalarIStructI  c0=16 c1=8
+  [19] IOAccelSharedUserClient2::get_allocated_size(IOAccelAllocatedSize*)            StructIStructO  c0=0 c1=8
+  [20] IOAccelSharedUserClient2::set_resource_owner_identity(IOAccelResourceSetResourceOwnerIdentityData*) ScalarIStructI  c0=16 c1=0
+
+--- IOAccelSharedUserClient2::externalMethod(unsigned int, IOExternalMethodArguments*, IOExternalMethodDispatch*, OSObject*, void*)::methods [IOExternalMethodDispatch x21] @ 0x14bdd0a0 ---
+  [ 0] IOAccelSharedUserClient2::s_new_resource(IOAccelSharedUserClient2*, void*, IOExternalMethodArguments*) in=(0sc,varB) out=(0sc,varB)
+  [ 1] <NULL>
+  [ 2] <NULL>
+  [ 3] <NULL>
+  [ 4] <NULL>
+  [ 5] <NULL>
+  [ 6] <NULL>
+  [ 7] <NULL>
+  [ 8] <NULL>
+  [ 9] <NULL>
+  [10] <NULL>
+  [11] <NULL>
+  [12] <NULL>
+  [13] <NULL>
+  [14] <NULL>
+  [15] <NULL>
+  [16] <NULL>
+  [17] IOAccelSharedUserClient2::s_set_resources_purgeable(IOAccelSharedUserClient2*, void*, IOExternalMethodArguments*) in=(1sc,varB) out=(0sc,varB)
+  [18] <NULL>
+  [19] <NULL>
+  [20] <NULL>
+
+--- IOAccelSurface::sSurfaceMethods [IOExternalMethod x19] @ 0x14bdf600 ---
+  [ 0] IOAccelSurface::surface_read_lock_options(unsigned int, IOAccelSurfaceInformation*, unsigned long long) StructIStructO  c0=1 c1=var
+  [ 1] IOAccelSurface::surface_read_unlock_options(unsigned int)                      ScalarIScalarO  c0=1 c1=0
+  [ 2] IOAccelSurface::get_state(eIOAccelSurfaceStateBits*)                           ScalarIScalarO  c0=0 c1=1
+  [ 3] IOAccelSurface::surface_write_lock_options(unsigned int, IOAccelSurfaceInformation*, unsigned long long) StructIStructO  c0=1 c1=var
+  [ 4] IOAccelSurface::surface_write_unlock_options(unsigned int)                     ScalarIScalarO  c0=1 c1=0
+  [ 5] IOAccelSurface::surface_read(IOAccelSurfaceReadData*, unsigned long long)      ScalarIStructI+O? c0=0 c1=var
+  [ 6] 0x0                                                                            ScalarIStructI+O? c0=4 c1=var
+  [ 7] 0x0                                                                            ScalarIScalarO  c0=2 c1=0
+  [ 8] IOAccelSurface::set_scale(unsigned int, IOAccelSurfaceScaling*, unsigned long long) ScalarIStructI+O? c0=1 c1=var
+  [ 9] 0x0                                                                            ScalarIStructI+O? c0=2 c1=var
+  [10] 0x0                                                                            ScalarIScalarO  c0=2 c1=0
+  [11] IOAccelSurface::surface_query_lock()                                           ScalarIScalarO  c0=0 c1=0
+  [12] IOAccelSurface::surface_read_lock(IOAccelSurfaceInformation*, unsigned long long) StructIStructO  c0=0 c1=var
+  [13] IOAccelSurface::surface_read_unlock()                                          ScalarIScalarO  c0=0 c1=0
+  [14] IOAccelSurface::surface_write_lock(IOAccelSurfaceInformation*, unsigned long long) StructIStructO  c0=0 c1=var
+  [15] IOAccelSurface::surface_write_unlock()                                         ScalarIScalarO  c0=0 c1=0
+  [16] IOAccelSurface::surface_control(unsigned int, unsigned int, unsigned int*)     ScalarIScalarO  c0=2 c1=1
+  [17] 0x0                                                                            ScalarIStructI+O? c0=5 c1=var
+  [18] <NULL>
+
+--- IOAccelSurface::externalMethod(unsigned int, IOExternalMethodArguments*, IOExternalMethodDispatch*, OSObject*, void*)::newResourceDispatch [IOExternalMethodDispatch x1] @ 0x14bdf990 ---
+  [ 0] IOAccelSurface::s_set_shape(IOAccelSurface*, void*, IOExternalMethodArguments*) in=(2sc,varB) out=(0sc,0B)
+
+--- IOAccelCommandQueue::sCommandQueueMethods [IOExternalMethodDispatch x6] @ 0x14be1770 ---
+  [ 0] IOAccelCommandQueue::s_set_notification_port(IOAccelCommandQueue*, void*, IOExternalMethodArguments*) in=(0sc,0B) out=(0sc,0B)
+  [ 1] IOAccelCommandQueue::s_submit_command_buffers(IOAccelCommandQueue*, void*, IOExternalMethodArguments*) in=(0sc,varB) out=(0sc,0B)
+  [ 2] IOAccelCommandQueue::s_set_priority_and_background(IOAccelCommandQueue*, void*, IOExternalMethodArguments*) in=(0sc,12B) out=(0sc,0B)
+  [ 3] IOAccelCommandQueue::s_get_command_queue_info(IOAccelCommandQueue*, void*, IOExternalMethodArguments*) in=(0sc,0B) out=(0sc,8B)
+  [ 4] IOAccelCommandQueue::s_set_quality_of_service(IOAccelCommandQueue*, void*, IOExternalMethodArguments*) in=(0sc,4B) out=(0sc,0B)
+  [ 5] IOAccelCommandQueue::s_set_get_info(IOAccelCommandQueue*, void*, IOExternalMethodArguments*) in=(0sc,1028B) out=(0sc,8B)
+
+--- IOAccelMemoryInfoUserClient::externalMethod(unsigned int, IOExternalMethodArguments*, IOExternalMethodDispatch*, OSObject*, void*)::gather_dispatch [IOExternalMethodDispatch x3] @ 0x14be4f80 ---
+  [ 0] IOAccelMemoryInfoUserClient::s_gather_memory_data(OSObject*, void*, IOExternalMethodArguments*) in=(0sc,0B) out=(1sc,varB)
+  [ 1] IOAccelMemoryInfoUserClient::s_gather_memory_data_totals(OSObject*, void*, IOExternalMethodArguments*) in=(0sc,varB) out=(0sc,112B)
+  [ 2] IOAccelMemoryInfoUserClient::s_purge_all_vid_memory(OSObject*, void*, IOExternalMethodArguments*) in=(0sc,0B) out=(0sc,0B)
+
+--- sGLContextMethodsDispatch [IOExternalMethodDispatch x0] @ 0x14be68c0 ---
+
+================ com.apple.iokit.IOGPUFamily ================
+
+--- IOGPUDeviceUserClient::sDeviceMethods [IOExternalMethodDispatch x60] @ 0x14cd6050 ---
+  [ 0] IOGPUDeviceUserClient::s_get_config(IOGPUDeviceUserClient*, void*, IOExternalMethodArguments*) in=(0sc,0B) out=(0sc,64B)
+  [ 1] IOGPUDeviceUserClient::s_get_name(IOGPUDeviceUserClient*, void*, IOExternalMethodArguments*) in=(0sc,0B) out=(0sc,64B)
+  [ 2] IOGPUDeviceUserClient::s_get_event_machine(IOGPUDeviceUserClient*, void*, IOExternalMethodArguments*) in=(0sc,0B) out=(0sc,536B)
+  [ 3] IOGPUDeviceUserClient::s_get_surface_info(IOGPUDeviceUserClient*, void*, IOExternalMethodArguments*) in=(0sc,0B) out=(0sc,16B)
+  [ 4] IOGPUDeviceUserClient::s_get_current_trace_filter(IOGPUDeviceUserClient*, void*, IOExternalMethodArguments*) in=(0sc,0B) out=(0sc,8B)
+  [ 5] IOGPUDeviceUserClient::s_get_device_info(IOGPUDeviceUserClient*, void*, IOExternalMethodArguments*) in=(0sc,0B) out=(0sc,32B)
+  [ 6] IOGPUDeviceUserClient::s_get_next_gid_group(IOGPUDeviceUserClient*, void*, IOExternalMethodArguments*) in=(0sc,0B) out=(0sc,16B)
+  [ 7] IOGPUDeviceUserClient::s_new_command_queue(IOGPUDeviceUserClient*, void*, IOExternalMethodArguments*) in=(0sc,varB) out=(0sc,16B)
+  [ 8] IOGPUDeviceUserClient::s_delete_command_queue(IOGPUDeviceUserClient*, void*, IOExternalMethodArguments*) in=(1sc,0B) out=(0sc,0B)
+  [ 9] IOGPUDeviceUserClient::s_new_resource(IOGPUDeviceUserClient*, void*, IOExternalMethodArguments*) in=(0sc,varB) out=(0sc,varB)
+  [10] IOGPUDeviceUserClient::s_delete_resource(IOGPUDeviceUserClient*, void*, IOExternalMethodArguments*) in=(1sc,0B) out=(0sc,0B)
+  [11] IOGPUDeviceUserClient::s_finish_object_event(IOGPUDeviceUserClient*, void*, IOExternalMethodArguments*) in=(2sc,0B) out=(0sc,0B)
+  [12] IOGPUDeviceUserClient::s_set_resource_purgeable(IOGPUDeviceUserClient*, void*, IOExternalMethodArguments*) in=(2sc,0B) out=(1sc,0B)
+  [13] <NULL>
+  [14] IOGPUDeviceUserClient::s_create_shmem(IOGPUDeviceUserClient*, void*, IOExternalMethodArguments*) in=(2sc,0B) out=(0sc,16B)
+  [15] IOGPUDeviceUserClient::s_destroy_shmem(IOGPUDeviceUserClient*, void*, IOExternalMethodArguments*) in=(1sc,0B) out=(0sc,0B)
+  [16] IOGPUDeviceUserClient::s_create_notificationqueue(IOGPUDeviceUserClient*, void*, IOExternalMethodArguments*) in=(2sc,0B) out=(0sc,16B)
+  [17] IOGPUDeviceUserClient::s_destroy_notificationqueue(IOGPUDeviceUserClient*, void*, IOExternalMethodArguments*) in=(1sc,0B) out=(0sc,0B)
+  [18] IOGPUDeviceUserClient::s_get_shared_info(IOGPUDeviceUserClient*, void*, IOExternalMethodArguments*) in=(0sc,0B) out=(0sc,8B)
+  [19] <NULL>
+  [20] <NULL>
+  [21] IOGPUDeviceUserClient::s_create_mtlfence(IOGPUDeviceUserClient*, void*, IOExternalMethodArguments*) in=(0sc,0B) out=(0sc,4B)
+  [22] IOGPUDeviceUserClient::s_destroy_mtlfence(IOGPUDeviceUserClient*, void*, IOExternalMethodArguments*) in=(1sc,0B) out=(0sc,0B)
+  [23] IOGPUDeviceUserClient::s_create_mtlevent(IOGPUDeviceUserClient*, void*, IOExternalMethodArguments*) in=(1sc,0B) out=(0sc,24B)
+  [24] IOGPUDeviceUserClient::s_destroy_mtlevent(IOGPUDeviceUserClient*, void*, IOExternalMethodArguments*) in=(1sc,0B) out=(0sc,0B)
+  [25] IOGPUDeviceUserClient::s_get_memory_data(IOGPUDeviceUserClient*, void*, IOExternalMethodArguments*) in=(0sc,0B) out=(0sc,48B)
+  [26] IOGPUDeviceUserClient::s_unsupported(IOGPUDeviceUserClient*, void*, IOExternalMethodArguments*) in=(0sc,0B) out=(0sc,varB)
+  [27] IOGPUDeviceUserClient::s_get_allocated_size(IOGPUDeviceUserClient*, void*, IOExternalMethodArguments*) in=(0sc,0B) out=(1sc,0B)
+  [28] IOGPUDeviceUserClient::s_set_notification_queue(IOGPUDeviceUserClient*, void*, IOExternalMethodArguments*) in=(2sc,0B) out=(0sc,0B)
+  [29] IOGPUDeviceUserClient::s_submit_command_buffers(IOGPUDeviceUserClient*, void*, IOExternalMethodArguments*) in=(4sc,varB) out=(1sc,0B)
+  [30] IOGPUDeviceUserClient::s_set_priority_and_background(IOGPUDeviceUserClient*, void*, IOExternalMethodArguments*) in=(1sc,12B) out=(1sc,0B)
+  [31] IOGPUDeviceUserClient::s_set_quality_of_service(IOGPUDeviceUserClient*, void*, IOExternalMethodArguments*) in=(1sc,4B) out=(0sc,0B)
+  [32] IOGPUDeviceUserClient::s_create_mtllateevalevent(IOGPUDeviceUserClient*, void*, IOExternalMethodArguments*) in=(0sc,0B) out=(2sc,0B)
+  [33] IOGPUDeviceUserClient::s_destroy_mtllateevalevent(IOGPUDeviceUserClient*, void*, IOExternalMethodArguments*) in=(1sc,0B) out=(0sc,0B)
+  [34] IOGPUDeviceUserClient::s_async_signal_mtlLateEvalevent(IOGPUDeviceUserClient*, void*, IOExternalMethodArguments*) in=(2sc,0B) out=(0sc,0B)
+  [35] IOGPUDeviceUserClient::s_query_mtlLateEvalevent(IOGPUDeviceUserClient*, void*, IOExternalMethodArguments*) in=(1sc,0B) out=(2sc,0B)
+  [36] IOGPUDeviceUserClient::s_set_display_params_for_gpu(IOGPUDeviceUserClient*, void*, IOExternalMethodArguments*) in=(2sc,0B) out=(0sc,0B)
+  [37] IOGPUDeviceUserClient::s_set_app_gpu_role(IOGPUDeviceUserClient*, void*, IOExternalMethodArguments*) in=(2sc,0B) out=(0sc,0B)
+  [38] IOGPUDeviceUserClient::s_get_app_gpu_role(IOGPUDeviceUserClient*, void*, IOExternalMethodArguments*) in=(1sc,0B) out=(1sc,0B)
+  [39] IOGPUDeviceUserClient::s_set_resource_owner_identity(IOGPUDeviceUserClient*, void*, IOExternalMethodArguments*) in=(2sc,0B) out=(0sc,0B)
+  [40] IOGPUDeviceUserClient::s_create_resource_iosurface(IOGPUDeviceUserClient*, void*, IOExternalMethodArguments*) in=(3sc,0B) out=(1sc,0B)
+  [41] IOGPUDeviceUserClient::s_resource_detach_backing(IOGPUDeviceUserClient*, void*, IOExternalMethodArguments*) in=(1sc,0B) out=(0sc,0B)
+  [42] IOGPUDeviceUserClient::s_resource_replace_backing_bytes(IOGPUDeviceUserClient*, void*, IOExternalMethodArguments*) in=(0sc,24B) out=(0sc,0B)
+  [43] IOGPUDeviceUserClient::s_resource_replace_backing_ranges(IOGPUDeviceUserClient*, void*, IOExternalMethodArguments*) in=(0sc,24B) out=(1sc,0B)
+  [44] IOGPUDeviceUserClient::s_create_vniodesc(IOGPUDeviceUserClient*, void*, IOExternalMethodArguments*) in=(1sc,0B) out=(2sc,0B)
+  [45] IOGPUDeviceUserClient::s_destroy_vniodesc(IOGPUDeviceUserClient*, void*, IOExternalMethodArguments*) in=(1sc,0B) out=(0sc,0B)
+  [46] IOGPUDeviceUserClient::s_create_io_command_queue(IOGPUDeviceUserClient*, void*, IOExternalMethodArguments*) in=(2sc,0B) out=(2sc,0B)
+  [47] IOGPUDeviceUserClient::s_destroy_io_command_queue(IOGPUDeviceUserClient*, void*, IOExternalMethodArguments*) in=(1sc,0B) out=(0sc,0B)
+  [48] IOGPUDeviceUserClient::s_set_io_notification_queue(IOGPUDeviceUserClient*, void*, IOExternalMethodArguments*) in=(2sc,0B) out=(0sc,0B)
+  [49] IOGPUDeviceUserClient::s_submit_io_commands(IOGPUDeviceUserClient*, void*, IOExternalMethodArguments*) in=(1sc,varB) out=(0sc,0B)
+  [50] IOGPUDeviceUserClient::s_create_io_command_buffer(IOGPUDeviceUserClient*, void*, IOExternalMethodArguments*) in=(1sc,0B) out=(2sc,0B)
+  [51] IOGPUDeviceUserClient::s_destroy_io_command_buffer(IOGPUDeviceUserClient*, void*, IOExternalMethodArguments*) in=(2sc,0B) out=(0sc,0B)
+  [52] IOGPUDeviceUserClient::s_try_cancel_io_command_buffer(IOGPUDeviceUserClient*, void*, IOExternalMethodArguments*) in=(2sc,0B) out=(0sc,0B)
+  [53] IOGPUDeviceUserClient::s_perform_io(IOGPUDeviceUserClient*, void*, IOExternalMethodArguments*) in=(1sc,0B) out=(0sc,0B)
+  [54] IOGPUDeviceUserClient::s_io_command_buffer_complete(IOGPUDeviceUserClient*, void*, IOExternalMethodArguments*) in=(1sc,0B) out=(0sc,0B)
+  [55] IOGPUDeviceUserClient::s_io_command_buffer_barrier_complete(IOGPUDeviceUserClient*, void*, IOExternalMethodArguments*) in=(3sc,0B) out=(0sc,0B)
+  [56] IOGPUDeviceUserClient::s_group_add_resources(IOGPUDeviceUserClient*, void*, IOExternalMethodArguments*) in=(2sc,varB) out=(0sc,0B)
+  [57] IOGPUDeviceUserClient::s_group_remove_resources(IOGPUDeviceUserClient*, void*, IOExternalMethodArguments*) in=(2sc,varB) out=(0sc,0B)
+  [58] IOGPUDeviceUserClient::s_create_device_assertion(IOGPUDeviceUserClient*, void*, IOExternalMethodArguments*) in=(2sc,0B) out=(1sc,0B)
+  [59] IOGPUDeviceUserClient::s_perform_mapping(IOGPUDeviceUserClient*, void*, IOExternalMethodArguments*) in=(0sc,0B) out=(0sc,0B)
+
+--- IOGPUSurfaceMTL::sSurfaceMethods [IOExternalMethod x19] @ 0x14cd7b20 ---
+  [ 0] IOGPUSurfaceMTL::surface_read_lock_options(unsigned int, IOAccelSurfaceInformation*, unsigned long long*) StructIStructO  c0=1 c1=88
+  [ 1] IOGPUSurfaceMTL::surface_read_unlock_options(unsigned int)                     ScalarIScalarO  c0=1 c1=0
+  [ 2] IOGPUSurfaceMTL::get_state(eIOAccelSurfaceStateBits*)                          ScalarIScalarO  c0=0 c1=1
+  [ 3] IOGPUSurfaceMTL::surface_write_lock_options(unsigned int, IOAccelSurfaceInformation*, unsigned long long*) StructIStructO  c0=1 c1=88
+  [ 4] IOGPUSurfaceMTL::surface_write_unlock_options(unsigned int)                    ScalarIScalarO  c0=1 c1=0
+  [ 5] IOGPUSurfaceMTL::surface_read(IOAccelSurfaceReadData*, unsigned long long)     ScalarIStructI+O? c0=0 c1=var
+  [ 6] 0x0                                                                            ScalarIStructI+O? c0=4 c1=var
+  [ 7] IOGPUSurfaceMTL::set_id_mode(unsigned int, unsigned int)                       ScalarIScalarO  c0=2 c1=0
+  [ 8] IOGPUSurfaceMTL::set_scale(unsigned int, IOAccelSurfaceScaling*, unsigned long long) ScalarIStructI+O? c0=1 c1=var
+  [ 9] IOGPUSurfaceMTL::set_shape(eIOAccelSurfaceShapeBits, unsigned int, IOAccelDeviceRegion*, unsigned long long) ScalarIStructI+O? c0=2 c1=var
+  [10] IOGPUSurfaceMTL::surface_flush(unsigned int, unsigned int)                     ScalarIScalarO  c0=2 c1=0
+  [11] IOGPUSurfaceMTL::surface_query_lock()                                          ScalarIScalarO  c0=0 c1=0
+  [12] IOGPUSurfaceMTL::surface_read_lock(IOAccelSurfaceInformation*, unsigned long long*) StructIStructO  c0=0 c1=88
+  [13] IOGPUSurfaceMTL::surface_read_unlock()                                         ScalarIScalarO  c0=0 c1=0
+  [14] IOGPUSurfaceMTL::surface_write_lock(IOAccelSurfaceInformation*, unsigned long long*) StructIStructO  c0=0 c1=88
+  [15] IOGPUSurfaceMTL::surface_write_unlock()                                        ScalarIScalarO  c0=0 c1=0
+  [16] IOGPUSurfaceMTL::surface_control(unsigned int, unsigned int, unsigned int*)    ScalarIScalarO  c0=2 c1=1
+  [17] 0x0                                                                            ScalarIStructI+O? c0=5 c1=var
+  [18] 0x0                                                                            ScalarIScalarO  c0=0 c1=1
+
+--- IOGPUSurfaceMTL::externalMethod(unsigned int, IOExternalMethodArguments*, IOExternalMethodDispatch*, OSObject*, void*)::newResourceDispatch [IOExternalMethodDispatch x1] @ 0x14cd7eb0 ---
+  [ 0] IOGPUSurfaceMTL::s_set_shape(IOGPUSurfaceMTL*, void*, IOExternalMethodArguments*) in=(2sc,varB) out=(0sc,0B)
+
+--- IOGPUMemoryInfoUserClient::externalMethod(unsigned int, IOExternalMethodArguments*, IOExternalMethodDispatch*, OSObject*, void*)::gather_dispatch [IOExternalMethodDispatch x3] @ 0x14cdee00 ---
+  [ 0] IOGPUMemoryInfoUserClient::s_gather_memory_data(OSObject*, void*, IOExternalMethodArguments*) in=(0sc,0B) out=(1sc,varB)
+  [ 1] IOGPUMemoryInfoUserClient::s_gather_memory_data_totals(OSObject*, void*, IOExternalMethodArguments*) in=(0sc,varB) out=(0sc,112B)
+  [ 2] IOGPUMemoryInfoUserClient::s_purge_all_vid_memory(OSObject*, void*, IOExternalMethodArguments*) in=(0sc,0B) out=(0sc,0B)

@@ -1,0 +1,10 @@
+[package]
+name = "nvd-uapi"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Shared #![no_std] macOS NVDUserClient IOUserClient ABI and NVIDIA RM wire definitions"
+
+[features]
+default = []
+std = []

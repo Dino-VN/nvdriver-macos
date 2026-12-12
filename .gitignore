@@ -1,0 +1,5 @@
+reference/
+build/
+target/
+.DS_Store
+*.kext/

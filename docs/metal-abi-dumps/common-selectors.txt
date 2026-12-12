@@ -1,0 +1,113 @@
+=== Device ===
+  ParavirtIOAccel : AppleParavirtDevice -> MTLIOAccelDevice  (71 methods)
+  AMDBronze       : BronzeMtlDevice -> MTLIOAccelDevice  (135 methods)
+  AMDX6000        : GFX10_MtlDevice -> GFXAAMD_MtlDevice -> MTLIOAccelDevice  (179 methods)
+  IntelKBL        : MTLIGAccelDevice -> MTLIOAccelDevice  (173 methods)
+  ParavirtIOGPU   : AppleParavirtDevice -> IOGPUMetalDevice  (169 methods)
+  COMMON_ALL_4_X86 (40): areProgrammableSamplePositionsSupported, compiler, copyIOSurfaceSharedTextureProperties:, dealloc, doubleFPConfig, familyName, featureProfile, halfFPConfig, heapBufferSizeAndAlignWithLength:options:, heapTextureSizeAndAlignWithDescriptor:, initWithAcceleratorPort:, isDepth24Stencil8PixelFormatSupported, isMagicMipmapSupported, llvmVersion, maxThreadgroupMemoryLength, maxThreadsPerThreadgroup, metalAssertionsEnabled, minimumTextureBufferAlignmentForPixelFormat:, newBufferWithBytes:length:options:, newBufferWithBytesNoCopy:length:options:deallocator:, newBufferWithLength:options:, newDepthStencilStateWithDescriptor:, newHeapWithDescriptor:, newIndirectCommandBufferWithDescriptor:maxCount:options:, newIndirectComputeCommandEncoderWithBuffer:, newIndirectRenderCommandEncoderWithBuffer:, newRenderPipelineStateWithTileDescriptor:options:completionHandler:, newRenderPipelineStateWithTileDescriptor:options:reflection:error:, newSamplerStateWithDescriptor:, newTextureWithDescriptor:, newTextureWithDescriptor:iosurface:plane:, newVisibleFunctionTableWithDescriptor:, productName, setMetalAssertionsEnabled:, singleFPConfig, sparseTileSizeWithTextureType:pixelFormat:sampleCount:, supportsDynamicLibraries, supportsSampleCount:, tileSizeWithTextureType:pixelFormat:sampleCount:, vendorName
+  COMMON_ALL_5     (39): areProgrammableSamplePositionsSupported, compiler, copyIOSurfaceSharedTextureProperties:, dealloc, doubleFPConfig, familyName, featureProfile, halfFPConfig, heapBufferSizeAndAlignWithLength:options:, heapTextureSizeAndAlignWithDescriptor:, initWithAcceleratorPort:, isDepth24Stencil8PixelFormatSupported, isMagicMipmapSupported, llvmVersion, maxThreadgroupMemoryLength, maxThreadsPerThreadgroup, metalAssertionsEnabled, minimumTextureBufferAlignmentForPixelFormat:, newBufferWithBytes:length:options:, newBufferWithBytesNoCopy:length:options:deallocator:, newBufferWithLength:options:, newDepthStencilStateWithDescriptor:, newHeapWithDescriptor:, newIndirectComputeCommandEncoderWithBuffer:, newIndirectRenderCommandEncoderWithBuffer:, newRenderPipelineStateWithTileDescriptor:options:completionHandler:, newRenderPipelineStateWithTileDescriptor:options:reflection:error:, newSamplerStateWithDescriptor:, newTextureWithDescriptor:, newTextureWithDescriptor:iosurface:plane:, newVisibleFunctionTableWithDescriptor:, productName, setMetalAssertionsEnabled:, singleFPConfig, sparseTileSizeWithTextureType:pixelFormat:sampleCount:, supportsDynamicLibraries, supportsSampleCount:, tileSizeWithTextureType:pixelFormat:sampleCount:, vendorName
+
+=== CommandQueue ===
+  ParavirtIOAccel : AppleParavirtCommandQueue -> MTLIOAccelCommandQueue  (7 methods)
+  AMDBronze       : BronzeMtlCmdQueue -> MTLIOAccelCommandQueue  (9 methods)
+  AMDX6000        : GFXAAMD_MtlCmdQueue -> MTLIOAccelCommandQueue  (9 methods)
+  IntelKBL        : MTLIGAccelCommandQueue -> MTLIOAccelCommandQueue  (20 methods)
+  ParavirtIOGPU   : AppleParavirtCommandQueue -> IOGPUMetalCommandQueue  (4 methods)
+  COMMON_ALL_4_X86 (5): availableCounters, commandBuffer, commandBufferWithUnretainedReferences, getRequestedCounters, requestCounters:
+  COMMON_ALL_5     (2): commandBuffer, commandBufferWithUnretainedReferences
+
+=== CommandBuffer ===
+  ParavirtIOAccel : AppleParavirtCommandBuffer -> MTLIOAccelCommandBuffer  (29 methods)
+  AMDBronze       : BronzeMtlCmdBuffer -> MTLIOAccelCommandBuffer  (20 methods)
+  AMDX6000        : GFX10_MtlCmdBuffer -> GFXAAMD_MtlCmdBuffer -> MTLIOAccelCommandBuffer  (30 methods)
+  IntelKBL        : MTLIGAccelCommandBuffer -> MTLIOAccelCommandBuffer  (21 methods)
+  ParavirtIOGPU   : AppleParavirtCommandBuffer -> IOGPUMetalCommandBuffer  (35 methods)
+  COMMON_ALL_4_X86 (7): blitCommandEncoder, computeCommandEncoder, computeCommandEncoderWithDispatchType:, dealloc, parallelRenderCommandEncoderWithDescriptor:, renderCommandEncoderWithDescriptor:, resourceStateCommandEncoder
+
+=== Buffer ===
+  ParavirtIOAccel : AppleParavirtBuffer -> MTLIOAccelBuffer  (18 methods)
+  AMDBronze       : BronzeMtlBuffer -> MTLIOAccelBuffer  (9 methods)
+  AMDX6000        : GFXAAMD_MtlBuffer -> MTLIOAccelBuffer  (10 methods)
+  IntelKBL        : MTLIGAccelBuffer -> MTLIOAccelBuffer  (13 methods)
+  ParavirtIOGPU   : AppleParavirtBuffer -> IOGPUMetalBuffer  (24 methods)
+  COMMON_ALL_4_X86 (2): newTextureWithDescriptor:offset:bytesPerRow:, newTiledTextureWithDescriptor:offset:bytesPerRow:
+
+=== Texture ===
+  ParavirtIOAccel : AppleParavirtTexture -> MTLIOAccelTexture  (25 methods)
+  AMDBronze       : BronzeMtlTexture -> MTLIOAccelTexture  (24 methods)
+  AMDX6000        : GFX10_MtlTexture -> GFXAAMD_MtlTexture -> MTLIOAccelTexture  (26 methods)
+  IntelKBL        : MTLIGAccelTexture -> MTLIOAccelTexture  (39 methods)
+  ParavirtIOGPU   : AppleParavirtTexture -> IOGPUMetalTexture  (33 methods)
+  COMMON_ALL_4_X86 (6): dealloc, getBytes:bytesPerRow:bytesPerImage:fromRegion:mipmapLevel:slice:, newTextureViewWithPixelFormat:, newTextureViewWithPixelFormat:textureType:levels:slices:, newTextureViewWithPixelFormat:textureType:levels:slices:swizzle:, replaceRegion:mipmapLevel:slice:withBytes:bytesPerRow:bytesPerImage:
+
+=== Heap ===
+  ParavirtIOAccel : AppleParavirtHeap -> MTLIOAccelHeap  (5 methods)
+  AMDBronze       : BronzeMtlHeap -> MTLIOAccelHeap  (6 methods)
+  AMDX6000        : GFX10_MtlHeap -> GFXAAMD_MtlHeap -> MTLIOAccelHeap  (8 methods)
+  IntelKBL        : MTLIGAccelHeap -> MTLIOAccelHeap  (4 methods)
+  ParavirtIOGPU   : AppleParavirtHeap -> IOGPUMetalHeap  (14 methods)
+  COMMON_ALL_4_X86 (2): newBufferWithLength:options:, newTextureWithDescriptor:
+
+=== ComputeCommandEncoder ===
+  ParavirtIOAccel : PGSerializerComputeCommandEncoder -> PGSerializerCommandEncoder -> _MTLCommandEncoder  (77 methods)
+  AMDBronze       : BronzeMtlComputeCmdEncoder -> MTLIOAccelComputeCommandEncoder  (43 methods)
+  AMDX6000        : GFX10_MtlComputeCmdEncoder -> MTLIOAccelComputeCommandEncoder  (57 methods)
+  IntelKBL        : MTLIGAccelComputeCommandEncoder -> MTLIOAccelComputeCommandEncoder  (58 methods)
+  ParavirtIOGPU   : PGSerializerComputeCommandEncoder -> PGSerializerCommandEncoder -> _MTLCommandEncoder  (77 methods)
+  COMMON_ALL_4_X86 (37): dealloc, dispatchThreadgroups:threadsPerThreadgroup:, dispatchThreadgroupsWithIndirectBuffer:indirectBufferOffset:threadsPerThreadgroup:, dispatchThreads:threadsPerThreadgroup:, dispatchType, endEncoding, executeCommandsInBuffer:indirectBuffer:indirectBufferOffset:, executeCommandsInBuffer:withRange:, memoryBarrierWithResources:count:, memoryBarrierWithScope:, newKernelDebugInfo, sampleCountersInBuffer:atSampleIndex:withBarrier:, setBuffer:offset:atIndex:, setBuffer:offset:attributeStride:atIndex:, setBufferOffset:atIndex:, setBufferOffset:attributeStride:atIndex:, setBuffers:offsets:attributeStrides:withRange:, setBuffers:offsets:withRange:, setBytes:length:atIndex:, setBytes:length:attributeStride:atIndex:, setComputePipelineState:, setImageblockWidth:height:, setSamplerState:atIndex:, setSamplerState:lodMinClamp:lodMaxClamp:atIndex:, setSamplerStates:lodMinClamps:lodMaxClamps:withRange:, setSamplerStates:withRange:, setStageInRegion:, setStageInRegionWithIndirectBuffer:indirectBufferOffset:, setTexture:atIndex:, setTextures:withRange:, setThreadgroupMemoryLength:atIndex:, updateFence:, useHeap:, useHeaps:count:, useResource:usage:, useResources:count:usage:, waitForFence:
+
+=== RenderCommandEncoder ===
+  ParavirtIOAccel : PGSerializerRenderCommandEncoder -> PGSerializerCommandEncoder -> _MTLCommandEncoder  (170 methods)
+  AMDBronze       : BronzeMtlRenderCmdEncoder -> MTLIOAccelRenderCommandEncoder  (144 methods)
+  AMDX6000        : GFX10_MtlRenderCmdEncoder -> MTLIOAccelRenderCommandEncoder  (132 methods)
+  IntelKBL        : MTLIGAccelRenderCommandEncoder -> MTLIOAccelRenderCommandEncoder  (130 methods)
+  ParavirtIOGPU   : PGSerializerRenderCommandEncoder -> PGSerializerCommandEncoder -> _MTLCommandEncoder  (170 methods)
+  COMMON_ALL_4_X86 (93): addSplitHandler:, dealloc, dispatchThreadsPerTile:, drawIndexedPatches:patchIndexBuffer:patchIndexBufferOffset:controlPointIndexBuffer:controlPointIndexBufferOffset:indirectBuffer:indirectBufferOffset:, drawIndexedPatches:patchStart:patchCount:patchIndexBuffer:patchIndexBufferOffset:controlPointIndexBuffer:controlPointIndexBufferOffset:instanceCount:baseInstance:, drawIndexedPrimitives:indexCount:indexType:indexBuffer:indexBufferOffset:, drawIndexedPrimitives:indexCount:indexType:indexBuffer:indexBufferOffset:instanceCount:, drawIndexedPrimitives:indexCount:indexType:indexBuffer:indexBufferOffset:instanceCount:baseVertex:baseInstance:, drawIndexedPrimitives:indexType:indexBuffer:indexBufferOffset:indirectBuffer:indirectBufferOffset:, drawPatches:patchIndexBuffer:patchIndexBufferOffset:indirectBuffer:indirectBufferOffset:, drawPatches:patchStart:patchCount:patchIndexBuffer:patchIndexBufferOffset:instanceCount:baseInstance:, drawPrimitives:indirectBuffer:indirectBufferOffset:, drawPrimitives:vertexStart:vertexCount:, drawPrimitives:vertexStart:vertexCount:instanceCount:, drawPrimitives:vertexStart:vertexCount:instanceCount:baseInstance:, endEncoding, executeCommandsInBuffer:indirectBuffer:indirectBufferOffset:, executeCommandsInBuffer:withRange:, isMemorylessRender, memoryBarrierWithScope:afterStages:beforeStages:, sampleCountersInBuffer:atSampleIndex:withBarrier:, setBlendColorRed:green:blue:alpha:, setColorStoreAction:atIndex:, setCullMode:, setDepthBias:slopeScale:clamp:, setDepthClipMode:, setDepthStencilState:, setDepthStoreAction:, setFragmentBuffer:offset:atIndex:, setFragmentBufferOffset:atIndex:, setFragmentBuffers:offsets:withRange:, setFragmentBytes:length:atIndex:, setFragmentSamplerState:atIndex:, setFragmentSamplerState:lodMinClamp:lodMaxClamp:atIndex:, setFragmentSamplerStates:lodMinClamps:lodMaxClamps:withRange:, setFragmentSamplerStates:withRange:, setFragmentTexture:atIndex:, setFragmentTexture:atTextureIndex:samplerState:atSamplerIndex:, setFragmentTextures:withRange:, setFrontFacingWinding:, setLineWidth:, setRenderPipelineState:, setScissorRect:, setScissorRects:count:, setStencilFrontReferenceValue:backReferenceValue:, setStencilReferenceValue:, setStencilStoreAction:, setTessellationFactorBuffer:offset:instanceStride:, setTessellationFactorScale:, setThreadgroupMemoryLength:offset:atIndex:, setTileBuffer:offset:atIndex:, setTileBufferOffset:atIndex:, setTileBuffers:offsets:withRange:, setTileBytes:length:atIndex:, setTileSamplerState:atIndex:, setTileSamplerState:lodMinClamp:lodMaxClamp:atIndex:, setTileSamplerStates:lodMinClamps:lodMaxClamps:withRange:, setTileSamplerStates:withRange:, setTileTexture:atIndex:, setTileTextures:withRange:, setTriangleFillMode:, setVertexAmplificationCount:viewMappings:, setVertexAmplificationMode:value:, setVertexBuffer:offset:atIndex:, setVertexBuffer:offset:attributeStride:atIndex:, setVertexBufferOffset:atIndex:, setVertexBufferOffset:attributeStride:atIndex:, setVertexBuffers:offsets:attributeStrides:withRange:, setVertexBuffers:offsets:withRange:, setVertexBytes:length:atIndex:, setVertexBytes:length:attributeStride:atIndex:, setVertexSamplerState:atIndex:, setVertexSamplerState:lodMinClamp:lodMaxClamp:atIndex:, setVertexSamplerStates:lodMinClamps:lodMaxClamps:withRange:, setVertexSamplerStates:withRange:, setVertexTexture:atIndex:, setVertexTextures:withRange:, setViewport:, setViewports:count:, setVisibilityResultMode:offset:, textureBarrier, tileHeight, tileWidth, updateFence:afterStages:, useHeap:, useHeap:stages:, useHeaps:count:, useHeaps:count:stages:, useResource:usage:, useResource:usage:stages:, useResources:count:usage:, useResources:count:usage:stages:, waitForFence:beforeStages:
+
+=== BlitCommandEncoder ===
+  ParavirtIOAccel : AppleParavirtBlitCommandEncoder -> PGSerializerBlitCommandEncoder -> PGSerializerCommandEncoder -> _MTLCommandEncoder  (58 methods)
+  AMDBronze       : BronzeMtlBlitCmdEncoder -> MTLIOAccelBlitCommandEncoder  (25 methods)
+  AMDX6000        : GFX10_MtlBlitCmdEncoder -> GFXAAMD_MtlBlitCmdEncoder -> MTLIOAccelBlitCommandEncoder  (27 methods)
+  IntelKBL        : MTLIGAccelBlitCommandEncoder -> MTLIOAccelBlitCommandEncoder  (31 methods)
+  ParavirtIOGPU   : AppleParavirtBlitCommandEncoder -> PGSerializerBlitCommandEncoder -> PGSerializerCommandEncoder -> _MTLCommandEncoder  (58 methods)
+  COMMON_ALL_4_X86 (18): copyFromBuffer:sourceOffset:sourceBytesPerRow:sourceBytesPerImage:sourceSize:toTexture:destinationSlice:destinationLevel:destinationOrigin:, copyFromBuffer:sourceOffset:sourceBytesPerRow:sourceBytesPerImage:sourceSize:toTexture:destinationSlice:destinationLevel:destinationOrigin:options:, copyFromBuffer:sourceOffset:toBuffer:destinationOffset:size:, copyFromTexture:sourceSlice:sourceLevel:sourceOrigin:sourceSize:toBuffer:destinationOffset:destinationBytesPerRow:destinationBytesPerImage:, copyFromTexture:sourceSlice:sourceLevel:sourceOrigin:sourceSize:toBuffer:destinationOffset:destinationBytesPerRow:destinationBytesPerImage:options:, copyFromTexture:sourceSlice:sourceLevel:sourceOrigin:sourceSize:toTexture:destinationSlice:destinationLevel:destinationOrigin:, copyIndirectCommandBuffer:sourceRange:destination:destinationIndex:, endEncoding, fillBuffer:range:value:, generateMipmapsForTexture:, optimizeIndirectCommandBuffer:withRange:, resetCommandsInBuffer:withRange:, resolveCounters:inRange:destinationBuffer:destinationOffset:, sampleCountersInBuffer:atSampleIndex:withBarrier:, synchronizeResource:, synchronizeTexture:slice:level:, updateFence:, waitForFence:
+
+=== ParallelRenderCommandEncoder ===
+  ParavirtIOAccel : AppleParavirtParallelRenderCommandEncoder -> PGSerializerParallelRenderCommandEncoder -> _MTLParallelRenderCommandEncoder  (15 methods)
+  AMDBronze       : BronzeMtlParallelRenderCmdEncoder -> _MTLParallelRenderCommandEncoder  (12 methods)
+  AMDX6000        : GFX10_MtlParallelRenderCmdEncoder -> _MTLParallelRenderCommandEncoder  (12 methods)
+  IntelKBL        : MTLIGAccelParallelRenderCommandEncoder -> MTLIOAccelParallelRenderCommandEncoder  (13 methods)
+  ParavirtIOGPU   : AppleParavirtParallelRenderCommandEncoder -> PGSerializerParallelRenderCommandEncoder -> _MTLParallelRenderCommandEncoder  (15 methods)
+  COMMON_ALL_4_X86 (7): endEncoding, renderCommandEncoder, separateCommits, setColorStoreAction:atIndex:, setDepthStoreAction:, setSeparateCommits:, setStencilStoreAction:
+
+=== ComputePipelineState ===
+  ParavirtIOAccel : AppleParavirtComputePipelineState -> _MTLComputePipelineState  (9 methods)
+  AMDBronze       : BronzeMtlComputePipelineState -> _MTLComputePipelineState  (18 methods)
+  AMDX6000        : GFX10_MtlComputePipelineState -> GFXAAMD_MtlComputePipelineState -> _MTLComputePipelineState  (18 methods)
+  IntelKBL        : MTLIGComputePipelineState -> _MTLComputePipelineState  (57 methods)
+  ParavirtIOGPU   : AppleParavirtComputePipelineState -> _MTLComputePipelineState  (17 methods)
+  COMMON_ALL_4_X86 (4): dealloc, maxTotalThreadsPerThreadgroup, staticThreadgroupMemoryLength, threadExecutionWidth
+
+=== RenderPipelineState ===
+  ParavirtIOAccel : AppleParavirtRenderPipelineState -> _MTLRenderPipelineState  (8 methods)
+  AMDBronze       : BronzeMtlRenderPipelineState -> _MTLRenderPipelineState  (12 methods)
+  AMDX6000        : GFX10_MtlRenderPipelineState -> _MTLRenderPipelineState  (10 methods)
+  IntelKBL        : MTLIGRenderPipelineState -> _MTLRenderPipelineState  (48 methods)
+  ParavirtIOGPU   : AppleParavirtRenderPipelineState -> _MTLRenderPipelineState  (19 methods)
+  COMMON_ALL_4_X86 (3): dealloc, newFragmentShaderDebugInfo, newVertexShaderDebugInfo
+
+=== DepthStencilState ===
+  ParavirtIOAccel : AppleParavirtDepthStencilState -> _MTLDepthStencilState  (4 methods)
+  AMDBronze       : BronzeMtlDepthStencilState -> _MTLDepthStencilState  (1 methods)
+  AMDX6000        : GFX10_MtlDepthStencilState -> _MTLDepthStencilState  (1 methods)
+  IntelKBL        : MTLIGDepthStencilState -> _MTLDepthStencilState  (2 methods)
+  ParavirtIOGPU   : AppleParavirtDepthStencilState -> _MTLDepthStencilState  (9 methods)
+  COMMON_ALL_4_X86 (1): initWithDevice:depthStencilDescriptor:
+
+=== SamplerState ===
+  ParavirtIOAccel : AppleParavirtSamplerState -> _MTLSamplerState  (4 methods)
+  AMDBronze       : BronzeMtlSampler -> _MTLSamplerState  (3 methods)
+  AMDX6000        : GFX10_MtlSampler -> _MTLSamplerState  (3 methods)
+  IntelKBL        : MTLIGSampler -> _MTLSamplerState  (7 methods)
+  ParavirtIOGPU   : AppleParavirtSamplerState -> _MTLSamplerState  (10 methods)
+  COMMON_ALL_4_X86 (1): initWithDevice:samplerDescriptor:

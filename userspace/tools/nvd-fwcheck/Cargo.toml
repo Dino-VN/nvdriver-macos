@@ -1,0 +1,13 @@
+[package]
+name = "nvd-fwcheck"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
+description = "Clean-room ELF64 + Radix3 validator for NVIDIA GSP-RM firmware containers (TU106 / nvdriver-macos)"
+
+[workspace]
+
+[dependencies]
+nv-core = { path = "../../../core/nv-core" }
+nv-core-abi = { path = "../../../core/nv-core-abi" }

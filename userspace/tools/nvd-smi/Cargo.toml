@@ -1,0 +1,12 @@
+[package]
+name = "nvd-smi"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "NVIDIA System Management Interface CLI for nvdriver-macos"
+
+[workspace]
+
+[dependencies]
+librmapi = { package = "librmapi", path = "../../rmapi/librmapi" }
+nvd-uapi = { path = "../../rmapi/nvd-uapi" }

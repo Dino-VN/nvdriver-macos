@@ -1,0 +1,12 @@
+// SPDX-License-Identifier: MIT
+#version 450
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(set = 0, binding = 0, rgba32ui) readonly uniform uimage2D src_image;
+layout(set = 0, binding = 1, rgba32ui) writeonly uniform uimage2D dst_image;
+
+void main()
+{
+    ivec2 pos = ivec2(gl_GlobalInvocationID.xy);
+    imageStore(dst_image, pos, imageLoad(src_image, pos));
+}

@@ -1,0 +1,24 @@
+// SPDX-License-Identifier: MIT
+#version 450
+layout(local_size_x = 64) in;
+
+layout(set = 0, binding = 0, std430) buffer Data {
+    uint rounds;
+    uint values[];
+} data;
+
+shared uint tile[64];
+
+void main()
+{
+    uint lane = gl_LocalInvocationIndex;
+    tile[lane] = data.values[lane];
+    barrier();
+
+    uint sum = 0u;
+    for (uint i = 0u; i < data.rounds; ++i)
+        sum += tile[(lane + i) & 63u];
+
+    barrier();
+    data.values[lane] = sum;
+}

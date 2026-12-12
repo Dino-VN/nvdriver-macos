@@ -53,6 +53,8 @@ typedef bool (*fn_rmapi_stall_t)(nvd_backend_t *);
 @protocol NVDTestDeviceIntrospect <NSObject>
 + (nullable instancetype)newOfflineRmapiDevice;
 - (nullable instancetype)initWithAcceleratorPort:(io_service_t)port;
+- (id)_deviceWrapper;
+- (void)_setDeviceWrapper:(nullable id)wrapper;
 - (nvd_backend_t *)backend;
 - (BOOL)supportPriorityBand;
 - (NSUInteger)maxTextureWidth2D;
@@ -84,6 +86,49 @@ typedef bool (*fn_rmapi_stall_t)(nvd_backend_t *);
 @protocol NVDCompositorQueueSPI <MTLCommandQueue>
 - (void)setCompletionQueue:(nullable dispatch_queue_t)queue;
 @end
+
+// VFX 203.100.3 uses the result of MTLCopyDeviceForRegistryID as a weak
+// key. Exercise the final device lookup without registering a live service.
+static int test_device_wrapper(id<NVDTestDeviceIntrospect> device)
+{
+    Class systemDevice = NSClassFromString(@"MTLIOAccelDevice");
+    SEL selectors[] = { @selector(_deviceWrapper), @selector(_setDeviceWrapper:) };
+    for (unsigned i = 0; i < 2; ++i) {
+        Method actual = class_getInstanceMethod([device class], selectors[i]);
+        Method expected = class_getInstanceMethod(systemDevice, selectors[i]);
+        CHECK(actual && expected &&
+              !strcmp(method_getTypeEncoding(actual), method_getTypeEncoding(expected)),
+              "device wrapper ABI mismatch for %s", sel_getName(selectors[i]));
+    }
+
+    NSMapTable *cache = [NSMapTable weakToStrongObjectsMapTable];
+    __weak id manager;
+    @autoreleasepool {
+        id value = [NSObject new];
+        manager = value;
+        [cache setObject:value forKey:[device _deviceWrapper]];
+    }
+    CHECK(manager && [cache objectForKey:device] == manager,
+          "VFX resource manager lost after releasing the creator's reference");
+
+    __weak id retiredWrapper;
+    @autoreleasepool {
+        Class<NVDTestDeviceIntrospect> cls = (Class<NVDTestDeviceIntrospect>)[device class];
+        id<NVDTestDeviceIntrospect> inner = [cls newOfflineRmapiDevice];
+        id<NVDTestDeviceIntrospect> outer = [cls newOfflineRmapiDevice];
+        CHECK(inner && outer, "mock wrappers unavailable");
+        retiredWrapper = inner;
+        [device _setDeviceWrapper:inner];
+        [inner _setDeviceWrapper:outer];
+        CHECK([device _deviceWrapper] == outer, "outermost device wrapper not returned");
+        [inner _setDeviceWrapper:nil];
+        CHECK([device _deviceWrapper] == inner, "cleared wrapper still in use");
+    }
+    CHECK(!retiredWrapper && [device _deviceWrapper] == device,
+          "device retained its wrapper or failed to fall back to itself");
+    printf("  PASS: VFX device cache lifetime and weak Metal wrapper chain\n");
+    return EXIT_SUCCESS;
+}
 
 // MPSCore initialization previously raised newHeapWithDescriptor: in Geekbench 7.
 // Use the public SDK entry points on the mock device, without GPU submission.
@@ -1117,6 +1162,7 @@ main(int argc, char **argv)
         id<MTLDevice, NVDTestDeviceIntrospect> device =
             [[nvdDeviceClass alloc] initWithAcceleratorPort:IO_OBJECT_NULL];
         CHECK(device != nil, "initWithAcceleratorPort:IO_OBJECT_NULL returned nil");
+        CHECK(test_device_wrapper(device) == EXIT_SUCCESS, "device wrapper regression");
         // Regression: WindowServer's compositor queries the IOAccel-specific
         // capability even though it is absent from the _MTLDevice superclass.
         // Geekbench 7 queried this public selector before submitting any work.

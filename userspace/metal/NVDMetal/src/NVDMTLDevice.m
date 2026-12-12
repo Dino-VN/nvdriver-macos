@@ -56,6 +56,7 @@ static uint64_t nvdTransferRate(io_service_t accelerator)
     io_service_t _acceleratorPort;
     uint64_t _registryID;
     uint64_t _maxTransferRate;
+    __weak id _deviceWrapper;
 }
 
 @synthesize backend = _backend;
@@ -76,6 +77,21 @@ static uint64_t nvdTransferRate(io_service_t accelerator)
 - (void)_setAcceleratorService:(id)service
 {
     (void)service;
+}
+
+// Metal.framework (25G342): MTLCopyDeviceForRegistryID asks the service's
+// weakDevice for _deviceWrapper. _MTLDevice returns nil, losing the key
+// VFX uses to retain its resource manager (VFX 203.100.3 +0x1652af).
+// Match MTLIOAccelDevice's weak link and resolve the outermost wrapper.
+- (void)_setDeviceWrapper:(id)wrapper
+{
+    _deviceWrapper = wrapper;
+}
+
+- (id)_deviceWrapper
+{
+    id wrapper = _deviceWrapper;
+    return wrapper && wrapper != self ? [wrapper _deviceWrapper] : self;
 }
 
 + (nullable instancetype)newOfflineMockDevice

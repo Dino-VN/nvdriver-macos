@@ -357,6 +357,20 @@ static uint64_t nvdTransferRate(io_service_t accelerator)
 - (BOOL)supportsRaytracing { return NO; }
 - (BOOL)supportsRaytracingFromRender { return NO; }
 - (BOOL)supportsMeshShaders { return NO; }
+- (BOOL)supportsObjectShaders { return NO; }
+- (BOOL)supportsVertexAmplificationCount:(NSUInteger)count { return count == 1; }
+- (BOOL)supportsDynamicLibraries { return NO; }
+- (BOOL)supportsRenderDynamicLibraries { return NO; }
+- (BOOL)supportsFunctionPointers { return NO; }
+- (BOOL)supportsFunctionPointersFromRender { return NO; }
+- (BOOL)supportsPullModelInterpolation { return NO; }
+- (BOOL)supportsBarycentricCoords { return NO; }
+- (BOOL)supportsShaderBarycentricCoordinates { return NO; }
+- (BOOL)supports32BitFloatFiltering { return YES; }
+- (BOOL)supports32BitMSAA { return YES; }
+- (BOOL)supportsQueryTextureLOD { return YES; }
+- (BOOL)supportsPrimitiveMotionBlur { return NO; }
+- (BOOL)supportsCounterSampling:(MTLCounterSamplingPoint)samplingPoint { (void)samplingPoint; return NO; }
 
 #pragma mark - Command Queues
 

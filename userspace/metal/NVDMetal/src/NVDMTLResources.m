@@ -120,6 +120,13 @@ nvdBytesPerPixel(MTLPixelFormat fmt)
 
 // Annotation metadata belongs to the Metal object, even for aliased storage.
 @implementation NVDMTLResource
+
+// SkyLight WSCompositeDestinationCreateWithMetalTexture queries MTLResourceSPI
+// protectionOptions on IOSurface-backed textures (0 = unprotected).
+- (NSUInteger)protectionOptions { return 0; }
+- (BOOL)isComplete { return YES; }
+- (void)waitUntilComplete {}
+
 @end
 
 #pragma mark - NVDMTLBuffer

@@ -223,6 +223,13 @@
     return _nvdError;
 }
 
+// QuartzCore CA::OGL::MetalContext::start_command_buffer queries
+// MTLCommandBufferSPI protectionOptions (0 = unprotected).
+- (NSUInteger)protectionOptions { return 0; }
+- (void)setProtectionOptions:(NSUInteger)options { (void)options; }
+- (void)addPurgedResource:(id)resource { (void)resource; }
+- (void)addPurgedHeap:(id)heap { (void)heap; }
+
 - (void)retainResourceIfNeeded:(id)object
 {
     if (_retained && object) {

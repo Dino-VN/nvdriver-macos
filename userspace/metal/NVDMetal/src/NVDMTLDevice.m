@@ -221,6 +221,14 @@ static uint64_t nvdTransferRate(io_service_t accelerator)
     return _maxTransferRate;
 }
 
+// SDK MTLDevice.h: peer group & physical location queries (SkyLight
+// CompositorMetal::new_compositor calls peerGroupID on discrete GPUs).
+- (uint64_t)peerGroupID { return 0; }
+- (uint32_t)peerIndex { return 0; }
+- (uint32_t)peerCount { return 0; }
+- (MTLDeviceLocation)location { return MTLDeviceLocationSlot; }
+- (NSUInteger)locationNumber { return 0; }
+
 - (NSUInteger)maxBufferLength
 {
     return _info.max_buffer_length ? (NSUInteger)_info.max_buffer_length : (256ULL * 1024 * 1024);

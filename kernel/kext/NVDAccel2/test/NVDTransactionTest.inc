@@ -5,11 +5,61 @@ using IOReturn = int;
 constexpr int kIOReturnNoMemory = 1, kIOReturnOffline = 2, kIOReturnUnsupported = 3;
 constexpr int kIOReturnBadArgument = 4, kIOMapReadOnly = 1, kIOMapAnywhere = 2;
 constexpr int kIOMapWriteCombineCache = 4, kernel_task = 0;
+Object disabled;
+auto *kOSBooleanFalse = &disabled;
+struct OSDictionary : Object {
+    bool pipe = false, transactions = false;
+    static inline bool failAllocation = false;
+    static OSDictionary *withCapacity(unsigned) {
+        return failAllocation ? nullptr : new OSDictionary;
+    }
+    bool setObject(const char *key, Object *value) {
+        assert(value == kOSBooleanTrue);
+        if (!strcmp(key, "DisplayPipeSupported")) pipe = true;
+        else if (!strcmp(key, "TransactionsSupported")) transactions = true;
+        else return false;
+        return true;
+    }
+    void release() { delete this; }
+};
 class NVDAccel2 : public IOGraphicsAccelerator2 {
 public:
-    bool displayEnabled_ = true, pipeReady_ = false;
+    bool displayEnabled_ = false, pipeReady_ = false, reportedEnabled = false;
+    bool capabilities = false, displayable = false, reported = false, failDisplayable = false;
+    unsigned displayableWrites = 0;
     uint64_t sample = 0;
-    void setPipeReady(bool ready) { pipeReady_ = ready; }
+    void setDisplayEnabledLocked(bool enabled, bool initial = false);
+    void setPipeReadyLocked(bool ready);
+    void setPipeReady(bool ready) { setPipeReadyLocked(ready); }
+    bool setProperty(const char *key, OSDictionary *caps) {
+        assert(!strcmp(key, "IOAccelDisplayPipeCapabilities"));
+        assert(caps->pipe && caps->transactions);
+        capabilities = true;
+        return true;
+    }
+    bool setProperty(const char *key, Object *value) {
+        if (!strcmp(key, "NVDDisplayPipeEnabled")) reportedEnabled = value == kOSBooleanTrue;
+        else if (!strcmp(key, "NVDDisplayPipeReady")) reported = value == kOSBooleanTrue;
+        else {
+            assert(!strcmp(key, "GPUDCCDisplayable") && value == kOSBooleanTrue);
+            assert(capabilities);
+            ++displayableWrites;
+            if (failDisplayable) return false;
+            displayable = true;
+        }
+        return true;
+    }
+    void removeProperty(const char *key) {
+        if (!strcmp(key, "GPUDCCDisplayable")) displayable = false;
+        else {
+            assert(!strcmp(key, "IOAccelDisplayPipeCapabilities"));
+            capabilities = false;
+        }
+    }
+    void checkPublished(bool expected) const {
+        assert(pipeReady_ == expected && reported == expected);
+        assert(capabilities == expected && displayable == expected);
+    }
     void setProperty(const char *, uint64_t count, unsigned) { sample = count; }
 };
 struct IOSurface {
@@ -63,6 +113,8 @@ struct IOAccelDisplayPipe {
 
 static void checkTransaction() {
     NVDAccel2 owner;
+    owner.setDisplayEnabledLocked(true, true);
+    assert(owner.displayEnabled_ && owner.reportedEnabled);
     IOFramebuffer fb;
     owner.provider = fb.provider = 1;
     fb.mode.activeWidth = 1;
@@ -84,8 +136,45 @@ static void checkTransaction() {
     IOAccelDisplayPipe &pipe = driver;
     pipe.fb = &fb;
     pipe.target = &dst;
+    // Exercise the ordering seen when IOAccelDisplayMachine activates the
+    // pipe before found_framebuffer returns it to the accelerator.
+    pipe.displayModeDidChange();
+    assert(pipe.bound && video.prepared == 1);
+    owner.checkPublished(false);
+    stage.value = 1;
     driver.adoptMode(&owner);
-    assert(owner.pipeReady_);
+    owner.checkPublished(false);
+    stage.value = 2;
+    fb.trusted = false;
+    driver.adoptMode(&owner);
+    owner.checkPublished(false);
+    fb.trusted = true;
+    driver.adoptMode(&owner);
+    owner.checkPublished(true);
+    // Disable must withdraw both discovery keys before any later callback.
+    owner.setDisplayEnabledLocked(false);
+    assert(!owner.displayEnabled_ && !owner.reportedEnabled);
+    owner.checkPublished(false);
+    driver.adoptMode(&owner);
+    owner.checkPublished(false);
+    owner.setDisplayEnabledLocked(true);
+    owner.checkPublished(false);
+    driver.adoptMode(&owner);
+    owner.checkPublished(true);
+    // A failed refresh must withdraw old keys without even briefly republishing.
+    const unsigned writes = owner.displayableWrites;
+    OSDictionary::failAllocation = true;
+    driver.adoptMode(&owner);
+    assert(owner.displayableWrites == writes);
+    owner.checkPublished(false);
+    OSDictionary::failAllocation = false;
+    owner.failDisplayable = true;
+    driver.adoptMode(&owner);
+    owner.checkPublished(false);
+    owner.failDisplayable = false;
+    driver.adoptMode(&owner);
+    owner.checkPublished(true);
+    assert(video.prepared == 1);
     IOAccelDisplayPipeTransaction2 tx;
     uint8_t plane[0x68]{};
     tx.planes = plane;
@@ -129,7 +218,13 @@ static void checkTransaction() {
     plane[0x48] = 0;
     stage.value = 1;
     assert(pipe.performTransaction(&tx) == kIOReturnOffline);
+    owner.checkPublished(false);
+    pipe.target->complete();
+    pipe.bound = false;
     stage.value = 2;
+    driver.adoptMode(&owner);
+    owner.checkPublished(true);
+    assert(video.prepared == 1);
     tx.resource = &dst;
     assert(pipe.validateTransaction(&tx) == kIOReturnUnsupported);
     tx.resource = &src;
@@ -137,7 +232,11 @@ static void checkTransaction() {
     assert(pipe.performTransaction(&tx) == kIOReturnNoMemory);
     assert(!pipe.isTransactionComplete(&tx) && to[0] == 60);
     pipe.target->complete();
+    pipe.target = nullptr;
+    pipe.displayModeDidChange();
+    owner.checkPublished(false);
+    assert(!video.prepared);
     dst.unbindFramebuffer();
     assert(active.refs == 1 && sys.data.refs == 1 && stage.refs == 1);
-    puts("PASS: 60 display transactions, padding, completion, offline state and rejected surfaces");
+    puts("PASS: Stage 2 pipe publication, rollback, 60 display transactions, padding, completion, offline state and rejected surfaces");
 }

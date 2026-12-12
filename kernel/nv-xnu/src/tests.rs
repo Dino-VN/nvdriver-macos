@@ -1661,10 +1661,8 @@ fn stage2_bar1_identity_failure_restores_root_and_stops_before_display_publicati
     let hw = shared.borrow();
     assert!(!hw.bar1_mapped);
     assert_eq!(hw.vram_read64(MOCK_BAR1_ROOT), original_root_entry);
-    assert_eq!(
-        hw.tlb_invalidations,
-        [(MOCK_BAR1_ROOT, 0x8000_00c5), (MOCK_BAR1_ROOT, 0x8000_00c5),]
-    );
+    // Install, retry twice, then invalidate again after restoring the old root.
+    assert_eq!(hw.tlb_invalidations, [(MOCK_BAR1_ROOT, 0x8000_00c5); 4]);
     let text = core::str::from_utf8(display.diagnostics()).unwrap();
     assert!(text.contains("Stage 2 BAR1 identity failed"));
     assert!(text.contains("got=0xbad0ac40 reverse skipped"));
@@ -2082,7 +2080,7 @@ fn queue_import_checks_ownership_budget_and_gpu_read_only_mapping() {
         import(0x200, other, 7, 8192),
         Err(NvStatus::INVALID_OBJECT_HANDLE)
     );
-    for n in [0, 1, 4097, (64 << 20) + 4096] {
+    for n in [0, 1, 4097, (2048 << 20) + 4096] {
         assert_eq!(import(0x200, device, 7, n), Err(NvStatus::INVALID_LIMIT));
     }
     for h in [0, u32::MAX] {
@@ -2097,7 +2095,7 @@ fn queue_import_checks_ownership_budget_and_gpu_read_only_mapping() {
         Err(NvStatus::INSERT_DUPLICATE_NAME)
     );
     assert_eq!(
-        import(0x200, device, 8, 64 << 20),
+        import(0x200, device, 8, 2048 << 20),
         Err(NvStatus::INSUFFICIENT_RESOURCES)
     );
     assert_eq!(Rc::strong_count(&pin), 2);

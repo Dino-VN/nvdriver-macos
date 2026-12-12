@@ -2,8 +2,9 @@
 
 void NVDAccel2::setPipeReady(bool ready)
 {
-    __atomic_store_n(&pipeReady_, ready, __ATOMIC_RELEASE);
-    setProperty("NVDDisplayPipeReady", ready ? kOSBooleanTrue : kOSBooleanFalse);
+    IOLockLock(publicationLock_);
+    setPipeReadyLocked(ready);
+    IOLockUnlock(publicationLock_);
 }
 
 void NVDAccel2DisplayMachine::init(IOGraphicsAccelerator2 *owner)

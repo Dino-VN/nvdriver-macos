@@ -43,6 +43,7 @@ const VF_MMU_INVALIDATE_UPPER_PDB: u32 = 0xb8_30a4;
 const VF_MMU_INVALIDATE: u32 = 0xb8_30b0;
 const VF_MMU_INVALIDATE_TURING_BAR1: u32 = 0x8000_00c5;
 const BAR1_TLB_TIMEOUT_MS: u32 = 200;
+const BAR1_PROBE_ATTEMPTS: u8 = 3;
 const MMU_PAGE_BYTES: u64 = 0x1000;
 const BAR1_LARGE_PAGE_BYTES: u64 = 2 << 20;
 const BAR1_CHECK_PRAMIN_TO_BAR1: u32 = 0x6a10_2b1a;
@@ -233,9 +234,15 @@ impl<M: DisplayBuffer> DisplaySession<M> {
         &self.diagnostics.0
     }
 
-    fn record_diagnostic(&mut self, args: fmt::Arguments<'_>) {
+    // Retain probe details for NVDDisplayDiagnostics without writing to the
+    // GOP console while the replacement BAR1 root remains unverified.
+    fn buffer_diagnostic(&mut self, args: fmt::Arguments<'_>) {
         let _ = self.diagnostics.write_fmt(args);
         let _ = self.diagnostics.write_char('\n');
+    }
+
+    fn record_diagnostic(&mut self, args: fmt::Arguments<'_>) {
+        self.buffer_diagnostic(args);
         #[cfg(not(test))]
         crate::ffi::log(args);
     }
@@ -808,54 +815,79 @@ impl<I: BootIo, B: DisplayDma> Backend<'_, I, B> {
     }
 
     /// reference/nvdriver/src/nvidia/kernel/ga10x_mem.rs:bar1_check.
-    fn bar1_check(&mut self, mapped_len: u64, probe_va: u64) -> Result<(u32, u32), NvStatus> {
-        if probe_va & 7 != 0
-            || probe_va
-                .checked_add(MMU_PAGE_BYTES)
-                .is_none_or(|end| end > mapped_len)
-        {
-            return Err(NvStatus::INVALID_ARGUMENT);
-        }
+    fn bar1_check(
+        &mut self,
+        mapped_len: u64,
+        probe_va: u64,
+        root: u64,
+        entry: u64,
+    ) -> Result<(u32, u32), NvStatus> {
         self.gsp.bar0().io.map_bar1_range(probe_va, MMU_PAGE_BYTES)?;
-        let result = (|| -> Result<(u32, u32), NvStatus> {
-            self.pramin_write32(probe_va, BAR1_CHECK_PRAMIN_TO_BAR1)?;
-            self.flush()?;
-            let got = self.gsp.bar0().io.bar1_read32(0)?;
-            // The initial read must establish identity before writing via BAR1.
-            // On the failed 25G342 boot this returned 0xbad0ac40. Clean the
-            // scratch word via PRAMIN and let setup_bar1_identity roll back.
-            if got != BAR1_CHECK_PRAMIN_TO_BAR1 {
-                self.display.record_diagnostic(format_args!(
-                    "Stage 2 BAR1 probe mismatch va={probe_va:#x} len={mapped_len:#x} got={got:#x} reverse skipped"
-                ));
-                self.pramin_write32(probe_va, 0)?;
-                self.flush()?;
-                return Err(NvStatus::INVALID_STATE);
+        let result = (|| {
+            for attempt in 1..=BAR1_PROBE_ATTEMPTS {
+                let mut reverse = false;
+                let probe = (|| {
+                    self.pramin_write32(probe_va, BAR1_CHECK_PRAMIN_TO_BAR1)?;
+                    self.flush()?;
+                    let marker = self.pramin_read32(probe_va)?;
+                    if marker != BAR1_CHECK_PRAMIN_TO_BAR1 {
+                        self.display.buffer_diagnostic(format_args!(
+                            "Stage 2 BAR1 PRAMIN mismatch va={probe_va:#x} marker={marker:#x} reverse skipped"
+                        ));
+                        return Err(NvStatus::INVALID_STATE);
+                    }
+                    let got = self.gsp.bar0().io.bar1_read32(0)?;
+                    if got != marker {
+                        let current = self.pramin_read64(root);
+                        let invalidate = self.gsp.bar0().read32(VF_MMU_INVALIDATE);
+                        self.display.buffer_diagnostic(format_args!(
+                            "Stage 2 BAR1 forward probe attempt={attempt} va={probe_va:#x} len={mapped_len:#x} got={got:#x} reverse skipped root_entry={current:x?} invalidate={invalidate:x?}"
+                        ));
+                        if got == u32::MAX {
+                            return Err(NvStatus::GPU_IS_LOST);
+                        }
+                        if current? != entry {
+                            return Err(NvStatus::INVALID_STATE);
+                        }
+                        crate::hal_mmio::control_word(invalidate?)?;
+                        return Ok(None);
+                    }
+                    // Neither retries nor cleanup may write through an unverified BAR1.
+                    reverse = true;
+                    self.gsp.bar0().io.bar1_write32(4, BAR1_CHECK_BAR1_TO_PRAMIN)?;
+                    self.gsp.dma_backend().fence();
+                    // Drain write-combining stores before checking through PRAMIN.
+                    let _ = self.gsp.bar0().io.bar1_read32(4)?;
+                    self.flush()?;
+                    let back = self.pramin_read32(probe_va + 4)?;
+                    if back != BAR1_CHECK_BAR1_TO_PRAMIN {
+                        self.display.buffer_diagnostic(format_args!(
+                            "Stage 2 BAR1 reverse mismatch va={probe_va:#x} got={got:#x} back={back:#x}"
+                        ));
+                        return Err(NvStatus::INVALID_STATE);
+                    }
+                    Ok(Some((got, back)))
+                })();
+                // Also clear scratch on transport errors. Attempt each cleanup
+                // operation even if the previous one failed.
+                let mut cleanup = self.pramin_write32(probe_va, 0);
+                if reverse {
+                    cleanup = cleanup.and(self.pramin_write32(probe_va + 4, 0));
+                }
+                let cleanup = cleanup.and(self.flush());
+                let sample = probe?;
+                cleanup?;
+                if let Some(pair) = sample {
+                    return Ok(pair);
+                }
+                if attempt < BAR1_PROBE_ATTEMPTS {
+                    self.tlb_invalidate_turing_bar1(root)?;
+                }
             }
-            self.gsp
-                .bar0()
-                .io
-                .bar1_write32(4, BAR1_CHECK_BAR1_TO_PRAMIN)?;
-            self.gsp.dma_backend().fence();
-            // Read back through BAR1 to drain write-combining buffers before PRAMIN read.
-            let _ = self.gsp.bar0().io.bar1_read32(4)?;
-            self.flush()?;
-            let back = self.pramin_read32(probe_va + 4)?;
-            let _ = self.pramin_write32(probe_va, 0);
-            let _ = self.pramin_write32(probe_va + 4, 0);
-            let _ = self.flush();
-            Ok((got, back))
+            Err(NvStatus::INVALID_STATE)
         })();
         self.gsp.bar0().io.unmap_bar1();
-        let (got, back) = result?;
-        if got == BAR1_CHECK_PRAMIN_TO_BAR1 && back == BAR1_CHECK_BAR1_TO_PRAMIN {
-            Ok((got, back))
-        } else {
-            self.display.record_diagnostic(format_args!(
-                "Stage 2 BAR1 probe mismatch va={probe_va:#x} len={mapped_len:#x} got={got:#x} back={back:#x}"
-            ));
-            Err(NvStatus::INVALID_STATE)
-        }
+        result
     }
 
     /// Maps VRAM [0, min(bar1_size, align_up(fb_length, 512 MiB))) 1:1 into
@@ -883,7 +915,9 @@ impl<I: BootIo, B: DisplayDma> Backend<'_, I, B> {
             return Err(NvStatus::INVALID_DATA);
         };
         let old = self.pramin_read64(root)?;
-        if old as u32 == u32::MAX || (old >> 32) as u32 == u32::MAX {
+        if crate::hal_mmio::control_word(old as u32).is_err()
+            || crate::hal_mmio::control_word((old >> 32) as u32).is_err()
+        {
             self.display.record_diagnostic(format_args!(
                 "Stage 2 BAR1 identity unreadable root={root:#x} old={old:#x}"
             ));
@@ -901,7 +935,27 @@ impl<I: BootIo, B: DisplayDma> Backend<'_, I, B> {
         let pt_bytes = pt_pages
             .checked_mul(MMU_PAGE_BYTES)
             .ok_or(NvStatus::INSUFFICIENT_RESOURCES)?;
+        // Choose scratch before installing the root. Keep the whole page
+        // outside the live console, page tables and display instance.
+        let console_end = match self.gsp.bar0().io.boot_console_info() {
+            Some(info) => info.bar1_offset
+                .checked_add(u64::from(info.row_bytes) * u64::from(info.height))
+                .ok_or(NvStatus::INVALID_DATA)?,
+            None => 0,
+        };
+        let probe_va = self.gsp.static_info.heap_base.max(console_end)
+            .checked_next_multiple_of(MMU_PAGE_BYTES)
+            .and_then(|base| base.checked_add(MMU_PAGE_BYTES))
+            .ok_or(NvStatus::INVALID_DATA)?;
+        let probe_end = probe_va.checked_add(MMU_PAGE_BYTES).ok_or(NvStatus::INVALID_DATA)?;
         let pt_base = self.reserve_vram(pt_bytes, MMU_PAGE_BYTES)?;
+        if probe_end > len.min(pt_base) || (probe_va <= root && root < probe_end) {
+            self.display.vram_top = prev_vram_top;
+            self.display.record_diagnostic(format_args!(
+                "Stage 2 BAR1 invalid probe va={probe_va:#x} len={len:#x} pt={pt_base:#x} root={root:#x}"
+            ));
+            return Err(NvStatus::INVALID_ARGUMENT);
+        }
         let pd1 = pt_base;
         let pd0 = pt_base + upper_pages * MMU_PAGE_BYTES;
 
@@ -932,29 +986,10 @@ impl<I: BootIo, B: DisplayDma> Backend<'_, I, B> {
             return Err(status);
         }
 
-        let console_end = self
-            .gsp
-            .bar0()
-            .io
-            .boot_console_info()
-            .and_then(|info| {
-                info.bar1_offset
-                    .checked_add(u64::from(info.row_bytes) * u64::from(info.height))
-            })
-            .unwrap_or(0)
-            .next_multiple_of(MMU_PAGE_BYTES);
-        let probe_va = self
-            .gsp
-            .static_info
-            .heap_base
-            .max(console_end)
-            .checked_add(MMU_PAGE_BYTES)
-            .ok_or(NvStatus::INVALID_DATA)?;
-
         let entry = pde_vid(pd1 + (upper_pages - 1) * MMU_PAGE_BYTES);
         match self
             .update_bar1_root(root, entry)
-            .and_then(|()| self.bar1_check(len, probe_va))
+            .and_then(|()| self.bar1_check(len, probe_va, root, entry))
         {
             Ok((got, back)) => {
                 self.display.bar1_mapped = len;

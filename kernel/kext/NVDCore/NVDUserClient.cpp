@@ -574,7 +574,9 @@ void *NVDUserClient::allocateSystemDma(uint64_t bytes) {
         return nullptr;
     }
     NvdDmaInfo info = {};
-    return nvd_xnu_dma_alloc(fOwner->fPciDevice, bytes, PAGE_SIZE, false, &info) ? info.handle : nullptr;
+    // GPU page tables map system buffers page-by-page, so scatter-gather
+    // avoids failing multi-megabyte allocations on fragmented host RAM.
+    return nvd_xnu_dma_alloc(fOwner->fPciDevice, bytes, PAGE_SIZE, true, &info) ? info.handle : nullptr;
 }
 
 void *nvd_xnu_uc_allocate_system(void *owner, uint64_t bytes) {

@@ -5,13 +5,19 @@ use nv_core_abi::NvStatus;
 const PMC_ENABLE: u32 = 0x200;
 pub(crate) const PDISP: u32 = 1 << 30;
 
-pub(crate) fn read_control(io: &mut impl RegisterIo, offset: u32) -> Result<u32, NvStatus> {
-    let value = io.read32(offset)?;
+// reference/nvdriver/src/nvidia/kernel/adapter_start.rs and the
+// 0xbad0ac40 sample in docs/M5I-DESKTOP.md. Restrict the check to
+// control words. Arbitrary data read via PRAMIN can contain either tag.
+pub(crate) fn control_word(value: u32) -> Result<u32, NvStatus> {
     match value {
         u32::MAX => Err(NvStatus::GPU_IS_LOST),
-        0xbadf_0000..=0xbadf_ffff => Err(NvStatus::INVALID_STATE),
+        0xbad0_0000..=0xbad0_ffff | 0xbadf_0000..=0xbadf_ffff => Err(NvStatus::INVALID_STATE),
         _ => Ok(value),
     }
+}
+
+pub(crate) fn read_control(io: &mut impl RegisterIo, offset: u32) -> Result<u32, NvStatus> {
+    control_word(io.read32(offset)?)
 }
 
 pub(crate) fn preserve_display(

@@ -36,17 +36,24 @@ IOMemoryDescriptor *NVDAccel2Resource::copyBacking() const
     return memory;
 }
 
+namespace nvdresource {
+static bool verifiedBar1(IOFramebuffer *fb)
+{
+    // getVRAMRange may fall back to the GOP aperture when BAR1 is absent.
+    auto *verified = fb->copyProperty("NVDVerifiedBAR1");
+    const bool trusted = verified == kOSBooleanTrue;
+    if (verified) verified->release();
+    return trusted;
+}
+} // namespace nvdresource
+
 IOAccelVidMemory *NVDAccel2Resource::bindFramebuffer(IOGraphicsAccelerator2 *accelerator,
                                                     IOFramebuffer *fb)
 {
     if (scanout_ || systemBacking() || !accelerator || !fb || fb->isInactive() ||
         !fb->metaCast("NVDFramebuffer") || !fb->getProvider() ||
         fb->getProvider() != accelerator->getProvider()) return nullptr;
-    // getVRAMRange may fall back to the GOP aperture when BAR1 is absent.
-    auto *verified = fb->copyProperty("NVDVerifiedBAR1");
-    const bool trusted = verified == kOSBooleanTrue;
-    if (verified) verified->release();
-    if (!trusted) return nullptr;
+    if (!nvdresource::verifiedBar1(fb)) return nullptr;
     IODisplayModeID mode;
     IOIndex depth;
     IOPixelInformation pixel = {};

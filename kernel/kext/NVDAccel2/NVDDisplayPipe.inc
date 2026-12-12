@@ -103,13 +103,55 @@ static IOReturn copyFrame(NVDAccel2Resource *resource, IOMemoryDescriptor *input
     return status;
 }
 
+static bool canPublish(IOFramebuffer *fb)
+{
+    return stageTwo(fb) && nvdresource::verifiedBar1(fb);
+}
+
 } // namespace nvdpipe
+
+void NVDAccel2::setDisplayEnabledLocked(bool enabled, bool initial)
+{
+    // A disabled pipe may never receive another mode callback.
+    __atomic_store_n(&displayEnabled_, enabled, __ATOMIC_RELEASE);
+    if (initial || !enabled) setPipeReadyLocked(false);
+    setProperty("NVDDisplayPipeEnabled", enabled ? kOSBooleanTrue : kOSBooleanFalse);
+}
+
+void NVDAccel2::setPipeReadyLocked(bool ready)
+{
+    // Serialize mode callbacks with refreshMetal and stop. Discovery keys
+    // (docs/METAL-PLUGIN-ABI.md) must disappear together on any failure.
+    ready = ready && __atomic_load_n(&displayEnabled_, __ATOMIC_ACQUIRE);
+    if (ready) {
+        auto *caps = OSDictionary::withCapacity(2);
+        // Publish the displayable flag last, only after the full dictionary is visible.
+        ready = caps && caps->setObject("DisplayPipeSupported", kOSBooleanTrue) &&
+                caps->setObject("TransactionsSupported", kOSBooleanTrue) &&
+                setProperty("IOAccelDisplayPipeCapabilities", caps) &&
+                setProperty("GPUDCCDisplayable", kOSBooleanTrue);
+        if (caps) caps->release();
+    }
+    __atomic_store_n(&pipeReady_, ready, __ATOMIC_RELEASE);
+    if (!ready) {
+        removeProperty("GPUDCCDisplayable");
+        removeProperty("IOAccelDisplayPipeCapabilities");
+    }
+    setProperty("NVDDisplayPipeReady", ready ? kOSBooleanTrue : kOSBooleanFalse);
+}
 
 void NVDAccel2DisplayPipe::adoptMode(NVDAccel2 *owner)
 {
     owner_ = owner;
     // No change notification is guaranteed when matching after GOP takeover.
-    if (!isActive()) displayModeDidChange();
+    // The family can have activated this pipe before it is handed back to us.
+    // In that case do not re-prepare the already-active resource, but publish
+    // readiness immediately so the type-4 client gate cannot remain closed.
+    if (!isActive()) {
+        displayModeDidChange();
+    } else if (owner_) {
+        owner_->setPipeReady(nvdpipe::canPublish(getFramebuffer()));
+    }
 }
 
 void NVDAccel2DisplayPipe::displayModeDidChange()
@@ -117,7 +159,7 @@ void NVDAccel2DisplayPipe::displayModeDidChange()
     // Family sets isActive only after resource binding and prepare succeed
     // (0x14baf60b). Publish that result, never a speculative allocation.
     IOAccelDisplayPipe::displayModeDidChange();
-    if (owner_) owner_->setPipeReady(isActive() && nvdpipe::stageTwo(getFramebuffer()));
+    if (owner_) owner_->setPipeReady(isActive() && nvdpipe::canPublish(getFramebuffer()));
 }
 
 IOReturn NVDAccel2DisplayPipe::process(IOAccelDisplayPipeTransaction2 *tx, bool present)
@@ -137,7 +179,10 @@ IOReturn NVDAccel2DisplayPipe::process(IOAccelDisplayPipeTransaction2 *tx, bool 
     }
 
     auto *fb = getFramebuffer();
-    if (!nvdpipe::stageTwo(fb)) return kIOReturnOffline;
+    if (!nvdpipe::stageTwo(fb)) {
+        owner_->setPipeReady(false);
+        return kIOReturnOffline;
+    }
     IODisplayModeID mode = 0;
     IOIndex depth = 0;
     IOPixelInformation pixel = {};

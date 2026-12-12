@@ -1,4 +1,5 @@
 #include "nvd_xnu_hal.h"
+#include "NVDConsole.hpp"
 
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IODeviceMemory.h>
@@ -192,6 +193,8 @@ static bool platformConsoleInfo(IOPCIDevice *device, NvdBootConsole *info) {
     // IOPlatformExpert.h: getConsoleInfo reports the EFI console geometry.
     // As in NVDFramebuffer, verify that the surface belongs to this BAR1.
     const IOReturn ret = platform ? platform->getConsoleInfo(&video) : kIOReturnNoDevice;
+    video.v_baseAddr = nvdConsolePhysicalBase(video.v_baseAddr);
+
     if (!platform || !bar1 || ret != kIOReturnSuccess ||
         !video.v_baseAddr || !video.v_width || !video.v_height ||
         video.v_width > 0x7fff || video.v_height > 0x7fff ||

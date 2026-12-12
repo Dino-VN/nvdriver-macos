@@ -254,13 +254,16 @@ void NVDCore::bootFirmware(thread_call_param_t owner, thread_call_param_t) {
     if (!stopping && self->fPciDevice->open(self)) {
         void *session = nullptr;
         self->fPciOpen = true;
-        IOLog("NVDCore: starting TU106 GSP bring-up level=%u (%u bytes)\n",
-              level, firmware->getLength());
+        // IOLog can write to the GOP console. Defer the normal level 9
+        // message until display startup has validated BAR1 or rolled back.
         nvd_rust_bringup(self->fPciDevice, level, firmware->getBytesNoCopy(),
                          firmware->getLength(), &session);
         if (session) {
             const bool enableDisplay = displayEnabled();
             const bool displayReady = enableDisplay && nvd_rust_start_display(session);
+            IOLog("NVDCore: TU106 GSP ready level=%u (%u bytes), display=%s\n",
+                  level, firmware->getLength(),
+                  !enableDisplay ? "disabled" : (displayReady ? "ready" : "unavailable"));
             self->prepareInterrupt();
             IOLockLock(self->fLock);
             self->fSession = session;
@@ -680,12 +683,9 @@ IOReturn NVDCore::stageFirmwareChunk(uint32_t totalSize, uint32_t offset, const 
     fFirmware = firmware;
     fBootPending = true;
     removeProperty("NVDFirmwareDeferred");
-    const uint8_t targetLevel = fLevel;
     thread_call_enter(fBootWorker);
     IOLockUnlock(fLock);
 
-    IOLog("NVDCore: staged gsp_tu10x.bin via StageFirmware (%u bytes), launching bring-up level=%u\n",
-          completedSize, targetLevel);
     return kIOReturnSuccess;
 }
 

@@ -8,6 +8,7 @@
 
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <libkern/c++/OSBoolean.h>
+#include <libkern/c++/OSDictionary.h>
 #include <libkern/c++/OSSymbol.h>
 #include <IOKit/IOLocks.h>
 #include <IOKit/IORangeAllocator.h>
@@ -159,7 +160,9 @@ private:
     friend class NVDAccel2EventMachine;
     friend class NVDAccel2DisplayMachine;
     friend class NVDAccel2DisplayPipe;
+    void setDisplayEnabledLocked(bool enabled, bool initial = false);
     void setPipeReady(bool);
+    void setPipeReadyLocked(bool);
     // Consumed synchronously under the family requestProbe gate.
     IOAccelResource2 *reservedResource_ = nullptr;
     IOAccelDisplayPipe *reservedPipe_ = nullptr;
@@ -389,8 +392,7 @@ void NVDAccel2::refreshMetal(bool initial)
     const bool changed = advertised_ != ready;
     advertised_ = ready;
     const bool display = ready && bootArgumentIsOne("nvddisplaypipe");
-    __atomic_store_n(&displayEnabled_, display, __ATOMIC_RELEASE);
-    setProperty("NVDDisplayPipeEnabled", display ? kOSBooleanTrue : kOSBooleanFalse);
+    setDisplayEnabledLocked(display, initial);
     IOLockUnlock(publicationLock_);
     // 25G342 requestProbe(1) takes the accelerator gate and invokes
     // display-machine start. Also handle an already-running framebuffer.
@@ -418,7 +420,7 @@ void NVDAccel2::stop(IOService *provider)
         removeProperty("MetalPluginName");
         removeProperty("MetalPluginClassName");
         advertised_ = false;
-        __atomic_store_n(&displayEnabled_, false, __ATOMIC_RELEASE);
+        setDisplayEnabledLocked(false);
         IOLockUnlock(publicationLock_);
         IOGraphicsAccelerator2::stop(provider);
     }

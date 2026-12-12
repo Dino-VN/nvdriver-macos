@@ -1,4 +1,5 @@
 #include "NVDFramebuffer.hpp"
+#include "../NVDCore/NVDConsole.hpp"
 
 #include <IOKit/IOLib.h>
 #include <kern/thread.h>
@@ -104,11 +105,7 @@ bool NVDFramebuffer::loadBootConsoleInfo() {
         return false;
     }
 
-    // XNU / bootloader PE_Video.v_baseAddr may carry low flag bits (bit 0 observed
-    // set on TU106: 0x840000001 vs BAR1 0x840000000). Passing an unaligned base to
-    // IODeviceMemory::withRange() shifts every 32-bit pixel by +1 byte, putting
-    // A=0xFF into the next pixel's Blue channel.
-    video.v_baseAddr &= ~static_cast<unsigned long>(0xfffUL);
+    video.v_baseAddr = nvdConsolePhysicalBase(video.v_baseAddr);
 
     if (video.v_baseAddr == 0 || video.v_width == 0 || video.v_height == 0 ||
         video.v_rowBytes == 0) {

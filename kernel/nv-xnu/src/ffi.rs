@@ -478,7 +478,8 @@ extern "C" fn nvd_rust_bringup(
     );
     match result {
         Ok(mut outcome) => {
-            if let Some(info) = outcome.info {
+            // For a live session NVDCore logs readiness after the BAR1 handoff.
+            if let Some(info) = outcome.info.filter(|_| outcome.session.is_none()) {
                 log(format_args!(
                     "TU106 GSP ready, client VRAM {:#x}..={:#x}, level {}",
                     info.heap_base, info.heap_limit, level
@@ -925,22 +926,35 @@ impl ClientMemory for XnuClientMemory {
         offset: u64,
         bytes: u64,
     ) -> Result<alloc::vec::Vec<u64>, nvd_uapi::NvStatus> {
-        let mut iova = 0;
-        let mut available = 0;
-        // SAFETY: SystemBuffer owns a prepared contiguous DMA handle. Dispatch
-        // checked the requested offset and length against its owned allocation.
-        let ok =
-            unsafe { nvd_xnu_dma_segment(buffer.0.as_ptr(), offset, &mut iova, &mut available) };
-        if !ok || available < bytes || iova % 4096 != 0 {
-            return Err(nvd_uapi::NvStatus::INVALID_ADDRESS);
+        if offset % 4096 != 0 || bytes % 4096 != 0 {
+            return Err(nvd_uapi::NvStatus::INVALID_LIMIT);
         }
+        let end = offset
+            .checked_add(bytes)
+            .ok_or(nvd_uapi::NvStatus::INVALID_LIMIT)?;
         let count = usize::try_from(bytes / 4096).map_err(|_| nvd_uapi::NvStatus::INVALID_LIMIT)?;
         let mut pages = alloc::vec::Vec::new();
         pages
             .try_reserve_exact(count)
             .map_err(|_| nvd_uapi::NvStatus::INSUFFICIENT_RESOURCES)?;
-        for page in 0..count {
-            pages.push(iova + page as u64 * 4096);
+        let mut cursor = offset;
+        while cursor < end {
+            let mut iova = 0;
+            let mut available = 0;
+            // SAFETY: SystemBuffer owns a prepared DMA handle. Dispatch checked
+            // [offset, offset + bytes) against its owned allocation.
+            let ok = unsafe {
+                nvd_xnu_dma_segment(buffer.0.as_ptr(), cursor, &mut iova, &mut available)
+            };
+            if !ok || available == 0 || available % 4096 != 0 || iova % 4096 != 0 {
+                return Err(nvd_uapi::NvStatus::INVALID_ADDRESS);
+            }
+            let take = available.min(end - cursor);
+            let seg_pages = (take / 4096) as usize;
+            for page in 0..seg_pages {
+                pages.push(iova + page as u64 * 4096);
+            }
+            cursor += take;
         }
         Ok(pages)
     }

@@ -13,7 +13,7 @@ use crate::hal_pci::{PciInfo as PciHalInfo, Probe};
 const MAX_OBJECTS: usize = 256;
 const MAX_MAPPINGS: usize = 256;
 const MAX_EVENTS: usize = 256;
-const MAX_SYSTEM_BYTES: u64 = 64 << 20;
+const MAX_SYSTEM_BYTES: u64 = 2048 << 20;
 
 #[derive(Debug, PartialEq, Eq)]
 #[repr(u32)]
@@ -720,7 +720,7 @@ impl<M: ClientMemory> Client<M> {
                 alignment: GSP_PAGE,
                 attr: mem_attr::LOCATION_PCI
                     | mem_attr::COHERENCY_CACHED
-                    | mem_attr::PHYSICALITY_CONTIGUOUS,
+                    | mem_attr::PHYSICALITY_NONCONTIGUOUS,
                 ..args
             },
             params,

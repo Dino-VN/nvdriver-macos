@@ -47,6 +47,7 @@ bool nvd_xnu_boot_console_info(void *pci, NvdBootConsole *info);
 
 void *nvd_xnu_bar_map(void *pci, uint8_t bar);
 void *nvd_xnu_bar_map_range(void *pci, uint8_t bar, uint64_t offset, uint64_t length);
+void *nvd_xnu_bar_map_range_uncached(void *pci, uint8_t bar, uint64_t offset, uint64_t length);
 void nvd_xnu_bar_unmap(void *bar);
 bool nvd_xnu_mmio_read32(void *bar, uint64_t offset, uint32_t *value);
 bool nvd_xnu_mmio_write32(void *bar, uint64_t offset, uint32_t value);

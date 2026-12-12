@@ -9,9 +9,9 @@ use nv_core::rmapi::server::{CLIENT_HANDLE_BASE, CLIENT_INDEX_MASK, RESOURCE_HAN
 use nv_core_abi::NvStatus;
 use nv_display::instmem::{Aperture, DmaRange, INSTANCE_BYTES, InstMemIo};
 use nv_display::modeset::{
-    ActiveDisplay, ActiveRaster, BackendError, BootWindowLayout, Channel, DisplayBackend, DisplayError,
-    DisplayMemory, DmaChannel, MemoryUse, RmSession, ScanoutLayout, Stage2, SubmitError, VBLANK_LAST_DATA,
-    VBLANK_STATUS_W1C,
+    ActiveDisplay, ActiveRaster, BackendError, BootWindowLayout, Channel, DisplayBackend,
+    DisplayError, DisplayMemory, DmaChannel, MemoryUse, RmSession, ScanoutLayout, Stage2,
+    SubmitError, VBLANK_LAST_DATA, VBLANK_STATUS_W1C,
 };
 use nv_display::pushbuf::{CoreRoute, PixelFormat, RING_JUMP_TO_START, RING_PUT_LIMIT};
 
@@ -420,7 +420,10 @@ impl<M: DisplayBuffer> DisplaySession<M> {
         self.bar1_phys != 0
             && range.aperture == Aperture::Vram
             && range.bytes != 0
-            && range.base.checked_add(range.bytes).is_some_and(|end| end <= self.bar1_mapped)
+            && range
+                .base
+                .checked_add(range.bytes)
+                .is_some_and(|end| end <= self.bar1_mapped)
     }
 
     pub fn info(&self) -> Option<DisplayInfo> {
@@ -709,7 +712,10 @@ impl<I: BootIo, B: DisplayDma> Backend<'_, I, B> {
     ) -> Result<T, NvStatus> {
         let aligned = addr & !0xffff;
         let offset = addr - aligned;
-        if offset.checked_add(bytes).is_none_or(|end| end > PRAMIN_BYTES) {
+        if offset
+            .checked_add(bytes)
+            .is_none_or(|end| end > PRAMIN_BYTES)
+        {
             return Err(NvStatus::INVALID_ARGUMENT);
         }
         let target = (aligned >> 16) as u32;
@@ -809,7 +815,10 @@ impl<I: BootIo, B: DisplayDma> Backend<'_, I, B> {
         let bar0 = self.gsp.bar0();
         // ADDR starts at bit 4 with VRAM aperture (bit 1) clear.
         bar0.write32(VF_MMU_INVALIDATE_PDB, ((root >> 12) as u32) << 4)?;
-        bar0.write32(VF_MMU_INVALIDATE_UPPER_PDB, ((root >> 40) as u32) & 0xf_ffff)?;
+        bar0.write32(
+            VF_MMU_INVALIDATE_UPPER_PDB,
+            ((root >> 40) as u32) & 0xf_ffff,
+        )?;
         bar0.write32(VF_MMU_INVALIDATE, VF_MMU_INVALIDATE_TURING_BAR1)?;
         self.wait_mmu_invalidate()
     }
@@ -850,7 +859,10 @@ impl<I: BootIo, B: DisplayDma> Backend<'_, I, B> {
         entry: u64,
     ) -> Result<(u32, u32), NvStatus> {
         self.wait_bar1_bind()?;
-        self.gsp.bar0().io.map_bar1_range(probe_va, MMU_PAGE_BYTES)?;
+        self.gsp
+            .bar0()
+            .io
+            .map_bar1_range_uncached(probe_va, MMU_PAGE_BYTES)?;
         let result = (|| {
             for attempt in 1..=BAR1_PROBE_ATTEMPTS {
                 let mut reverse = false;
@@ -891,7 +903,10 @@ impl<I: BootIo, B: DisplayDma> Backend<'_, I, B> {
                     }
                     // Neither retries nor cleanup may write through an unverified BAR1.
                     reverse = true;
-                    self.gsp.bar0().io.bar1_write32(4, BAR1_CHECK_BAR1_TO_PRAMIN)?;
+                    self.gsp
+                        .bar0()
+                        .io
+                        .bar1_write32(4, BAR1_CHECK_BAR1_TO_PRAMIN)?;
                     self.gsp.dma_backend().fence();
                     // Drain write-combining stores before checking through PRAMIN.
                     let _ = self.gsp.bar0().io.bar1_read32(4)?;
@@ -976,16 +991,23 @@ impl<I: BootIo, B: DisplayDma> Backend<'_, I, B> {
         // Choose scratch before installing the root. Keep the whole page
         // outside the live console, page tables and display instance.
         let console_end = match self.gsp.bar0().io.boot_console_info() {
-            Some(info) => info.bar1_offset
+            Some(info) => info
+                .bar1_offset
                 .checked_add(u64::from(info.row_bytes) * u64::from(info.height))
                 .ok_or(NvStatus::INVALID_DATA)?,
             None => 0,
         };
-        let probe_va = self.gsp.static_info.heap_base.max(console_end)
+        let probe_va = self
+            .gsp
+            .static_info
+            .heap_base
+            .max(console_end)
             .checked_next_multiple_of(MMU_PAGE_BYTES)
             .and_then(|base| base.checked_add(MMU_PAGE_BYTES))
             .ok_or(NvStatus::INVALID_DATA)?;
-        let probe_end = probe_va.checked_add(MMU_PAGE_BYTES).ok_or(NvStatus::INVALID_DATA)?;
+        let probe_end = probe_va
+            .checked_add(MMU_PAGE_BYTES)
+            .ok_or(NvStatus::INVALID_DATA)?;
         let pt_base = self.reserve_vram(pt_bytes, MMU_PAGE_BYTES)?;
         if probe_end > len.min(pt_base) || (probe_va <= root && root < probe_end) {
             self.display.vram_top = prev_vram_top;
@@ -1150,18 +1172,22 @@ impl<I: BootIo, B: DisplayDma> Backend<'_, I, B> {
         let previous = read_control(bar0, BAR0_WINDOW)?;
         let result = (|| -> Result<(), NvStatus> {
             let mut window_base = u64::MAX;
-            let select = |bar0: &mut Tu106<I>, window_base: &mut u64, addr: u64| -> Result<(), NvStatus> {
-                if *window_base == u64::MAX || addr < *window_base || addr >= *window_base + PRAMIN_BYTES {
-                    let aligned = addr & !0xffff;
-                    let target = (aligned >> 16) as u32;
-                    bar0.write32(BAR0_WINDOW, target)?;
-                    if read_control(bar0, BAR0_WINDOW)? != target {
-                        return Err(NvStatus::INVALID_STATE);
+            let select =
+                |bar0: &mut Tu106<I>, window_base: &mut u64, addr: u64| -> Result<(), NvStatus> {
+                    if *window_base == u64::MAX
+                        || addr < *window_base
+                        || addr >= *window_base + PRAMIN_BYTES
+                    {
+                        let aligned = addr & !0xffff;
+                        let target = (aligned >> 16) as u32;
+                        bar0.write32(BAR0_WINDOW, target)?;
+                        if read_control(bar0, BAR0_WINDOW)? != target {
+                            return Err(NvStatus::INVALID_STATE);
+                        }
+                        *window_base = aligned;
                     }
-                    *window_base = aligned;
-                }
-                Ok(())
-            };
+                    Ok(())
+                };
             for y in 0..height {
                 let row_addr = vram_base + u64::from(pitch_bytes) * u64::from(y);
                 let mut written = 0usize;
@@ -1178,7 +1204,10 @@ impl<I: BootIo, B: DisplayDma> Backend<'_, I, B> {
                         .iter()
                         .enumerate()
                     {
-                        bar0.write32(PRAMIN + offset + index as u32 * 4, u32::from_le_bytes(*word))?;
+                        bar0.write32(
+                            PRAMIN + offset + index as u32 * 4,
+                            u32::from_le_bytes(*word),
+                        )?;
                     }
                     written += chunk;
                 }
@@ -1286,15 +1315,11 @@ impl<I: BootIo, B: DisplayDma> Backend<'_, I, B> {
                 let timing_status = VBLANK_STATUS_W1C + 4 * u32::from(channel.head);
                 // Clear stale LAST_DATA after UPDATE retires. A fresh scan
                 // boundary confirms release of the previous scanout buffer.
-                self.gsp
-                    .bar0()
-                    .write32(timing_status, VBLANK_LAST_DATA)?;
+                self.gsp.bar0().write32(timing_status, VBLANK_LAST_DATA)?;
                 self.gsp.poll_display(DISPLAY_TIMEOUT_MS, |bar0| {
                     Ok(read_control(bar0, timing_status)? & VBLANK_LAST_DATA != 0)
                 })?;
-                self.gsp
-                    .bar0()
-                    .write32(timing_status, VBLANK_LAST_DATA)?;
+                self.gsp.bar0().write32(timing_status, VBLANK_LAST_DATA)?;
             }
             Ok(())
         });
@@ -1572,9 +1597,12 @@ impl<I: BootIo, B: DisplayDma> DisplayBackend for Backend<'_, I, B> {
         };
         let bar0 = self.gsp.bar0();
         let raster = read_control(bar0, active);
-        let register_size = raster.ok().map(unpack_raster_active).filter(|&(width, height)| {
-            (1..=0x7fff).contains(&width) && (1..=0x7fff).contains(&height)
-        });
+        let register_size = raster
+            .ok()
+            .map(unpack_raster_active)
+            .filter(|&(width, height)| {
+                (1..=0x7fff).contains(&width) && (1..=0x7fff).contains(&height)
+            });
         let size = register_size.or_else(|| {
             bar0.preserve_gop
                 .then(|| bar0.io.boot_console_size())
@@ -1672,7 +1700,11 @@ impl<I: BootIo, B: DisplayDma> DisplayBackend for Backend<'_, I, B> {
         }))
     }
 
-    fn confirm_boot_window(&mut self, channel: Channel, context_dma: u32) -> Result<(), SubmitError> {
+    fn confirm_boot_window(
+        &mut self,
+        channel: Channel,
+        context_dma: u32,
+    ) -> Result<(), SubmitError> {
         // R580 clc57e.h: SET_CONTEXT_DMA_ISO(0) names the scanout surface.
         let context = channel.bar0_offset() + WINDOW_ARMED_OFFSET + 0x240;
         let armed = read_control(self.gsp.bar0(), context);

@@ -61,6 +61,9 @@ pub(crate) trait PciIo {
         let _ = (offset, bytes);
         self.map_bar1()
     }
+    fn map_bar1_range_uncached(&mut self, offset: u64, bytes: u64) -> Result<(), NvStatus> {
+        self.map_bar1_range(offset, bytes)
+    }
     fn unmap_bar1(&mut self);
     fn bar1_read32(&mut self, offset: u64) -> Result<u32, NvStatus>;
     fn bar1_write32(&mut self, offset: u64, value: u32) -> Result<(), NvStatus>;
@@ -210,6 +213,11 @@ impl PciIo for crate::ffi::XnuIo {
 
     fn map_bar1_range(&mut self, offset: u64, bytes: u64) -> Result<(), NvStatus> {
         self.bar1 = Some(self.device.map_bar_range(1, offset, bytes)?);
+        Ok(())
+    }
+
+    fn map_bar1_range_uncached(&mut self, offset: u64, bytes: u64) -> Result<(), NvStatus> {
+        self.bar1 = Some(self.device.map_bar_range_uncached(1, offset, bytes)?);
         Ok(())
     }
 

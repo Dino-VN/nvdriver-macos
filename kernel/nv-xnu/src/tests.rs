@@ -1722,7 +1722,10 @@ fn stage2_bar1_identity_failure_restores_root_and_stops_before_display_publicati
     for got in ["0xbad0acd7", "0xbad0ac2c", "0xbad0ac36"] {
         assert!(text.contains(&alloc::format!("got={got} reverse skipped")));
     }
-    assert_eq!(text.matches("BAR1 bind first=Some(0) last=Some(0)").count(), 3);
+    assert_eq!(
+        text.matches("BAR1 bind first=Some(0) last=Some(0)").count(),
+        3
+    );
     assert!(text.contains("bind=Ok(0) block=Ok(0) fault=Ok(0) info=Ok(0) addr=Ok(0)/Ok(0)"));
     assert!(!text.contains("Stage 2 live desktop scanout"));
     assert!(!text.contains("before PUT"));

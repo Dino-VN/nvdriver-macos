@@ -312,7 +312,8 @@ void *nvd_xnu_bar_map(void *pci, uint8_t bar) {
     return nullptr;
 }
 
-void *nvd_xnu_bar_map_range(void *pci, uint8_t bar, uint64_t offset, uint64_t length) {
+static void *mapBarRange(void *pci, uint8_t bar, uint64_t offset, uint64_t length,
+                         IOOptionBits options) {
     if (bar > 1 || length == 0) {
         return nullptr;
     }
@@ -324,7 +325,16 @@ void *nvd_xnu_bar_map_range(void *pci, uint8_t bar, uint64_t offset, uint64_t le
     if (!subrange) {
         return nullptr;
     }
-    return subrange->map(bar == 1 ? kIOMapWriteCombineCache : kIOMapInhibitCache);
+    return subrange->map(options);
+}
+
+void *nvd_xnu_bar_map_range(void *pci, uint8_t bar, uint64_t offset, uint64_t length) {
+    return mapBarRange(pci, bar, offset, length,
+                       bar == 1 ? kIOMapWriteCombineCache : kIOMapInhibitCache);
+}
+
+void *nvd_xnu_bar_map_range_uncached(void *pci, uint8_t bar, uint64_t offset, uint64_t length) {
+    return mapBarRange(pci, bar, offset, length, kIOMapInhibitCache);
 }
 
 void nvd_xnu_bar_unmap(void *bar) {

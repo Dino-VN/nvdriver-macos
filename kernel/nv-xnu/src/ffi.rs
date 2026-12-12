@@ -47,6 +47,12 @@ unsafe extern "C" {
     fn nvd_xnu_boot_console_info(pci: *mut c_void, info: *mut BootConsole) -> bool;
     fn nvd_xnu_bar_map(pci: *mut c_void, bar: u8) -> *mut c_void;
     fn nvd_xnu_bar_map_range(pci: *mut c_void, bar: u8, offset: u64, length: u64) -> *mut c_void;
+    fn nvd_xnu_bar_map_range_uncached(
+        pci: *mut c_void,
+        bar: u8,
+        offset: u64,
+        length: u64,
+    ) -> *mut c_void;
     fn nvd_xnu_bar_unmap(bar: *mut c_void);
     fn nvd_xnu_mmio_read32(bar: *mut c_void, offset: u64, value: *mut u32) -> bool;
     fn nvd_xnu_mmio_write32(bar: *mut c_void, offset: u64, value: u32) -> bool;
@@ -171,6 +177,14 @@ impl Device {
     pub fn map_bar_range(self, bar: u8, offset: u64, bytes: u64) -> Result<Bar, NvStatus> {
         // SAFETY: The provider is live and the range is validated by the C adapter.
         let map = unsafe { nvd_xnu_bar_map_range(self.0.as_ptr(), bar, offset, bytes) };
+        NonNull::new(map)
+            .map(Bar)
+            .ok_or(NvStatus::INSUFFICIENT_RESOURCES)
+    }
+
+    pub fn map_bar_range_uncached(self, bar: u8, offset: u64, bytes: u64) -> Result<Bar, NvStatus> {
+        // SAFETY: The provider is live and the range is validated by the C adapter.
+        let map = unsafe { nvd_xnu_bar_map_range_uncached(self.0.as_ptr(), bar, offset, bytes) };
         NonNull::new(map)
             .map(Bar)
             .ok_or(NvStatus::INSUFFICIENT_RESOURCES)

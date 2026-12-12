@@ -19,6 +19,7 @@ use crate::fw::workspace;
 use crate::gsp_boot::{BootIo, Session};
 use crate::hal_dma::{BootDma, ScatterMemory};
 use crate::hal_mmio::read_control;
+use crate::hal_pci::{PCI_COMMAND, PCI_MEMORY};
 use crate::hal_time::Clock;
 use crate::tu106::Tu106;
 
@@ -49,6 +50,8 @@ const VF_BAR1_BIND_BUSY: u32 = 0x3; // BAR1_PENDING | BAR1_OUTSTANDING
 const VF_BAR1_BLOCK: u32 = 0xb8_0f40;
 const VF_MMU_FAULT_ADDR_LO: u32 = 0xb8_3080;
 const VF_MMU_FAULT_ADDR_HI: u32 = 0xb8_3084;
+const VF_MMU_FAULT_INST_LO: u32 = 0xb8_3088;
+const VF_MMU_FAULT_INST_HI: u32 = 0xb8_308c;
 const VF_MMU_FAULT_INFO: u32 = 0xb8_3090;
 const VF_MMU_FAULT_STATUS: u32 = 0xb8_3094;
 const BAR1_TLB_TIMEOUT_MS: u32 = 200;
@@ -834,7 +837,7 @@ impl<I: BootIo, B: DisplayDma> Backend<'_, I, B> {
 
     // R580 kern_bus_tu102.c:kbusBar1InstBlkBind_TU102 polls the VF alias.
     // GSP owns the instance block. Neither FB_FLUSH nor TLB invalidation
-    // establishes that a pending bind has reached FB. Never rebind it here.
+    // establishes that a pending bind has reached FB.
     fn wait_bar1_bind(&mut self) -> Result<(), NvStatus> {
         let mut first = None;
         let mut last = None;
@@ -850,14 +853,103 @@ impl<I: BootIo, B: DisplayDma> Backend<'_, I, B> {
         result
     }
 
+    fn check_bar1_pci(&mut self) -> Result<(), NvStatus> {
+        // PCI Type 0 header, BAR1 is a 64-bit memory BAR on TU106.
+        let io = &mut self.gsp.bar0().io;
+        let command = io.config_read16(PCI_COMMAND);
+        let lo = io.config_read32(0x14);
+        let hi = io.config_read32(0x18);
+        let base = (u64::from(hi) << 32) | u64::from(lo & !0xf);
+        let mapped = self.display.bar1_phys;
+        self.display.buffer_diagnostic(format_args!(
+            "Stage 2 BAR1 PCI command={command:#x} lo={lo:#x} hi={hi:#x} mapped={mapped:#x}"
+        ));
+        if command == u16::MAX || lo == u32::MAX || hi == u32::MAX {
+            return Err(NvStatus::GPU_IS_LOST);
+        }
+        if command & PCI_MEMORY == 0 || lo & 7 != 4 || base == 0 || base != mapped {
+            return Err(NvStatus::INVALID_STATE);
+        }
+        Ok(())
+    }
+
+    // R580 kern_gmmu_gv100.c:kgmmuServicePriFaults_GV100 rebinds BAR1
+    // for a BAR1 engine fault. Our trigger is the measured TU106 failed
+    // marker, never stale FAULT_INFO. Do not acknowledge GSP-owned faults.
+    fn rebind_bar1(&mut self, block: u32, root: u64, pd1: u64, va: u64) -> Result<(), NvStatus> {
+        self.check_bar1_pci()?;
+        // tu102/dev_vm.h: virtual mode, VID_MEM target, 28-bit page number.
+        crate::hal_mmio::control_word(block)?;
+        let instance = u64::from(block & 0x0fff_ffff) << 12;
+        if block & 0xf000_0000 != 0x8000_0000
+            || instance == 0
+            || instance + MMU_PAGE_BYTES > self.gsp.static_info.fb_length
+        {
+            return Err(NvStatus::INVALID_STATE);
+        }
+        // reference/nvdriver/src/nvidia/src/mmu/{bar1_setup,ramin}.rs:
+        // base PDB at +0x200 (target VID, version 2), VA limit at +0x208.
+        let pdb = self.pramin_read64(instance + 0x200)?;
+        let limit = self.pramin_read64(instance + 0x208)?;
+        self.display.buffer_diagnostic(format_args!(
+            "Stage 2 BAR1 instance={instance:#x} pdb={pdb:#x} root={root:#x} limit={limit:#x}"
+        ));
+        if pdb & !0xfff != root || pdb & 0x403 != 0x400 || (limit | 0xfff) < va + 7 {
+            return Err(NvStatus::INVALID_STATE);
+        }
+
+        // Compare each level at its allocated address. Never follow a
+        // device-supplied pointer through an unverified directory.
+        let pd2 = pd1 + MMU_PAGE_BYTES;
+        let pd0 = pd1 + (2 + (va >> 29)) * MMU_PAGE_BYTES;
+        let path = [
+            self.pramin_read64(root)?,
+            self.pramin_read64(pd2)?,
+            self.pramin_read64(pd1 + (va >> 29) * 8)?,
+            self.pramin_read64(pd0 + ((va >> 21) & 0xff) * 16)?,
+        ];
+        let expected = [
+            pde_vid(pd2),
+            pde_vid(pd1),
+            pde_vid(pd0),
+            pte_vram_2m(va & !(BAR1_LARGE_PAGE_BYTES - 1)),
+        ];
+        self.display.buffer_diagnostic(format_args!(
+            "Stage 2 BAR1 walk va={va:#x} pd3..pd0={path:x?} expected={expected:x?}"
+        ));
+        if path != expected {
+            return Err(NvStatus::INVALID_STATE);
+        }
+
+        // R580 kern_bus_tu102.c:kbusBar1InstBlkBind_TU102. Reissue
+        // only the unchanged GSP binding, flush CPU writes and wait for
+        // both pending and outstanding to drain before any BAR1 access.
+        let bar0 = self.gsp.bar0();
+        if read_control(bar0, VF_BIND_STATUS)? & VF_BAR1_BIND_BUSY != 0
+            || read_control(bar0, VF_BAR1_BLOCK)? != block
+            || read_control(bar0, VF_MMU_FAULT_STATUS)? != 0
+        {
+            return Err(NvStatus::INVALID_STATE);
+        }
+        bar0.write32(VF_BAR1_BLOCK, block)?;
+        self.gsp.dma_backend().fence();
+        self.wait_bar1_bind()?;
+        if read_control(self.gsp.bar0(), VF_BAR1_BLOCK)? != block {
+            return Err(NvStatus::INVALID_STATE);
+        }
+        Ok(())
+    }
+
     /// reference/nvdriver/src/nvidia/kernel/ga10x_mem.rs:bar1_check.
     fn bar1_check(
         &mut self,
         mapped_len: u64,
         probe_va: u64,
         root: u64,
-        entry: u64,
+        pd1: u64,
     ) -> Result<(u32, u32), NvStatus> {
+        let entry = pde_vid(pd1 + MMU_PAGE_BYTES);
+        self.check_bar1_pci()?;
         self.wait_bar1_bind()?;
         self.gsp
             .bar0()
@@ -866,6 +958,7 @@ impl<I: BootIo, B: DisplayDma> Backend<'_, I, B> {
         let result = (|| {
             for attempt in 1..=BAR1_PROBE_ATTEMPTS {
                 let mut reverse = false;
+                let mut recover = None;
                 let probe = (|| {
                     self.pramin_write32(probe_va, BAR1_CHECK_PRAMIN_TO_BAR1)?;
                     self.flush()?;
@@ -885,12 +978,14 @@ impl<I: BootIo, B: DisplayDma> Backend<'_, I, B> {
                         let info = bar0.read32(VF_MMU_FAULT_INFO);
                         let lo = bar0.read32(VF_MMU_FAULT_ADDR_LO);
                         let hi = bar0.read32(VF_MMU_FAULT_ADDR_HI);
+                        let inst_lo = bar0.read32(VF_MMU_FAULT_INST_LO);
+                        let inst_hi = bar0.read32(VF_MMU_FAULT_INST_HI);
                         let bind = bar0.read32(VF_BIND_STATUS);
                         let block = bar0.read32(VF_BAR1_BLOCK);
                         let current = self.pramin_read64(root);
                         let invalidate = self.gsp.bar0().read32(VF_MMU_INVALIDATE);
                         self.display.buffer_diagnostic(format_args!(
-                            "Stage 2 BAR1 forward probe attempt={attempt} va={probe_va:#x} len={mapped_len:#x} got={got:#x} reverse skipped root_entry={current:x?} invalidate={invalidate:x?} bind={bind:x?} block={block:x?} fault={fault:x?} info={info:x?} addr={hi:x?}/{lo:x?}"
+                            "Stage 2 BAR1 forward probe attempt={attempt} va={probe_va:#x} len={mapped_len:#x} got={got:#x} reverse skipped root_entry={current:x?} invalidate={invalidate:x?} bind={bind:x?} block={block:x?} fault={fault:x?} info={info:x?} addr={hi:x?}/{lo:x?} fault_inst={inst_hi:x?}/{inst_lo:x?} marker={marker:#x}"
                         ));
                         if got == u32::MAX {
                             return Err(NvStatus::GPU_IS_LOST);
@@ -899,6 +994,11 @@ impl<I: BootIo, B: DisplayDma> Backend<'_, I, B> {
                             return Err(NvStatus::INVALID_STATE);
                         }
                         crate::hal_mmio::control_word(invalidate?)?;
+                        // Once only, for the captured TU106 signature. No
+                        // BAR1 stores until a subsequent forward read matches.
+                        if attempt == 1 && got & 0xffff_ff00 == 0xbad0_ac00 && fault? == 0 {
+                            recover = Some(block?);
+                        }
                         return Ok(None);
                     }
                     // Neither retries nor cleanup may write through an unverified BAR1.
@@ -908,7 +1008,7 @@ impl<I: BootIo, B: DisplayDma> Backend<'_, I, B> {
                         .io
                         .bar1_write32(4, BAR1_CHECK_BAR1_TO_PRAMIN)?;
                     self.gsp.dma_backend().fence();
-                    // Drain write-combining stores before checking through PRAMIN.
+                    // Drain posted stores before checking through PRAMIN.
                     let _ = self.gsp.bar0().io.bar1_read32(4)?;
                     self.flush()?;
                     let back = self.pramin_read32(probe_va + 4)?;
@@ -931,6 +1031,13 @@ impl<I: BootIo, B: DisplayDma> Backend<'_, I, B> {
                 cleanup?;
                 if let Some(pair) = sample {
                     return Ok(pair);
+                }
+                if let Some(block) = recover {
+                    let result = self.rebind_bar1(block, root, pd1, probe_va);
+                    self.display.buffer_diagnostic(format_args!(
+                        "Stage 2 BAR1 rebind block={block:#x} result={result:x?}"
+                    ));
+                    result?;
                 }
                 if attempt < BAR1_PROBE_ATTEMPTS {
                     self.tlb_invalidate_turing_bar1(root)?;
@@ -1049,7 +1156,7 @@ impl<I: BootIo, B: DisplayDma> Backend<'_, I, B> {
         let entry = pde_vid(pd1 + (upper_pages - 1) * MMU_PAGE_BYTES);
         match self
             .update_bar1_root(root, entry)
-            .and_then(|()| self.bar1_check(len, probe_va, root, entry))
+            .and_then(|()| self.bar1_check(len, probe_va, root, pd1))
         {
             Ok((got, back)) => {
                 self.display.bar1_mapped = len;

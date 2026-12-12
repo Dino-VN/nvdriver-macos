@@ -153,6 +153,13 @@ bool nvd_pushbuf_emit_invalidate_shader_caches(nvd_pushbuf_t *pb,
 /* Emit NVC5C0_WAIT_FOR_IDLE on compute subchannel. */
 bool nvd_pushbuf_emit_compute_wfi(nvd_pushbuf_t *pb);
 
+typedef struct nvd_sample_pools {
+    uint64_t tic, tsc;
+    uint32_t tic_max, tsc_max;
+} nvd_sample_pools_t;
+
+bool nvd_pushbuf_emit_compute_pools(nvd_pushbuf_t *pb, const nvd_sample_pools_t *pools);
+
 /* Emit Turing compute dispatch: optional cache invalidation, SEND_PCAS_A (qmd_va >> 8),
  * and SEND_SIGNALING_PCAS_B (INVALIDATE_TRUE | SCHEDULE_TRUE).
  * Note: Turing (NVC5C0) uses SEND_SIGNALING_PCAS_B (0x02BC); Ampere+ (NVC6C0) added
@@ -191,15 +198,15 @@ bool nvd_pushbuf_emit_3d_clear(nvd_pushbuf_t *pb, uint64_t color_gpu_va,
 /* Optional checkpoint VA uses host WFI releases: 10=target/clear complete,
  * 50=shader/raster state complete, 60=draw complete. Zero disables checkpoints. */
 struct nvd_sampler_desc;
-struct nvd_scissor_rect;
-struct nvd_viewport;
+struct nvd_render_state;
+bool nvd_pushbuf_emit_3d_barrier(nvd_pushbuf_t *pb);
 bool nvd_encode_sampler(const struct nvd_sampler_desc *sampler, uint32_t words[8]);
 bool nvd_pushbuf_emit_3d_draw(nvd_pushbuf_t *pb, uint64_t va, uint32_t width, uint32_t height,
     uint32_t pitch, bool bgra, uint64_t vertex_header, uint64_t fragment_header,
     uint32_t vertex_gprs, uint32_t fragment_gprs, uint64_t vertex_cb0, uint64_t fragment_cb0,
     uint32_t first_vertex, uint32_t vertex_count, bool triangle_strip, bool premultiplied_alpha, uint64_t checkpoint_va,
-    uint64_t texture_pool, uint64_t sampler_pool, uint32_t descriptor_max_index,
-    const struct nvd_scissor_rect *scissor, const struct nvd_viewport *viewport);
+    const nvd_sample_pools_t *pools,
+    const struct nvd_render_state *state);
 
 #ifdef __cplusplus
 }

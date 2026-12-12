@@ -126,10 +126,12 @@ NS_ASSUME_NONNULL_BEGIN
 @property (nonatomic, readonly, strong) NVDMTLCommandQueue *nvdQueue;
 - (nullable instancetype)initWithNVDQueue:(NVDMTLCommandQueue *)queue
                        retainedReferences:(BOOL)retainedReferences;
+- (void)rejectEncoding;
 - (void)appendCommand:(const nvd_cmd_t *)cmd;
 - (void)retainResourceIfNeeded:(id)object;
 - (nullable id<MTLBuffer>)copyInlineBytes:(const void *)bytes length:(NSUInteger)length;
-- (BOOL)useIOSurfaceRenderTarget:(NVDMTLTexture *)texture loadAction:(MTLLoadAction)loadAction;
+- (BOOL)useIOSurfaceRenderTarget:(NVDMTLTexture *)texture loadAction:(MTLLoadAction)loadAction
+                    storeAction:(MTLStoreAction)storeAction;
 - (BOOL)useIOSurfaceSampleTexture:(NVDMTLTexture *)texture;
 @end
 
@@ -200,7 +202,7 @@ NS_ASSUME_NONNULL_BEGIN
                                 descriptor:(MTLTextureDescriptor *)descriptor
                                  iosurface:(IOSurfaceRef)surface
                                      plane:(NSUInteger)plane;
-- (BOOL)storeToIOSurface;
+- (void)storeToLockedIOSurface;
 - (BOOL)loadFromIOSurface;
 - (BOOL)prepareLockedIOSurfaceSource;
 @end

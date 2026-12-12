@@ -34,8 +34,8 @@ nvdSamplerAddressMode(MTLSamplerAddressMode mode, nvd_sampler_address_mode_t *ou
 
 - (nullable instancetype)initWithDevice:(NVDMTLDevice *)device descriptor:(MTLSamplerDescriptor *)d
 {
-    if (!device || !d || !d.normalizedCoordinates || d.supportArgumentBuffers ||
-        d.compareFunction != MTLCompareFunctionNever || d.maxAnisotropy != 1 ||
+    if (!device || !d || d.supportArgumentBuffers ||
+        d.compareFunction != MTLCompareFunctionNever || d.maxAnisotropy < 1 || d.maxAnisotropy > 16 ||
         d.lodMinClamp != 0 || isnan(d.lodMaxClamp) || d.lodMaxClamp < 0 ||
         d.minFilter > MTLSamplerMinMagFilterLinear || d.magFilter > MTLSamplerMinMagFilterLinear ||
         d.mipFilter > MTLSamplerMipFilterLinear)
@@ -48,6 +48,8 @@ nvdSamplerAddressMode(MTLSamplerAddressMode mode, nvd_sampler_address_mode_t *ou
     nvd_sampler_desc_t sampler = {
         .min_linear = d.minFilter == MTLSamplerMinMagFilterLinear,
         .mag_linear = d.magFilter == MTLSamplerMinMagFilterLinear,
+        .normalized_coordinates = d.normalizedCoordinates,
+        .max_anisotropy = (uint32_t)d.maxAnisotropy,
     };
     if (!nvdSamplerAddressMode(d.sAddressMode, &sampler.address[0]) ||
         !nvdSamplerAddressMode(d.tAddressMode, &sampler.address[1]) ||
@@ -410,10 +412,13 @@ nvdBytesPerPixel(MTLPixelFormat fmt)
 - (IOSurfaceRef)iosurface { return _surface; }
 - (NSUInteger)iosurfacePlane { return 0; }
 
-- (BOOL)storeToIOSurface
+// The command buffer has locked and checked every output before this copy.
+- (void)storeToLockedIOSurface
 {
-    return _surface && !_linearBuffer.importedSurface && [self transferLinear:MTLRegionMake2D(0, 0, _width, _height)
-        level:0 slice:0 bytes:_linearBuffer.contents pitch:_bufferBytesPerRow upload:YES];
+    uint8_t *dest = IOSurfaceGetBaseAddress(_surface);
+    const uint8_t *src = _linearBuffer.contents;
+    for (NSUInteger y = 0; y < _height; y++)
+        memcpy(dest + y * _surfaceRowPitch, src + y * _bufferBytesPerRow, _width * 4);
 }
 
 - (BOOL)loadFromIOSurface

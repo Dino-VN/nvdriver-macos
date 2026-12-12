@@ -244,7 +244,10 @@ nvd_pushbuf_emit_3d_clear(nvd_pushbuf_t *pb, uint64_t va, uint32_t width,
 bool
 nvd_encode_sampler(const nvd_sampler_desc_t *sampler, uint32_t words[8])
 {
-    // Mesa nvk_sampler.c::nvk_sampler_get_header, normalized coordinates, one LOD.
+    // Mesa nvk_sampler.c::nvk_sampler_get_header. The single-level TIC
+    // stays normalized. cla097tex.h lets each sampler override it independently.
+    if (!sampler || !words || !sampler->max_anisotropy || sampler->max_anisotropy > 16)
+        return false;
     const uint32_t modes[] = {
         [NVD_SAMPLER_CLAMP_TO_EDGE] = NV9097_TEXSAMP0_ADDRESS_U_CLAMP_TO_EDGE,
         [NVD_SAMPLER_REPEAT] = NV9097_TEXSAMP0_ADDRESS_U_WRAP,
@@ -255,39 +258,100 @@ nvd_encode_sampler(const nvd_sampler_desc_t *sampler, uint32_t words[8])
         if ((unsigned)sampler->address[axis] >= sizeof(modes) / sizeof(modes[0]))
             return false;
     }
+    // nvk_sampler.c::vk_to_9097_max_anisotropy and vk_to_9097_trilin_opt.
+    // cl9097tex.h enumerates 1,2,4,6,8,10,12,16. Round down between steps.
+    const uint32_t ratio = sampler->max_anisotropy;
+    const uint32_t aniso = ratio == 16 ? NV9097_TEXSAMP0_MAX_ANISOTROPY_ANISO_16_TO_1 :
+        ratio >= 12 ? NV9097_TEXSAMP0_MAX_ANISOTROPY_ANISO_12_TO_1 : ratio / 2;
+    const uint32_t trilinear = ratio >= 12 ? 0 : ratio >= 4 ? 6 : ratio >= 2 ? 4 : 0;
+    const uint32_t min_filter = !sampler->min_linear ? NV9097_TEXSAMP1_MIN_FILTER_MIN_POINT :
+        ratio > 1 ? NV9097_TEXSAMP1_MIN_FILTER_MIN_ANISO : NV9097_TEXSAMP1_MIN_FILTER_MIN_LINEAR;
     memset(words, 0, 8 * sizeof(*words));
     words[0] = NVVAL(NV9097, TEXSAMP0, ADDRESS_U, modes[sampler->address[0]]) |
         NVVAL(NV9097, TEXSAMP0, ADDRESS_V, modes[sampler->address[1]]) |
         NVVAL(NV9097, TEXSAMP0, ADDRESS_P, modes[sampler->address[2]]) |
         NVVAL(NV9097, TEXSAMP0, S_R_G_B_CONVERSION, 1) |
         NVDEF(NV9097, TEXSAMP0, FONT_FILTER_WIDTH, SIZE_2) |
-        NVDEF(NV9097, TEXSAMP0, FONT_FILTER_HEIGHT, SIZE_2);
-    words[1] = NVVAL(NV9097, TEXSAMP1, MIN_FILTER, sampler->min_linear ?
-                         NV9097_TEXSAMP1_MIN_FILTER_MIN_LINEAR : NV9097_TEXSAMP1_MIN_FILTER_MIN_POINT) |
+        NVDEF(NV9097, TEXSAMP0, FONT_FILTER_HEIGHT, SIZE_2) |
+        NVVAL(NV9097, TEXSAMP0, MAX_ANISOTROPY, aniso);
+    words[1] = NVVAL(NV9097, TEXSAMP1, MIN_FILTER, min_filter) |
         NVVAL(NV9097, TEXSAMP1, MAG_FILTER, sampler->mag_linear ?
                   NV9097_TEXSAMP1_MAG_FILTER_MAG_LINEAR : NV9097_TEXSAMP1_MAG_FILTER_MAG_POINT) |
         NVDEF(NV9097, TEXSAMP1, MIP_FILTER, MIP_NONE) |
         NVDEF(NVA097, TEXSAMP1, CUBEMAP_INTERFACE_FILTERING, AUTO_SPAN_SEAM) |
-        NVDEF(NVA097, TEXSAMP1, FLOAT_COORD_NORMALIZATION, USE_HEADER_SETTING) |
+        (sampler->normalized_coordinates ?
+            NVDEF(NVA097, TEXSAMP1, FLOAT_COORD_NORMALIZATION, USE_HEADER_SETTING) :
+            NVDEF(NVA097, TEXSAMP1, FLOAT_COORD_NORMALIZATION, FORCE_UNNORMALIZED_COORDS)) |
+        NVVAL(NV9097, TEXSAMP1, TRILIN_OPT, trilinear) |
         NVDEF(NVB197, TEXSAMP1, REDUCTION_FILTER, RED_NONE);
     return true;
 }
 
 static uint32_t float_bits(float value) { uint32_t bits; memcpy(&bits, &value, 4); return bits; }
 
+// Mesa nvk_cmd_buffer.c flush/invalidate paths. Conservatively synchronize
+// all stages on the graphics subchannel, including render-to-texture reads.
+bool
+nvd_pushbuf_emit_3d_barrier(nvd_pushbuf_t *pb)
+{
+    return nvd_pushbuf_mthd1(pb, 0, NVC597_SET_OBJECT, TURING_A) &&
+        nvd_pushbuf_mthd1(pb, 0, NVC597_WAIT_FOR_IDLE, 0) &&
+        nvd_pushbuf_mthd1(pb, 0, NVC597_INVALIDATE_SHADER_CACHES,
+            NVDEF(NVC597, INVALIDATE_SHADER_CACHES, DATA, TRUE) |
+            NVDEF(NVC597, INVALIDATE_SHADER_CACHES, FLUSH_DATA, TRUE) |
+            NVDEF(NVC597, INVALIDATE_SHADER_CACHES, CONSTANT, TRUE)) &&
+        nvd_pushbuf_mthd1(pb, 0, NVC597_INVALIDATE_TEXTURE_DATA_CACHE,
+            NVC597_INVALIDATE_TEXTURE_DATA_CACHE_LINES_ALL);
+}
+
+static bool
+emit_viewport(nvd_pushbuf_t *pb, unsigned i, const nvd_viewport_t *vp)
+{
+    // Mesa src/nouveau/vulkan/nvk_cmd_draw.c:2588-2657, zero-to-one Z.
+    // Metal maps NDC +Y to the top edge of the viewport.
+    float half_w = vp->width * 0.5f, half_h = vp->height * 0.5f;
+    uint32_t viewport[6] = {float_bits(half_w), float_bits(-half_h),
+        float_bits(vp->zfar - vp->znear), float_bits(vp->x + half_w),
+        float_bits(vp->y + half_h), float_bits(vp->znear)};
+    if (!nvd_pushbuf_inc(pb, 0, NVC597_SET_VIEWPORT_SCALE_X(i), viewport, 6)) return false;
+    if (!nvd_pushbuf_mthd1(pb, 0, NVC597_SET_VIEWPORT_COORDINATE_SWIZZLE(i),
+        NVDEF(NVC597, SET_VIEWPORT_COORDINATE_SWIZZLE, X, POS_X) |
+        NVDEF(NVC597, SET_VIEWPORT_COORDINATE_SWIZZLE, Y, POS_Y) |
+        NVDEF(NVC597, SET_VIEWPORT_COORDINATE_SWIZZLE, Z, POS_Z) |
+        NVDEF(NVC597, SET_VIEWPORT_COORDINATE_SWIZZLE, W, POS_W))) return false;
+    float x0 = fminf(65535, fmaxf(0, vp->x));
+    float y0 = fminf(65535, fmaxf(0, vp->y));
+    float x1 = fminf(65535, fmaxf(0, vp->x + vp->width));
+    float y1 = fminf(65535, fmaxf(0, vp->y + vp->height));
+    uint32_t clip[4] = {
+        NVVAL(NVC597, SET_VIEWPORT_CLIP_HORIZONTAL, X0, (uint32_t)x0) |
+            NVVAL(NVC597, SET_VIEWPORT_CLIP_HORIZONTAL, WIDTH, (uint32_t)(x1 - x0)),
+        NVVAL(NVC597, SET_VIEWPORT_CLIP_VERTICAL, Y0, (uint32_t)y0) |
+            NVVAL(NVC597, SET_VIEWPORT_CLIP_VERTICAL, HEIGHT, (uint32_t)(y1 - y0)),
+        float_bits(fminf(vp->znear, vp->zfar)), float_bits(fmaxf(vp->znear, vp->zfar))};
+    if (!nvd_pushbuf_inc(pb, 0, NVC597_SET_VIEWPORT_CLIP_HORIZONTAL(i), clip, 4)) return false;
+    return true;
+}
+
 bool
 nvd_pushbuf_emit_3d_draw(nvd_pushbuf_t *pb, uint64_t va, uint32_t width, uint32_t height,
     uint32_t pitch, bool bgra, uint64_t vs, uint64_t fs, uint32_t vs_gprs, uint32_t fs_gprs,
     uint64_t vs_cb, uint64_t fs_cb, uint32_t first, uint32_t count,
     bool triangle_strip, bool premultiplied_alpha, uint64_t checkpoint_va,
-    uint64_t texture_pool, uint64_t sampler_pool, uint32_t descriptor_max_index,
-    const nvd_scissor_rect_t *scissor, const nvd_viewport_t *vp)
+    const nvd_sample_pools_t *pools,
+    const nvd_render_state_t *state)
 {
-    if (!vp || !isfinite(vp->x) || !isfinite(vp->y) ||
-        !isfinite(vp->x + vp->width) || !isfinite(vp->y + vp->height) ||
-        vp->width <= 0 || vp->height <= 0 ||
-        !(vp->znear >= 0 && vp->znear <= 1 && vp->zfar >= 0 && vp->zfar <= 1))
+    if (!state || !state->viewport_count || state->viewport_count > NVD_MAX_VIEWPORTS ||
+        state->scissor_count > NVD_MAX_VIEWPORTS)
         return false;
+    for (unsigned i = 0; i < state->viewport_count; i++) {
+        const nvd_viewport_t *vp = &state->viewports[i];
+        if (!isfinite(vp->x) || !isfinite(vp->y) ||
+            !isfinite(vp->x + vp->width) || !isfinite(vp->y + vp->height) ||
+            vp->width <= 0 || vp->height <= 0 ||
+            !(vp->znear >= 0 && vp->znear <= 1 && vp->zfar >= 0 && vp->zfar <= 1))
+            return false;
+    }
     if (!vs || !fs || (vs & 127) || (fs & 127) || vs >= (1ULL << 40) || fs >= (1ULL << 40) ||
         !vs_cb || !fs_cb || (vs_cb & 255) || (fs_cb & 255) || count < 3 || (!triangle_strip && count % 3) ||
         !vs_gprs || !fs_gprs || vs_gprs > 255 || fs_gprs > 255)
@@ -299,10 +363,10 @@ nvd_pushbuf_emit_3d_draw(nvd_pushbuf_t *pb, uint64_t va, uint32_t width, uint32_
     /* Mesa nvk_cmd_draw.c initial/dynamic state and nvk_shader.c::stage bind.
      * Triangle list/strip per clc597.h, no depth/stencil or multisampling. */
 #define M(method, value) do { if (!nvd_pushbuf_mthd1(pb, 0, (method), (value))) return false; } while (0)
-    if (texture_pool) {
+    if (pools && pools->tic) {
         // Mesa nvk_queue.c binds both descriptor heaps and invalidates the caches.
-        uint32_t tic[3] = {texture_pool >> 32, (uint32_t)texture_pool, descriptor_max_index};
-        uint32_t tsc[3] = {sampler_pool >> 32, (uint32_t)sampler_pool, descriptor_max_index};
+        uint32_t tic[3] = {pools->tic >> 32, (uint32_t)pools->tic, pools->tic_max};
+        uint32_t tsc[3] = {pools->tsc >> 32, (uint32_t)pools->tsc, pools->tsc_max};
         M(NVC597_WAIT_FOR_IDLE, 0);
         M(NVC597_SET_SAMPLER_BINDING, NVC597_SET_SAMPLER_BINDING_V_INDEPENDENTLY);
         if (!nvd_pushbuf_inc(pb, 0, NVC597_SET_TEX_HEADER_POOL_A, tic, 3) ||
@@ -357,9 +421,36 @@ nvd_pushbuf_emit_3d_draw(nvd_pushbuf_t *pb, uint64_t va, uint32_t width, uint32_
     for (unsigned stream = 0; stream < 32; stream++) M(NVC597_SET_VERTEX_STREAM_A_FORMAT(stream), 0);
     M(NVC597_SET_RASTER_ENABLE, 1);
     M(NVC597_SET_MESH_CONTROL, 0);
-    M(NVC597_OGL_SET_CULL, 0);
-    M(NVC597_SET_FRONT_POLYGON_MODE, NVC597_SET_FRONT_POLYGON_MODE_V_FILL);
-    M(NVC597_SET_BACK_POLYGON_MODE, NVC597_SET_BACK_POLYGON_MODE_V_FILL);
+    // Mesa nvk_cmd_draw.c dynamic rasterization, depth/stencil and blend
+    // state. Emit the defaults too, since the channel survives encoder changes.
+    M(NVC597_OGL_SET_FRONT_FACE, state->front_ccw ?
+        NVC597_OGL_SET_FRONT_FACE_V_CCW : NVC597_OGL_SET_FRONT_FACE_V_CW);
+    M(NVC597_OGL_SET_CULL, state->cull_front || state->cull_back);
+    if (state->cull_front || state->cull_back)
+        M(NVC597_OGL_SET_CULL_FACE, state->cull_front ?
+            NVC597_OGL_SET_CULL_FACE_V_FRONT : NVC597_OGL_SET_CULL_FACE_V_BACK);
+    M(NVC597_SET_FRONT_POLYGON_MODE, state->wireframe ?
+        NVC597_SET_FRONT_POLYGON_MODE_V_LINE : NVC597_SET_FRONT_POLYGON_MODE_V_FILL);
+    M(NVC597_SET_BACK_POLYGON_MODE, state->wireframe ?
+        NVC597_SET_BACK_POLYGON_MODE_V_LINE : NVC597_SET_BACK_POLYGON_MODE_V_FILL);
+    if (state->wireframe) {
+        M(NVC597_SET_LINE_WIDTH_FLOAT, float_bits(1));
+        M(NVC597_SET_ALIASED_LINE_WIDTH_FLOAT, float_bits(1));
+    }
+    const bool bias = state->depth_bias != 0 || state->slope_scale != 0;
+    M(NVC597_SET_POLY_OFFSET_LINE, bias);
+    M(NVC597_SET_POLY_OFFSET_FILL, bias);
+    if (bias) {
+        M(NVC597_SET_DEPTH_BIAS_CONTROL, NVDEF(NVC597, SET_DEPTH_BIAS_CONTROL, DEPTH_FORMAT_DEPENDENT, TRUE));
+        M(NVC597_SET_DEPTH_BIAS, float_bits(state->depth_bias));
+        M(NVC597_SET_SLOPE_SCALE_DEPTH_BIAS, float_bits(state->slope_scale));
+        M(NVC597_SET_DEPTH_BIAS_CLAMP, float_bits(state->bias_clamp));
+    }
+    M(NVC597_SET_STENCIL_FUNC_REF, state->stencil_front);
+    M(NVC597_SET_BACK_STENCIL_FUNC_REF, state->stencil_back);
+    uint32_t blend_color[4];
+    memcpy(blend_color, state->blend_color, sizeof(blend_color));
+    if (!nvd_pushbuf_inc(pb, 0, NVC597_SET_BLEND_CONST_RED, blend_color, 4)) return false;
     M(NVC597_SET_DEPTH_TEST, 0); M(NVC597_SET_DEPTH_WRITE, 0);
     M(NVC597_SET_STENCIL_TEST, 0); M(NVC597_SET_ALPHA_TEST, 0); M(NVC597_SET_ZT_SELECT, 0);
     M(NVC597_SET_LOGIC_OP, 0);
@@ -400,36 +491,24 @@ nvd_pushbuf_emit_3d_draw(nvd_pushbuf_t *pb, uint64_t va, uint32_t width, uint32_
     M(NVC597_SET_WINDOW_CLIP_ENABLE, 0);
     M(NVC597_SET_CLIP_ID_TEST, 0);
     M(NVC597_SET_VIEWPORT_PIXEL, 0); M(NVC597_SET_VIEWPORT_SCALE_OFFSET, 1);
-    M(NVC597_SET_VIEWPORT_CLIP_CONTROL,
+    // nvk_cmd_draw.c: clip geometry before bias, or clamp to the viewport Z range.
+    M(NVC597_SET_VIEWPORT_Z_CLIP, NVC597_SET_VIEWPORT_Z_CLIP_RANGE_ZERO_TO_POSITIVE_W);
+    uint32_t clip_mode = state->depth_clamp ?
+        NVDEF(NVC597, SET_VIEWPORT_CLIP_CONTROL, Z_CLIP_RANGE, MIN_Z_MAX_Z) |
+        NVDEF(NVC597, SET_VIEWPORT_CLIP_CONTROL, GEOMETRY_CLIP, FRUSTUM_XY_CLIP) |
+        NVDEF(NVC597, SET_VIEWPORT_CLIP_CONTROL, GEOMETRY_GUARDBAND_Z, SCALE_256) :
         NVDEF(NVC597, SET_VIEWPORT_CLIP_CONTROL, MIN_Z_ZERO_MAX_Z_ONE, TRUE) |
+        NVDEF(NVC597, SET_VIEWPORT_CLIP_CONTROL, GEOMETRY_CLIP, FRUSTUM_XYZ_CLIP) |
+        NVDEF(NVC597, SET_VIEWPORT_CLIP_CONTROL, GEOMETRY_GUARDBAND_Z, SCALE_1);
+    M(NVC597_SET_VIEWPORT_CLIP_CONTROL, clip_mode |
         NVDEF(NVC597, SET_VIEWPORT_CLIP_CONTROL, PIXEL_MIN_Z, CLAMP) |
         NVDEF(NVC597, SET_VIEWPORT_CLIP_CONTROL, PIXEL_MAX_Z, CLAMP));
-    // Mesa src/nouveau/vulkan/nvk_cmd_draw.c:2588-2657, zero-to-one Z.
-    // Metal maps NDC +Y to the top edge of the viewport.
-    float half_w = vp->width * 0.5f, half_h = vp->height * 0.5f;
-    uint32_t viewport[6] = {float_bits(half_w), float_bits(-half_h),
-        float_bits(vp->zfar - vp->znear), float_bits(vp->x + half_w),
-        float_bits(vp->y + half_h), float_bits(vp->znear)};
-    if (!nvd_pushbuf_inc(pb, 0, NVC597_SET_VIEWPORT_SCALE_X(0), viewport, 6)) return false;
-    M(NVC597_SET_VIEWPORT_COORDINATE_SWIZZLE(0),
-        NVDEF(NVC597, SET_VIEWPORT_COORDINATE_SWIZZLE, X, POS_X) |
-        NVDEF(NVC597, SET_VIEWPORT_COORDINATE_SWIZZLE, Y, POS_Y) |
-        NVDEF(NVC597, SET_VIEWPORT_COORDINATE_SWIZZLE, Z, POS_Z) |
-        NVDEF(NVC597, SET_VIEWPORT_COORDINATE_SWIZZLE, W, POS_W));
-    float x0 = fminf(65535, fmaxf(0, vp->x));
-    float y0 = fminf(65535, fmaxf(0, vp->y));
-    float x1 = fminf(65535, fmaxf(0, vp->x + vp->width));
-    float y1 = fminf(65535, fmaxf(0, vp->y + vp->height));
-    uint32_t clip[4] = {
-        NVVAL(NVC597, SET_VIEWPORT_CLIP_HORIZONTAL, X0, (uint32_t)x0) |
-            NVVAL(NVC597, SET_VIEWPORT_CLIP_HORIZONTAL, WIDTH, (uint32_t)(x1 - x0)),
-        NVVAL(NVC597, SET_VIEWPORT_CLIP_VERTICAL, Y0, (uint32_t)y0) |
-            NVVAL(NVC597, SET_VIEWPORT_CLIP_VERTICAL, HEIGHT, (uint32_t)(y1 - y0)),
-        float_bits(fminf(vp->znear, vp->zfar)), float_bits(fmaxf(vp->znear, vp->zfar))};
-    if (!nvd_pushbuf_inc(pb, 0, NVC597_SET_VIEWPORT_CLIP_HORIZONTAL(0), clip, 4)) return false;
-    for (unsigned i = 0; i < 16; i++)
-        M(NVC597_SET_SCISSOR_ENABLE(i), i == 0 && scissor && scissor->enabled);
-    if (scissor && scissor->enabled) {
+    for (unsigned i = 0; i < state->viewport_count; i++)
+        if (!emit_viewport(pb, i, &state->viewports[i])) return false;
+    for (unsigned i = 0; i < NVD_MAX_VIEWPORTS; i++) {
+        const nvd_scissor_rect_t *scissor = &state->scissors[i];
+        M(NVC597_SET_SCISSOR_ENABLE(i), i < state->scissor_count);
+        if (i >= state->scissor_count) continue;
         // Mesa nvk_cmd_draw.c dynamic scissor state and clc597.h bounds fields.
         uint32_t bounds[2] = {
             NVVAL(NVC597, SET_SCISSOR_HORIZONTAL, XMIN, scissor->x) |
@@ -437,7 +516,7 @@ nvd_pushbuf_emit_3d_draw(nvd_pushbuf_t *pb, uint64_t va, uint32_t width, uint32_
             NVVAL(NVC597, SET_SCISSOR_VERTICAL, YMIN, scissor->y) |
                 NVVAL(NVC597, SET_SCISSOR_VERTICAL, YMAX, scissor->y + scissor->height),
         };
-        if (!nvd_pushbuf_inc(pb, 0, NVC597_SET_SCISSOR_HORIZONTAL(0), bounds, 2))
+        if (!nvd_pushbuf_inc(pb, 0, NVC597_SET_SCISSOR_HORIZONTAL(i), bounds, 2))
             return false;
     }
     for (unsigned stage = 0; stage < 6; stage++) {
@@ -624,6 +703,24 @@ bool
 nvd_pushbuf_emit_compute_wfi(nvd_pushbuf_t *pb)
 {
     return nvd_pushbuf_immd(pb, NVD_SUBCH_COMPUTE, NVC5C0_WAIT_FOR_IDLE, 0U);
+}
+
+// Mesa nvk_queue.c binds independent image and sampler heaps on compute.
+// clc5c0.h defines the Turing methods. QMD v2.2 selects independent indices
+// and invalidates texture data (nvd_turing_qmd.c).
+bool
+nvd_pushbuf_emit_compute_pools(nvd_pushbuf_t *pb, const nvd_sample_pools_t *pools)
+{
+    if (!pools || !pools->tic || !pools->tsc) return false;
+    const uint32_t tic[] = {pools->tic >> 32, (uint32_t)pools->tic, pools->tic_max};
+    const uint32_t tsc[] = {pools->tsc >> 32, (uint32_t)pools->tsc, pools->tsc_max};
+    return nvd_pushbuf_emit_compute_wfi(pb) &&
+        nvd_pushbuf_inc(pb, NVD_SUBCH_COMPUTE, NVC5C0_SET_TEX_HEADER_POOL_A, tic, 3) &&
+        nvd_pushbuf_immd(pb, NVD_SUBCH_COMPUTE, NVC5C0_INVALIDATE_TEXTURE_HEADER_CACHE_NO_WFI,
+                        NVC5C0_INVALIDATE_TEXTURE_HEADER_CACHE_NO_WFI_LINES_ALL) &&
+        nvd_pushbuf_inc(pb, NVD_SUBCH_COMPUTE, NVC5C0_SET_TEX_SAMPLER_POOL_A, tsc, 3) &&
+        nvd_pushbuf_immd(pb, NVD_SUBCH_COMPUTE, NVC5C0_INVALIDATE_SAMPLER_CACHE_NO_WFI,
+                        NVC5C0_INVALIDATE_SAMPLER_CACHE_NO_WFI_LINES_ALL);
 }
 
 bool

@@ -60,6 +60,98 @@ static BOOL colorNear(const uint8_t *p, int r, int g, int b)
            abs(p[2] - b) <= 1 && p[3] == 255;
 }
 
+// Exercise the legacy selectors still used by the desktop compositor.
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+static BOOL desktopProfile(id<MTLDevice> device)
+{
+    const MTLGPUFamily families[] = {MTLGPUFamilyCommon1, MTLGPUFamilyCommon2, MTLGPUFamilyCommon3,
+        MTLGPUFamilyMac1, MTLGPUFamilyMac2};
+    const MTLFeatureSet sets[] = {MTLFeatureSet_macOS_GPUFamily1_v1, MTLFeatureSet_macOS_GPUFamily1_v2,
+        MTLFeatureSet_macOS_GPUFamily1_v3, MTLFeatureSet_macOS_GPUFamily1_v4, MTLFeatureSet_macOS_GPUFamily2_v1};
+    for (unsigned i = 0; i < sizeof(families) / sizeof(families[0]); i++)
+        if (![device supportsFamily:families[i]]) return NO;
+    for (unsigned i = 0; i < sizeof(sets) / sizeof(sets[0]); i++)
+        if (![device supportsFeatureSet:sets[i]]) return NO;
+    for (unsigned n = 0; n <= 16; n++)
+        if ([device supportsTextureSampleCount:n] != (n == 1 || n == 2 || n == 4 || n == 8)) return NO;
+    MTLSize limits = device.maxThreadsPerThreadgroup;
+    return ![device supportsFamily:MTLGPUFamilyApple1] && ![device supportsFamily:MTLGPUFamilyMetal3] &&
+        ![device supportsFeatureSet:MTLFeatureSet_macOS_ReadWriteTextureTier2] &&
+        ![device supportsFeatureSet:(MTLFeatureSet)NSUIntegerMax] &&
+        device.readWriteTextureSupport == MTLReadWriteTextureTierNone &&
+        device.argumentBuffersSupport == MTLArgumentBuffersTier1 && !device.rasterOrderGroupsSupported &&
+        !device.depth24Stencil8PixelFormatSupported && !device.supportsBCTextureCompression &&
+        !device.supportsRaytracing && !device.supportsRaytracingFromRender &&
+        device.maxBufferLength >= 256 * 1024 * 1024 && limits.width == 1024 && limits.height == 1024 && limits.depth == 64;
+}
+
+static BOOL encodeDesktopState(id<MTLDevice> device, id<MTLRenderCommandEncoder> encoder,
+                               id<MTLBuffer> positions, id<MTLTexture> texture)
+{
+    MTLSamplerDescriptor *d = [MTLSamplerDescriptor new];
+    d.normalizedCoordinates = NO;
+    d.minFilter = d.magFilter = MTLSamplerMinMagFilterLinear;
+    d.maxAnisotropy = 8;
+    id<MTLSamplerState> pixel = [device newSamplerStateWithDescriptor:d];
+    d.normalizedCoordinates = YES;
+    d.maxAnisotropy = 16;
+    id<MTLSamplerState> normalized = [device newSamplerStateWithDescriptor:d];
+    MTLHeapDescriptor *hd = [MTLHeapDescriptor new];
+    hd.size = 4096;
+    hd.storageMode = MTLStorageModeShared;
+    id<MTLHeap> heap = [device newHeapWithDescriptor:hd];
+    id<MTLDepthStencilState> depth = [device newDepthStencilStateWithDescriptor:[MTLDepthStencilDescriptor new]];
+    if (!pixel || !normalized || !heap || !depth) return NO;
+
+    id<MTLBuffer> __unsafe_unretained buffers[] = {positions, nil};
+    MTLTextureDescriptor *desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+                                                                                 width:2 height:2 mipmapped:NO];
+    desc.usage = MTLTextureUsageShaderRead;
+    id<MTLTexture> second = [device newTextureWithDescriptor:desc];
+    if (!second) return NO;
+    id<MTLTexture> __unsafe_unretained textures[] = {texture, second};
+    id<MTLSamplerState> __unsafe_unretained samplers[] = {pixel, normalized};
+    const NSUInteger offsets[] = {0, 0};
+    NSRange pair = NSMakeRange(0, 2);
+    [encoder setVertexBuffers:buffers offsets:offsets withRange:pair];
+    [encoder setFragmentBuffers:buffers offsets:offsets withRange:NSMakeRange(1, 2)];
+    [encoder setVertexTextures:textures withRange:pair];
+    [encoder setVertexSamplerStates:samplers withRange:pair];
+    [encoder setFragmentTextures:textures withRange:pair];
+    [encoder setFragmentSamplerStates:samplers withRange:pair];
+    [encoder setFragmentSamplerStates:&samplers[1] withRange:NSMakeRange(15, 1)];
+    [encoder setVertexTexture:nil atIndex:0];
+    [encoder setVertexSamplerState:nil atIndex:0];
+    [encoder setDepthStencilState:depth];
+    [encoder setVisibilityResultMode:MTLVisibilityResultModeDisabled offset:0];
+    [encoder setFrontFacingWinding:MTLWindingClockwise];
+    [encoder setCullMode:MTLCullModeNone];
+    [encoder setDepthClipMode:MTLDepthClipModeClip];
+    [encoder setTriangleFillMode:MTLTriangleFillModeFill];
+    [encoder setDepthBias:0 slopeScale:0 clamp:0];
+    [encoder setBlendColorRed:0 green:0 blue:0 alpha:1];
+    [encoder setStencilReferenceValue:0];
+    [encoder setStencilFrontReferenceValue:1 backReferenceValue:2];
+    const MTLViewport vp = {0, 0, Width, Height, 0, 1};
+    const MTLScissorRect rect = {0, 0, Width, Height};
+    [encoder setViewports:&vp count:1];
+    [encoder setScissorRects:&rect count:1];
+
+    id<MTLResource> __unsafe_unretained resources[] = {positions, texture};
+    id<MTLHeap> __unsafe_unretained heaps[] = {heap};
+    [encoder useResource:positions usage:MTLResourceUsageRead];
+    [encoder useResource:texture usage:MTLResourceUsageRead stages:MTLRenderStageFragment];
+    [encoder useResources:resources count:2 usage:MTLResourceUsageRead];
+    [encoder useHeap:heap];
+    [encoder useHeaps:heaps count:1];
+    [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+    [encoder memoryBarrierWithScope:MTLBarrierScopeRenderTargets
+                       afterStages:MTLRenderStageFragment beforeStages:MTLRenderStageFragment];
+    return YES;
+}
+#pragma clang diagnostic pop
+
 static BOOL testSampling(id<MTLDevice> device, NVDTestMode mode, NVDBackendError backendError,
                          NSString **message, NSData **image)
 {
@@ -137,6 +229,10 @@ static BOOL testSampling(id<MTLDevice> device, NVDTestMode mode, NVDBackendError
         return NO;
     }
     [encoder setRenderPipelineState:pipeline];
+    if (mode == NVDTestOffline && !encodeDesktopState(device, encoder, positions, texture)) {
+        *message = @"Offline compositor sampler, heap or depth state creation failed";
+        return NO;
+    }
     [encoder setVertexBuffer:positions offset:0 atIndex:0];
     [encoder setFragmentTexture:texture atIndex:0];
     [encoder setFragmentSamplerState:nearest atIndex:0];
@@ -144,6 +240,19 @@ static BOOL testSampling(id<MTLDevice> device, NVDTestMode mode, NVDBackendError
     [encoder setFragmentSamplerState:linear atIndex:0];
     [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:3 vertexCount:3];
     [encoder endEncoding];
+    id<MTLTexture> secondTarget = nil;
+    if (mode == NVDTestOffline) {
+        secondTarget = [device newTextureWithDescriptor:desc];
+        pass.colorAttachments[0].texture = secondTarget;
+        pass.colorAttachments[0].clearColor = MTLClearColorMake(0, 1, 0, 1);
+        encoder = [command renderCommandEncoderWithDescriptor:pass];
+        if (!encoder) {
+            *message = @"Could not open the second offline render pass";
+            return NO;
+        }
+        [encoder endEncoding];
+        pass.colorAttachments[0].texture = target;
+    }
     [command commit];
     [command waitUntilCompleted];
     if (command.status != MTLCommandBufferStatusCompleted) {
@@ -154,6 +263,13 @@ static BOOL testSampling(id<MTLDevice> device, NVDTestMode mode, NVDBackendError
     }
 
     if (mode == NVDTestOffline) {
+        uint8_t a[4] = {0}, b[4] = {0};
+        [target getBytes:a bytesPerRow:4 fromRegion:MTLRegionMake2D(0,0,1,1) mipmapLevel:0];
+        [secondTarget getBytes:b bytesPerRow:4 fromRegion:MTLRegionMake2D(0,0,1,1) mipmapLevel:0];
+        if (!colorNear(a, 20, 30, 50) || !colorNear(b, 0, 255, 0)) {
+            *message = @"Two offline render passes did not preserve distinct clear colors";
+            return NO;
+        }
         id<MTLCommandBuffer> invalid = [queue commandBuffer];
         id<MTLRenderCommandEncoder> incomplete = [invalid renderCommandEncoderWithDescriptor:pass];
         [incomplete setRenderPipelineState:pipeline];
@@ -167,7 +283,7 @@ static BOOL testSampling(id<MTLDevice> device, NVDTestMode mode, NVDBackendError
             *message = @"Offline encoder accepted a draw with a missing sampler";
             return NO;
         }
-        *message = @"Offline command encoding passed · missing sampler rejected · no GPU execution";
+        *message = @"Two textures and samplers encoded · two render targets verified · missing sampler rejected · no GPU execution";
         return YES;
     }
 
@@ -227,6 +343,11 @@ static NSDictionary *runSuite(NVDTestMode mode, BOOL queueVerify)
         return @{@"device": device.name, @"results": @[nvdRunQueueLifetimeTest(device, backendError)]};
 
     NSMutableArray *results = [NSMutableArray array];
+    if (mode == NVDTestOffline) {
+        BOOL profile = desktopProfile(device);
+        [results addObject:nvdTestResult(@"Desktop profile", profile ? @"Pass" : @"Fail",
+            @"Mac and Common families, legacy feature sets, limits and optional features", nil)];
+    }
     @autoreleasepool {
         NSData *pixels = nil;
         BOOL passed = testSampling(device, mode, backendError, &message, &pixels);

@@ -8,7 +8,13 @@
 #include <string.h>
 #include "nvd_rmapi_backend.h"
 #include "nvd_pushbuf.h"
+#include "nvd_air_compiler.h"
+#include "nouveau/headers/drf.h"
+#include "nouveau/headers/nvidia/classes/cl9097tex.h"
+#include "nouveau/headers/nvidia/classes/cla097tex.h"
 #include "nouveau/headers/nvidia/classes/clc597.h"
+#include "nouveau/headers/nvidia/classes/clc5c0.h"
+#include "nouveau/headers/nvidia/classes/clb197tex.h"
 
 @protocol NVDTriangleDevice <MTLDevice>
 + (instancetype)newOfflineRmapiDevice;
@@ -16,6 +22,63 @@
 - (nvd_backend_t *)backend;
 @end
 #define CHECK(x, ...) do { if (!(x)) { fprintf(stderr, __VA_ARGS__); return 1; } } while(0)
+
+// Inspect the actual pages referenced by a draw and two dispatches. The
+// second dispatch unbinds the middle texture and replaces sampler seven.
+static int checkPools(const nvd_rmapi_submission_record_t *record, nvd_backend_t *backend,
+                      const void *(*map)(const nvd_backend_t *, uint64_t, size_t),
+                      uint64_t first, uint64_t second)
+{
+    unsigned launches = 0, tables = 0;
+    uint64_t addresses[6] = {0};
+    const uint32_t zero[8] = {0};
+    for (size_t i = 0; i < record->pb_dword_count;) {
+        uint32_t header = record->pb_dwords[i++], sub = (header >> 13) & 7;
+        uint32_t method = (header & 0x1fff) * 4;
+        if ((header >> 29) == NVD_PB_OP_IMMD) continue;
+        uint32_t len = (header >> 16) & 0x1fff;
+        CHECK(len && i + len <= record->pb_dword_count, "FAIL: truncated sample packet\n");
+        const uint32_t *w = record->pb_dwords + i;
+        i += len;
+        BOOL compute = sub == NVD_SUBCH_COMPUTE;
+        if (sub && !compute) continue;
+        if (method == (compute ? NVC5C0_SEND_PCAS_A : NVC597_DRAW_VERTEX_ARRAY_BEGIN_END_B)) {
+            CHECK(tables == 2 * (launches + 1) && compute == (launches != 0),
+                "FAIL: launch before binding both tables\n");
+            launches++;
+            continue;
+        }
+        BOOL tic = method == (compute ? NVC5C0_SET_TEX_HEADER_POOL_A : NVC597_SET_TEX_HEADER_POOL_A);
+        if (!tic && method != (compute ? NVC5C0_SET_TEX_SAMPLER_POOL_A : NVC597_SET_TEX_SAMPLER_POOL_A))
+            continue;
+        CHECK(tables < 6 && tables == 2 * launches + !tic && compute == (launches != 0) &&
+              len == 3 && w[2] == NVD_AIR_SAMPLE_POOL_INDEX + 7, "FAIL: sample pool limit/order\n");
+        uint64_t va = ((uint64_t)w[0] << 32) | w[1];
+        for (unsigned j = 0; j < tables; j++)
+            CHECK(va != addresses[j], "FAIL: descriptor pages reused before fence\n");
+        addresses[tables++] = va;
+        const uint32_t *pool = map(backend, va, (w[2] + 1) * 32);
+        CHECK(pool && !memcmp(pool, zero, 32), "FAIL: reserved descriptor\n");
+        for (unsigned slot = 0; slot < 8; slot++) {
+            const uint32_t *entry = pool + 8 * (NVD_AIR_SAMPLE_POOL_INDEX + slot);
+            BOOL middle = tic ? (slot == 1 && launches != 2) : slot == 2;
+            if ((slot || (!tic && !compute)) && slot != 7 && !middle) {
+                CHECK(!memcmp(entry, zero, 32), "FAIL: stale descriptor %u\n", slot);
+            } else if (tic) {
+                uint64_t address = ((uint64_t)NVVAL_MW_GET(entry, NVB197, TEXHEAD_PITCH, ADDRESS_BITS47TO32) << 32) |
+                    ((uint64_t)NVVAL_MW_GET(entry, NVB197, TEXHEAD_PITCH, ADDRESS_BITS31TO5) << 5);
+                CHECK(address == ((slot == 1 || (slot == 7 && launches != 1)) ? second : first),
+                    "FAIL: texture slot %u on launch %u\n", slot, launches);
+            } else {
+                BOOL pixel = !slot || (slot == 7 && launches == 2);
+                CHECK(NVVAL_GET(entry[0], NV9097, TEXSAMP0, MAX_ANISOTROPY) == (pixel ? 4 : 7),
+                    "FAIL: sampler slot %u on launch %u\n", slot, launches);
+            }
+        }
+    }
+    CHECK(launches == 3 && tables == 6, "FAIL: missing sample pools\n");
+    return 0;
+}
 
 int main(int argc, char **argv) {
     if (argc != 3 || (strcmp(argv[1], "--live") && strcmp(argv[1], "--offline"))) return 2;
@@ -310,8 +373,205 @@ int main(int argc, char **argv) {
             CHECK(command.status == MTLCommandBufferStatusCompleted && count && firstCB &&
                 history[count-1].dispatch_count == 1 && history[count-1].dispatches[0].cb0_gpu_va == firstCB,
                 "FAIL: compute CB0 did not wrap after 512 draws\n");
-            free(history);
             puts("PASS: compute reuses CB0 slot zero after 512 draws");
+
+            // Inspect the actual tables referenced by two draws in the same
+            // submission. A sampler override must not change the shared TIC.
+            id<MTLLibrary> sampled = [device newLibraryWithSource:
+                @"#include <metal_stdlib>\nusing namespace metal;\n"
+                 "fragment float4 sample_pixel(texture2d<float> t [[texture(0)]], sampler s [[sampler(0)]]) "
+                 "{ return t.sample(s, float2(0.5f, 0.5f)); }" options:nil error:&error];
+            pipelineDesc.fragmentFunction = [sampled newFunctionWithName:@"sample_pixel"];
+            blend.blendingEnabled = NO;
+            pipeline = [device newRenderPipelineStateWithDescriptor:pipelineDesc error:&error];
+            textureDesc.usage = MTLTextureUsageShaderRead;
+            id<MTLTexture> input = [device newTextureWithDescriptor:textureDesc];
+            MTLSamplerDescriptor *sd = [MTLSamplerDescriptor new];
+            sd.minFilter = sd.magFilter = MTLSamplerMinMagFilterLinear;
+            sd.normalizedCoordinates = NO;
+            sd.maxAnisotropy = 8;
+            id<MTLSamplerState> pixel = [device newSamplerStateWithDescriptor:sd];
+            sd.normalizedCoordinates = YES;
+            sd.maxAnisotropy = 16;
+            id<MTLSamplerState> normalized = [device newSamplerStateWithDescriptor:sd];
+            CHECK(pipeline && input && pixel && normalized, "FAIL: sampled pipeline or resources %s\n",
+                error.localizedDescription.UTF8String);
+            command = [queue commandBuffer];
+            encoder = [command renderCommandEncoderWithDescriptor:pass];
+            [encoder setRenderPipelineState:pipeline];
+            [encoder setVertexBuffer:positions offset:0 atIndex:0];
+            id<MTLTexture> __unsafe_unretained inputs[] = {input, nil};
+            id<MTLSamplerState> __unsafe_unretained samplers[] = {pixel, normalized};
+            [encoder setFragmentTextures:inputs withRange:NSMakeRange(0, 2)];
+            [encoder setFragmentSamplerStates:samplers withRange:NSMakeRange(0, 2)];
+            const MTLViewport views[] = {{0,0,W,H,0,1}, {2,4,12,16,0,1}};
+            const MTLScissorRect scissors[] = {{0,0,W,H}, {2,4,12,16}};
+            [encoder setViewports:views count:2];
+            [encoder setScissorRects:scissors count:2];
+            [encoder setFrontFacingWinding:MTLWindingCounterClockwise];
+            [encoder setCullMode:MTLCullModeBack];
+            [encoder setDepthClipMode:MTLDepthClipModeClamp];
+            [encoder setTriangleFillMode:MTLTriangleFillModeLines];
+            [encoder setDepthBias:1 slopeScale:2 clamp:3];
+            [encoder setBlendColorRed:0.25 green:0.5 blue:0.75 alpha:1];
+            [encoder setStencilFrontReferenceValue:0x123 backReferenceValue:0x456];
+            [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+            [encoder memoryBarrierWithScope:MTLBarrierScopeTextures afterStages:MTLRenderStageFragment
+                               beforeStages:MTLRenderStageFragment];
+            [encoder setFragmentSamplerStates:&samplers[1] withRange:NSMakeRange(0, 1)];
+            [encoder setViewport:views[0]];
+            [encoder setScissorRect:scissors[0]];
+            [encoder setCullMode:MTLCullModeNone];
+            [encoder setTriangleFillMode:MTLTriangleFillModeFill];
+            [encoder setDepthClipMode:MTLDepthClipModeClip];
+            [encoder setStencilReferenceValue:7];
+            [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+            [encoder endEncoding]; [command commit];
+            size_t total = records(device.backend, history, NVD_RMAPI_MAX_SUBMISSIONS);
+            CHECK(command.status == MTLCommandBufferStatusCompleted && total == count + 1 &&
+                total <= NVD_RMAPI_MAX_SUBMISSIONS, "FAIL: desktop submission %s\n", lastError());
+            record = &history[total - 1];
+            unsigned draws = 0, tables = 0;
+            BOOL extraView = NO, extraRect = NO, barrier = NO, bias = NO, blendConstant = NO;
+            uint32_t cull = 0, face = 0, fill = 0, clip = 0, front = 0, back = 0;
+            for (size_t i = 0; i < record->pb_dword_count;) {
+                uint32_t header = record->pb_dwords[i++], len = (header >> 16) & 0x1fff;
+                uint32_t method = (header & 0x1fff) * 4;
+                CHECK(len && i + len <= record->pb_dword_count, "FAIL: desktop packet length\n");
+                const uint32_t *w = record->pb_dwords + i;
+                i += len;
+                if ((header >> 13) & 7) continue;
+                if (method == NVC597_SET_TEX_SAMPLER_POOL_A && len == 3) {
+                    uint64_t address = ((uint64_t)w[0] << 32) | w[1];
+                    const uint32_t *tsc = map(device.backend, address + 32 * NVD_AIR_SAMPLE_POOL_INDEX, 32);
+                    CHECK(tsc && tables == draws &&
+                        NVVAL_GET(tsc[0], NV9097, TEXSAMP0, MAX_ANISOTROPY) == (draws ? 7 : 4) &&
+                        NVDEF_TEST(tsc[1], NV9097, TEXSAMP1, MIN_FILTER, ==, MIN_ANISO) &&
+                        NVVAL_GET(tsc[1], NVA097, TEXSAMP1, FLOAT_COORD_NORMALIZATION) == !draws &&
+                        NVVAL_GET(tsc[1], NV9097, TEXSAMP1, TRILIN_OPT) == (draws ? 0 : 6),
+                        "FAIL: TSC for draw %u\n", draws);
+                    tables++;
+                }
+                if (method == NVC597_SET_VIEWPORT_SCALE_X(1)) extraView = len == 6 && !draws;
+                if (method == NVC597_SET_SCISSOR_HORIZONTAL(1)) extraRect = w[0] == (14 << 16) + 2 && !draws;
+                if (method == NVC597_INVALIDATE_TEXTURE_DATA_CACHE && draws == 1 && tables == 1) barrier = YES;
+                if (method == NVC597_SET_DEPTH_BIAS) bias = w[0] == 0x3f800000;
+                if (method == NVC597_SET_BLEND_CONST_RED) blendConstant = len == 4 && w[0] == 0x3e800000;
+                if (method == NVC597_OGL_SET_CULL) cull = w[0];
+                if (method == NVC597_OGL_SET_FRONT_FACE) face = w[0];
+                if (method == NVC597_SET_FRONT_POLYGON_MODE) fill = w[0];
+                if (method == NVC597_SET_VIEWPORT_CLIP_CONTROL) clip = w[0];
+                if (method == NVC597_SET_STENCIL_FUNC_REF) front = w[0];
+                if (method == NVC597_SET_BACK_STENCIL_FUNC_REF) back = w[0];
+                if (method == NVC597_DRAW_VERTEX_ARRAY_BEGIN_END_B) {
+                    CHECK(cull == !draws && face == NVC597_OGL_SET_FRONT_FACE_V_CCW &&
+                        fill == (draws ? NVC597_SET_FRONT_POLYGON_MODE_V_FILL : NVC597_SET_FRONT_POLYGON_MODE_V_LINE) &&
+                        NVVAL_GET(clip, NVC597, SET_VIEWPORT_CLIP_CONTROL, GEOMETRY_CLIP) ==
+                            (draws ? NVC597_SET_VIEWPORT_CLIP_CONTROL_GEOMETRY_CLIP_FRUSTUM_XYZ_CLIP :
+                                     NVC597_SET_VIEWPORT_CLIP_CONTROL_GEOMETRY_CLIP_FRUSTUM_XY_CLIP) &&
+                        front == (draws ? 7 : 0x23) && back == (draws ? 7 : 0x56),
+                        "FAIL: raster state for draw %u\n", draws);
+                    draws++;
+                }
+            }
+            CHECK(tables == 2 && draws == 2 && extraView && extraRect && barrier && bias && blendConstant,
+                "FAIL: missing sampler, raster or barrier packets\n");
+
+            puts("PASS: 8x pixel and 16x normalized TSCs, per-draw raster state, viewport arrays and 3D barrier");
+
+            command = [queue commandBuffer];
+            encoder = [command renderCommandEncoderWithDescriptor:pass];
+            [encoder setFragmentTextures:inputs withRange:NSMakeRange(NSUIntegerMax, 2)];
+            [encoder endEncoding]; [command commit];
+            CHECK(command.status == MTLCommandBufferStatusError && records(device.backend, NULL, 0) == total,
+                "FAIL: overflowing binding range accepted\n");
+
+            // Use distinct texture and sampler indices, including texture(0)
+            // without sampler(0) in the fragment stage.
+            id<MTLLibrary> multi = [device newLibraryWithSource:
+                @"#include <metal_stdlib>\nusing namespace metal;\n"
+                 "fragment float4 mix_inputs(texture2d<float> a [[texture(0)]], texture2d<float> b [[texture(7)]],"
+                 "sampler p [[sampler(2)]], sampler q [[sampler(7)]]) {"
+                 "return a.sample(p,float2(0.25f)) + b.sample(q,float2(0.75f)); }\n"
+                 "kernel void mix_compute(texture2d<float> a [[texture(0)]], texture2d<float> b [[texture(7)]],"
+                 "sampler p [[sampler(2)]], sampler q [[sampler(7)]], device float4 *out [[buffer(0)]]) {"
+                 "out[0] = a.sample(p,float2(0.25f),level(0.0f)) + b.sample(q,float2(0.75f),level(0.0f)); }"
+                options:nil error:&error];
+            CHECK(multi, "FAIL: multi-input MSL %s\n", error.localizedDescription.UTF8String);
+            pipelineDesc.fragmentFunction = [multi newFunctionWithName:@"mix_inputs"];
+            pipeline = [device newRenderPipelineStateWithDescriptor:pipelineDesc error:&error];
+            CHECK(pipeline, "FAIL: multi-input fragment %s\n", error.localizedDescription.UTF8String);
+            state = [device newComputePipelineStateWithFunction:[multi newFunctionWithName:@"mix_compute"] error:&error];
+            CHECK(state, "FAIL: multi-input compute %s\n", error.localizedDescription.UTF8String);
+            id<MTLBuffer> backing = [device newBufferWithLength:2 * P * H options:MTLResourceStorageModeShared];
+            id<MTLTexture> first = [backing newTextureWithDescriptor:textureDesc offset:0 bytesPerRow:P];
+            id<MTLTexture> second = [backing newTextureWithDescriptor:textureDesc offset:P * H bytesPerRow:P];
+            CHECK(first && second, "FAIL: multi-texture backing\n");
+            id<MTLTexture> __unsafe_unretained views2D[] = {first, second};
+            id<MTLSamplerState> __unsafe_unretained filters[] = {pixel, nil, normalized};
+            command = [queue commandBuffer];
+            encoder = [command renderCommandEncoderWithDescriptor:pass];
+            [encoder setRenderPipelineState:pipeline];
+            [encoder setVertexBuffer:positions offset:0 atIndex:0];
+            [encoder setFragmentTextures:views2D withRange:NSMakeRange(0, 2)];
+            [encoder setFragmentSamplerStates:filters withRange:NSMakeRange(0, 3)];
+            [encoder setFragmentSamplerState:nil atIndex:0];
+            [encoder setFragmentTexture:second atIndex:7];
+            [encoder setFragmentSamplerState:normalized atIndex:7];
+            [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+            [encoder endEncoding];
+            dispatch = [command computeCommandEncoder];
+            [dispatch setComputePipelineState:state];
+            [dispatch setBuffer:colorBuffer offset:0 atIndex:0];
+            [dispatch setTextures:views2D withRange:NSMakeRange(0, 2)];
+            [dispatch setSamplerStates:filters withRange:NSMakeRange(0, 3)];
+            [dispatch setTexture:first atIndex:7];
+            [dispatch setSamplerState:normalized atIndex:7];
+            [dispatch dispatchThreadgroups:MTLSizeMake(1,1,1) threadsPerThreadgroup:MTLSizeMake(1,1,1)];
+            [dispatch setTexture:nil atIndex:1];
+            [dispatch setTexture:second atIndex:7];
+            [dispatch setSamplerState:pixel atIndex:7];
+            [dispatch dispatchThreadgroups:MTLSizeMake(1,1,1) threadsPerThreadgroup:MTLSizeMake(1,1,1)];
+            [dispatch endEncoding]; [command commit];
+            CHECK(command.status == MTLCommandBufferStatusCompleted &&
+                records(device.backend, history, NVD_RMAPI_MAX_SUBMISSIONS) == total + 1 &&
+                history[total].dispatch_count == 2, "FAIL: mixed submission %s\n", lastError());
+            if (checkPools(&history[total], device.backend, map, backing.gpuAddress, backing.gpuAddress + P * H))
+                return 1;
+            free(history);
+            command = [queue commandBuffer];
+            dispatch = [command computeCommandEncoder];
+            [dispatch setSamplerStates:filters withRange:NSMakeRange(NVD_MAX_SAMPLER_BINDINGS - 1, 2)];
+            [dispatch endEncoding]; [command commit];
+            CHECK(command.status == MTLCommandBufferStatusError && records(device.backend, NULL, 0) == total + 1,
+                  "FAIL: invalid compute sampler range accepted\n");
+            command = [queue commandBuffer];
+            dispatch = [command computeCommandEncoder];
+            [dispatch setComputePipelineState:state];
+            [dispatch setBuffer:colorBuffer offset:0 atIndex:0];
+            [dispatch setTexture:first atIndex:0];
+            [dispatch setTexture:second atIndex:7];
+            [dispatch setSamplerStates:filters withRange:NSMakeRange(0, 3)];
+            [dispatch dispatchThreadgroups:MTLSizeMake(1,1,1) threadsPerThreadgroup:MTLSizeMake(1,1,1)];
+            [dispatch endEncoding]; [command commit];
+            CHECK(command.status == MTLCommandBufferStatusError && records(device.backend, NULL, 0) == total + 1,
+                  "FAIL: missing compute sampler(7) accepted\n");
+            command = [queue commandBuffer];
+            encoder = [command renderCommandEncoderWithDescriptor:pass];
+            [encoder setRenderPipelineState:pipeline];
+            [encoder setVertexBuffer:positions offset:0 atIndex:0];
+            [encoder setFragmentTexture:first atIndex:0];
+            [encoder setFragmentTexture:second atIndex:7];
+            [encoder setFragmentSamplerState:pixel atIndex:2];
+            [encoder setFragmentSamplerState:normalized atIndex:7];
+            [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+            [encoder setFragmentTexture:nil atIndex:7];
+            [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+            [encoder endEncoding]; [command commit];
+            CHECK(command.status == MTLCommandBufferStatusError && records(device.backend, NULL, 0) == total + 1,
+                  "FAIL: missing fragment texture(7) accepted or earlier draw submitted\n");
+            puts("PASS: compiled multi-input shaders, missing fragment texture(7) and compute sampler(7) rejected");
+            puts("PASS: sparse fragment and compute TIC/TSC slots 0..7, independent snapshots, unbind and bounds");
         }
         return 0;
     }

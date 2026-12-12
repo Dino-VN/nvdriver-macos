@@ -358,6 +358,51 @@ static int checkIOSurface(id<MTLDevice> device, id<MTLCommandQueue> queue, BOOL 
     printf("PASS: %s two changing IOSurface inputs, 28 clipped strips, alias and batch-limit rejection\n",
         live ? "LIVE GPU pixel comparison" : "OFFLINE staging and encoding only");
     if (!live) {
+        // Interleave two staged outputs, then revisit the first. A failed
+        // pass using a nonzero aliased input must suppress both stores.
+        id<MTLTexture> targets[] = {texture, layers[1]};
+        const uint32_t expected[] = {0xffff0000, 0xff00ff00}; // little-endian BGRA
+        for (unsigned frame = 0; frame < 3; frame++) {
+            command = [queue commandBuffer];
+            for (unsigned n = 0; n < 3; n++) {
+                pass.colorAttachments[0].texture = targets[n % 2];
+                pass.colorAttachments[0].loadAction = n == 2 || (n == 1 && frame == 1)
+                    ? MTLLoadActionLoad : MTLLoadActionClear;
+                pass.colorAttachments[0].clearColor = frame == 2 ? MTLClearColorMake(0,0,1,1) :
+                    MTLClearColorMake(n == 0, n == 1, 0, 1);
+                encoder = [command renderCommandEncoderWithDescriptor:pass];
+                REQUIRE(encoder, "FAIL: multi-pass encoder %u\n", n);
+                if (n == 2) {
+                    [encoder setRenderPipelineState:pipeline];
+                    [encoder setVertexBuffer:positions offset:0 atIndex:0];
+                    [encoder setFragmentTexture:first atIndex:0];
+                    [encoder setFragmentSamplerState:nearest atIndex:0];
+                    [encoder setFragmentTexture:frame == 2 ? targets[1] : stagedAlias atIndex:7];
+                    [encoder setFragmentSamplerState:nearest atIndex:7];
+                    [encoder drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
+                }
+                [encoder endEncoding];
+            }
+            // An external update after encoding must reach a first-use load.
+            uint32_t external = 0xff123456;
+            if (frame == 1)
+                [targets[1] replaceRegion:MTLRegionMake2D(0,0,1,1) mipmapLevel:0 withBytes:&external bytesPerRow:4];
+            NVDProbeDrawable *drawable = [NVDProbeDrawable new];
+            [command presentDrawable:drawable];
+            [command commit];
+            REQUIRE(command.status == (frame == 2 ? MTLCommandBufferStatusError : MTLCommandBufferStatusCompleted) &&
+                    drawable.presentCount == (frame != 2), "FAIL: multi-output status or presentation\n");
+            for (unsigned t = 0; t < 2; t++) {
+                uint32_t readback[height][width] = {0};
+                [targets[t] getBytes:readback bytesPerRow:sizeof(readback[0])
+                    fromRegion:MTLRegionMake2D(0,0,width,height) mipmapLevel:0];
+                for (unsigned y = 0; y < height; y++) for (unsigned x = 0; x < width; x++)
+                    REQUIRE(readback[y][x] == (t && frame && !x && !y ? external : expected[t]),
+                        "FAIL: frame %u output %u at %u,%u\n", frame, t, x, y);
+            }
+        }
+        puts("PASS: OFFLINE three passes, two IOSurface outputs, commit-time load and alias rejection");
+        pass.colorAttachments[0].loadAction = MTLLoadActionClear;
         // Check device-created texture uploads against pitched GPU backing,
         // independently of the IOSurface staging path.
         for (unsigned variant = 0; variant < 2; variant++) {

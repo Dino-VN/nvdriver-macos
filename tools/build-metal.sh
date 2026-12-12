@@ -176,7 +176,7 @@ xcrun clang \
     -framework IOSurface \
     -o "$BUNDLE_BIN"
 
-cp "$METAL_SRC_DIR/Info.plist" "$BUNDLE_DIR/Contents/Info.plist"
+cp -X "$METAL_SRC_DIR/Info.plist" "$BUNDLE_DIR/Contents/Info.plist"
 plutil -lint "$BUNDLE_DIR/Contents/Info.plist"
 
 codesign --force --sign - "$BUNDLE_DIR"

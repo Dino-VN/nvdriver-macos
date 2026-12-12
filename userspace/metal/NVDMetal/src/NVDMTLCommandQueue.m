@@ -112,6 +112,15 @@
 
 #pragma mark - NVDMTLCommandBuffer
 
+// One staging allocation per output. The first pass determines whether to
+// import pixels, and the last determines whether to publish the result.
+@interface NVDOutputSurface : NSObject
+@property(nonatomic, strong) NVDMTLTexture *texture;
+@property(nonatomic) BOOL load, store;
+@end
+@implementation NVDOutputSurface
+@end
+
 @implementation NVDMTLCommandBuffer {
     NVDMTLCommandQueue *_nvdQueue;
     BOOL _retained;
@@ -126,9 +135,8 @@
     // submitter. Atomic status publication also exposes the terminal error.
     _Atomic(MTLCommandBufferStatus) _nvdStatus;
     NSError *_nvdError;
-    NVDMTLTexture *_iosurfaceTarget;
+    NSMutableDictionary<NSNumber *, NVDOutputSurface *> *_iosurfaceTargets;
     NSMutableArray<NVDMTLTexture *> *_iosurfaceSources;
-    BOOL _loadIOSurface;
     BOOL _encodeFailed;
 }
 
@@ -224,31 +232,42 @@
     _cmds[_cmdCount++] = *cmd;
 }
 
-- (BOOL)useIOSurfaceRenderTarget:(NVDMTLTexture *)texture loadAction:(MTLLoadAction)loadAction
+- (void)rejectEncoding
 {
-    if (_iosurfaceTarget && _iosurfaceTarget != texture) {
-        _encodeFailed = YES;
-        return NO;
-    }
+    _encodeFailed = YES;
+}
+
+- (BOOL)useIOSurfaceRenderTarget:(NVDMTLTexture *)texture loadAction:(MTLLoadAction)loadAction
+                      storeAction:(MTLStoreAction)storeAction
+{
+    IOSurfaceID surfaceID = IOSurfaceGetID(texture.iosurface);
     for (NVDMTLTexture *source in _iosurfaceSources) {
-        if (IOSurfaceGetID(source.iosurface) == IOSurfaceGetID(texture.iosurface)) {
+        if (IOSurfaceGetID(source.iosurface) == surfaceID) {
             _encodeFailed = YES;
             return NO;
         }
     }
-    if (!_iosurfaceTarget) {
-        _iosurfaceTarget = texture;
-        _loadIOSurface = loadAction == MTLLoadActionLoad;
+    if (!_iosurfaceTargets) _iosurfaceTargets = [NSMutableDictionary dictionary];
+    NVDOutputSurface *target = _iosurfaceTargets[@(surfaceID)];
+    if (!target) {
+        target = [NVDOutputSurface new];
+        target.texture = texture;
+        target.load = loadAction == MTLLoadActionLoad;
+        _iosurfaceTargets[@(surfaceID)] = target;
+    } else if (target.texture != texture) {
+        // Distinct wrappers have separate staging buffers. A later load
+        // would read stale pixels from the other wrapper.
+        _encodeFailed = YES;
+        return NO;
     }
+    target.store = storeAction == MTLStoreActionStore;
     return YES;
 }
 
 - (BOOL)useIOSurfaceSampleTexture:(NVDMTLTexture *)texture
 {
-    // Two Metal wrappers can refer to the same IOSurface. A staged target
-    // cannot publish to either kind of source midway through the batch.
-    if (!texture.iosurface || (_iosurfaceTarget &&
-        IOSurfaceGetID(texture.iosurface) == IOSurfaceGetID(_iosurfaceTarget.iosurface))) {
+    // Neither staged nor direct views see intermediate output before the fence.
+    if (!texture.iosurface || _iosurfaceTargets[@(IOSurfaceGetID(texture.iosurface))]) {
         _encodeFailed = YES;
         return NO;
     }
@@ -257,6 +276,39 @@
     if ([_iosurfaceSources indexOfObjectIdenticalTo:texture] == NSNotFound)
         [_iosurfaceSources addObject:texture];
     return YES;
+}
+
+- (BOOL)storeIOSurfaceTargets
+{
+    // Acquire all write locks in stable ID order before copying any output.
+    // A failed acquisition must not publish a partial frame.
+    NSArray<NSNumber *> *ids = [_iosurfaceTargets.allKeys sortedArrayUsingSelector:@selector(compare:)];
+    NSMutableArray<NVDMTLTexture *> *locked = [NSMutableArray array];
+    BOOL ok = YES;
+    for (NSNumber *key in ids) {
+        NVDOutputSurface *target = _iosurfaceTargets[key];
+        if (!target.store) continue;
+        NVDMTLTexture *texture = target.texture;
+        if (!texture.linearBuffer.contents || texture.linearBuffer.importedSurface ||
+            IOSurfaceLock(texture.iosurface, 0, NULL) != KERN_SUCCESS) {
+            ok = NO;
+            break;
+        }
+        [locked addObject:texture];
+        if (!IOSurfaceGetBaseAddress(texture.iosurface)) {
+            ok = NO;
+            break;
+        }
+    }
+    if (ok) {
+        for (NVDMTLTexture *texture in locked)
+            [texture storeToLockedIOSurface];
+    }
+    for (NVDMTLTexture *texture in locked.reverseObjectEnumerator) {
+        if (IOSurfaceUnlock(texture.iosurface, 0, NULL) != KERN_SUCCESS)
+            ok = NO;
+    }
+    return ok;
 }
 
 - (void)addScheduledHandler:(MTLCommandBufferHandler)block
@@ -363,9 +415,13 @@
         // Protect staging from refresh through fence and store across all
         // queues on this device. A single lock avoids opposite lock orders
         // when two batches exchange source and destination.
-        @synchronized ((_iosurfaceTarget || _iosurfaceSources.count) ? _nvdQueue.nvdDevice : nil) {
-            if (_loadIOSurface)
-                loadFailed = ![_iosurfaceTarget loadFromIOSurface];
+        @synchronized ((_iosurfaceTargets.count || _iosurfaceSources.count) ? _nvdQueue.nvdDevice : nil) {
+            for (NVDOutputSurface *target in _iosurfaceTargets.allValues) {
+                if (target.load && ![target.texture loadFromIOSurface]) {
+                    loadFailed = YES;
+                    break;
+                }
+            }
             // Acquire each source once in stable ID order. Aliased staged
             // and direct views must see the same producer update. Unlock in
             // reverse order even on a partial acquisition or failed submit.
@@ -396,8 +452,8 @@
                 if (IOSurfaceUnlock(source.iosurface, kIOSurfaceLockReadOnly, NULL) != KERN_SUCCESS)
                     unlockFailed = YES;
             }
-            if (rc == 0 && !unlockFailed && _iosurfaceTarget)
-                storeFailed = ![_iosurfaceTarget storeToIOSurface];
+            if (rc == 0 && !unlockFailed && _iosurfaceTargets.count)
+                storeFailed = ![self storeIOSurfaceTargets];
         }
     }
     if (rc == 0 && !unlockFailed && !storeFailed) {
@@ -423,7 +479,7 @@
     }
 
     _iosurfaceSources = nil;
-    _iosurfaceTarget = nil;
+    _iosurfaceTargets = nil;
     _presentations = nil;
     [self dispatchHandlers:_completedHandlers];
 }

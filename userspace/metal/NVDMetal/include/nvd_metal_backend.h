@@ -21,7 +21,8 @@ extern "C" {
 #endif
 
 #define NVD_MAX_BUFFER_BINDINGS 31
-#define NVD_MAX_TEXTURE_BINDINGS 31
+#define NVD_MAX_TEXTURE_BINDINGS 16
+#define NVD_MAX_SAMPLER_BINDINGS 16
 #define NVD_MAX_THREADGROUP_MEM_BINDINGS 31
 
 typedef struct nvd_backend nvd_backend_t;
@@ -117,34 +118,18 @@ typedef struct nvd_cmd_blit_fill_buffer {
     uint8_t value;
 } nvd_cmd_blit_fill_buffer_t;
 
+typedef struct nvd_texture_binding {
+    nvd_buffer_t *buffer;
+    uint64_t offset;
+    uint32_t width, height, row_pitch;
+    bool bgra;
+} nvd_texture_binding_t;
+
 typedef struct nvd_buffer_binding {
     nvd_buffer_t *buffer;
     uint64_t offset;
     bool bound;
 } nvd_buffer_binding_t;
-
-typedef struct nvd_cmd_compute_dispatch {
-    nvd_shader_t *shader;
-    uint32_t grid_size[3];         /* threadgroups (or threads if is_threads) */
-    uint32_t threadgroup_size[3];  /* threads per threadgroup */
-    bool dispatch_threads;         /* false = dispatchThreadgroups, true = dispatchThreads */
-    nvd_buffer_binding_t buffers[NVD_MAX_BUFFER_BINDINGS];
-    nvd_texture_t *textures[NVD_MAX_TEXTURE_BINDINGS];
-    uint32_t threadgroup_mem_lengths[NVD_MAX_THREADGROUP_MEM_BINDINGS];
-} nvd_cmd_compute_dispatch_t;
-
-typedef struct nvd_cmd_memory_barrier {
-    uint64_t scope;
-} nvd_cmd_memory_barrier_t;
-
-/* A 2D pitch-linear render target aliasing an owned GPU buffer. */
-typedef struct nvd_cmd_clear_color {
-    nvd_buffer_t *buffer;
-    uint64_t offset;
-    uint32_t width, height, row_pitch;
-    bool bgra;
-    float color[4];
-} nvd_cmd_clear_color_t;
 
 typedef enum nvd_sampler_address_mode {
     NVD_SAMPLER_CLAMP_TO_EDGE = 0,
@@ -156,16 +141,42 @@ typedef enum nvd_sampler_address_mode {
 typedef struct nvd_sampler_desc {
     nvd_sampler_address_mode_t address[3];
     bool min_linear, mag_linear;
+    /* Turing TSC controls.  These mirror Metal's sampler descriptor rather
+     * than assuming normalized coordinates or a 1:1 footprint. */
+    bool normalized_coordinates;
+    uint32_t max_anisotropy;
 } nvd_sampler_desc_t;
 
-typedef struct nvd_fragment_sample {
+/* Texture and sampler arguments have independent Metal indices. */
+typedef struct nvd_sample_bindings {
+    uint32_t texture_mask, sampler_mask;
+    nvd_texture_binding_t textures[NVD_MAX_TEXTURE_BINDINGS];
+    nvd_sampler_desc_t samplers[NVD_MAX_SAMPLER_BINDINGS];
+} nvd_sample_bindings_t;
+
+typedef struct nvd_cmd_compute_dispatch {
+    nvd_shader_t *shader;
+    uint32_t grid_size[3];         /* threadgroups (or threads if is_threads) */
+    uint32_t threadgroup_size[3];  /* threads per threadgroup */
+    bool dispatch_threads;         /* false = dispatchThreadgroups, true = dispatchThreads */
+    nvd_buffer_binding_t buffers[NVD_MAX_BUFFER_BINDINGS];
+    nvd_sample_bindings_t samples;
+    uint32_t threadgroup_mem_lengths[NVD_MAX_THREADGROUP_MEM_BINDINGS];
+} nvd_cmd_compute_dispatch_t;
+
+typedef struct nvd_cmd_memory_barrier {
+    uint64_t scope;
+    bool render;
+} nvd_cmd_memory_barrier_t;
+
+/* A 2D pitch-linear render target aliasing an owned GPU buffer. */
+typedef struct nvd_cmd_clear_color {
     nvd_buffer_t *buffer;
     uint64_t offset;
     uint32_t width, height, row_pitch;
     bool bgra;
-    bool sampler_bound;
-    nvd_sampler_desc_t sampler;
-} nvd_fragment_sample_t;
+    float color[4];
+} nvd_cmd_clear_color_t;
 
 typedef struct nvd_viewport {
     float x, y, width, height, znear, zfar;
@@ -173,17 +184,28 @@ typedef struct nvd_viewport {
 
 typedef struct nvd_scissor_rect {
     uint32_t x, y, width, height;
-    bool enabled;
 } nvd_scissor_rect_t;
+
+// C597 provides 16 viewport/scissor slots (Mesa nvk_cmd_draw.c).
+#define NVD_MAX_VIEWPORTS 16
+
+typedef struct nvd_render_state {
+    nvd_viewport_t viewports[NVD_MAX_VIEWPORTS];
+    nvd_scissor_rect_t scissors[NVD_MAX_VIEWPORTS];
+    unsigned viewport_count, scissor_count;
+    bool front_ccw, cull_front, cull_back, depth_clamp, wireframe;
+    float depth_bias, slope_scale, bias_clamp;
+    float blend_color[4];
+    uint8_t stencil_front, stencil_back;
+} nvd_render_state_t;
 
 typedef struct nvd_cmd_draw_triangles {
     nvd_cmd_clear_color_t target;
     nvd_shader_t *vertex, *fragment;
     nvd_buffer_binding_t vertex_buffers[NVD_MAX_BUFFER_BINDINGS];
     nvd_buffer_binding_t fragment_buffers[NVD_MAX_BUFFER_BINDINGS];
-    nvd_fragment_sample_t fragment_sample;
-    nvd_scissor_rect_t scissor;
-    nvd_viewport_t viewport;
+    nvd_sample_bindings_t samples;
+    nvd_render_state_t state;
     uint32_t first_vertex, vertex_count;
     bool premultiplied_alpha;
     bool triangle_strip;

@@ -8,6 +8,7 @@
 
 #include "nvd_rmapi_backend.h"
 #include "nvd_air_compiler.h"
+#include "nvd_air.h"
 #include "nvd_nil_layout.h"
 #include "nvd_pushbuf.h"
 #include "nvd_turing_qmd.h"
@@ -54,6 +55,7 @@ typedef struct NvdRmHandle NvdRmHandle;
 #define NVD_RM_ATTR_LOCATION_VIDMEM        (0U << 25)
 #define NVD_RM_ATTR_LOCATION_PCI           (1U << 25)
 #define NVD_RM_ATTR_PHYS_CONTIGUOUS        (1U << 27)
+#define NVD_RM_ATTR_PHYS_NONCONTIGUOUS     (2U << 27)
 #define NVD_RM_ATTR_COHERENCY_CACHED       (1U << 29)
 #define NVD_RM_ATTR_COHERENCY_WC           (2U << 29)
 
@@ -373,16 +375,20 @@ extern uint32_t nvd_rm_unmap_memory_dma(NvdRmHandle *handle, nvd_rm_unmap_memory
 #define NVD_Q_OFF_CB0_RING        0x88000ULL  /* 256 KiB: 1024 x 256 B CB0 slots */
 #define NVD_Q_CB0_SLOTS           1024U
 #define NVD_Q_CB0_SLOT_BYTES      256U
-#define NVD_Q_OFF_DRAW_POOLS      0xc8000ULL
-#define NVD_Q_DRAW_POOL_BYTES     0x1000ULL /* page-aligned TIC and TSC tables */
-/* Each sampled layer keeps its own descriptor pair up to the batch fence. */
-#define NVD_Q_MAX_DRAWS ((NVD_Q_RING_TOTAL_BYTES - NVD_Q_OFF_DRAW_POOLS) / (2 * NVD_Q_DRAW_POOL_BYTES))
-_Static_assert(2 * NVD_Q_MAX_DRAWS + NVD_RMAPI_MAX_DISPATCHES <= NVD_Q_CB0_SLOTS,
+#define NVD_Q_OFF_SAMPLE_POOLS    0xc8000ULL
+#define NVD_Q_POOL_BYTES          0x1000ULL /* page-aligned TIC and TSC tables */
+/* Each sampled draw or dispatch keeps its own descriptor pair up to the fence. */
+#define NVD_DESCRIPTOR_WORDS 8U /* nil_descriptor and nvd_encode_sampler */
+_Static_assert((NVD_AIR_SAMPLE_POOL_INDEX + NVD_MAX_TEXTURE_BINDINGS) * NVD_DESCRIPTOR_WORDS * 4 <= NVD_Q_POOL_BYTES &&
+               (NVD_AIR_SAMPLE_POOL_INDEX + NVD_MAX_SAMPLER_BINDINGS) * NVD_DESCRIPTOR_WORDS * 4 <= NVD_Q_POOL_BYTES,
+               "sample descriptors exceed a queue table");
+#define NVD_Q_POOL_PAIRS ((NVD_Q_RING_TOTAL_BYTES - NVD_Q_OFF_SAMPLE_POOLS) / (2 * NVD_Q_POOL_BYTES))
+_Static_assert(2 * NVD_Q_POOL_PAIRS + NVD_RMAPI_MAX_DISPATCHES <= NVD_Q_CB0_SLOTS,
                "draw and compute constants must not wrap within a submission");
 
-_Static_assert(NVD_Q_OFF_CB0_RING + NVD_Q_CB0_SLOTS * NVD_Q_CB0_SLOT_BYTES <= NVD_Q_OFF_DRAW_POOLS,
+_Static_assert(NVD_Q_OFF_CB0_RING + NVD_Q_CB0_SLOTS * NVD_Q_CB0_SLOT_BYTES <= NVD_Q_OFF_SAMPLE_POOLS,
                "CB0 and descriptor pools overlap");
-_Static_assert(NVD_Q_OFF_DRAW_POOLS + NVD_Q_MAX_DRAWS * 2 * NVD_Q_DRAW_POOL_BYTES <= NVD_Q_RING_TOTAL_BYTES,
+_Static_assert(NVD_Q_OFF_SAMPLE_POOLS + NVD_Q_POOL_PAIRS * 2 * NVD_Q_POOL_BYTES <= NVD_Q_RING_TOTAL_BYTES,
                "descriptor pools exceed the queue ring");
 
 typedef struct nvd_rmapi_va_entry {
@@ -427,7 +433,7 @@ struct nvd_shader {
     size_t sass_size;
     nvd_rmapi_gpu_alloc_t code_mem;
     uint32_t graphics_header[32];
-    bool samples_texture_0;
+    uint32_t required_textures, required_samplers;
 };
 
 struct nvd_queue {
@@ -625,7 +631,7 @@ rmapi_gpu_alloc(nvd_rmapi_backend_t *b,
     mp.size = alloc_sz;
     mp.alignment = 4096ULL;
     mp.attr = sysmem
-                  ? (NVD_RM_ATTR_LOCATION_PCI | NVD_RM_ATTR_PHYS_CONTIGUOUS | NVD_RM_ATTR_COHERENCY_CACHED)
+                  ? (NVD_RM_ATTR_LOCATION_PCI | NVD_RM_ATTR_PHYS_NONCONTIGUOUS | NVD_RM_ATTR_COHERENCY_CACHED)
                   : (NVD_RM_ATTR_LOCATION_VIDMEM | NVD_RM_ATTR_PHYS_CONTIGUOUS | NVD_RM_ATTR_COHERENCY_WC);
 
     nvd_rm_alloc_t req;
@@ -1050,6 +1056,38 @@ rmapi_texture_download(nvd_backend_t *base,
     return 0;
 }
 
+_Static_assert(NVD_MAX_TEXTURE_BINDINGS == NVD_AIR_TEXTURE_SLOTS &&
+               NVD_MAX_SAMPLER_BINDINGS == NVD_AIR_SAMPLER_SLOTS, "Metal and AIR slot counts differ");
+
+// AIR metadata.rs records the independent argument locations in buffer_index
+// for all resource kinds. A texture fetch needs no explicit sampler, and
+// texture(0) can be sampled with any sampler. Never expose an imported
+// read-only IOSurface to a shader that declares a writable image.
+static bool
+reflect_samples(const nvd_shader_compile_req_t *req, nvd_shader_t *shader)
+{
+    nvd_air_module_t *module = nvd_air_parse(req->ir_bytes, req->ir_size, NULL, 0);
+    if (!module) return false;
+    int entry = nvd_air_find_kernel(module, req->entry_name);
+    bool ok = entry >= 0;
+    uint32_t count = ok ? nvd_air_kernel_arg_count(module, entry) : 0;
+    for (uint32_t i = 0; ok && i < count; i++) {
+        nvd_air_arg_info_t arg;
+        ok = nvd_air_kernel_arg_info(module, entry, i, &arg);
+        if (!ok) break;
+        if (arg.kind == NVD_AIR_ARG_TEXTURE) {
+            ok = req->stage != 1 && arg.buffer_index < NVD_MAX_TEXTURE_BINDINGS &&
+                arg.access != NVD_AIR_ACCESS_WRITE && arg.access != NVD_AIR_ACCESS_READ_WRITE;
+            if (ok) shader->required_textures |= 1U << arg.buffer_index;
+        } else if (arg.kind == NVD_AIR_ARG_SAMPLER) {
+            ok = req->stage != 1 && arg.buffer_index < NVD_MAX_SAMPLER_BINDINGS;
+            if (ok) shader->required_samplers |= 1U << arg.buffer_index;
+        }
+    }
+    nvd_air_free(module);
+    return ok;
+}
+
 static nvd_shader_t *
 rmapi_shader_compile(nvd_backend_t *base,
                      const nvd_shader_compile_req_t *req,
@@ -1126,6 +1164,13 @@ rmapi_shader_compile(nvd_backend_t *base,
             return NULL;
         }
 
+        if (!reflect_samples(req, shader)) {
+            if (err_buf && err_buf_size)
+                snprintf(err_buf, err_buf_size, "Unsupported texture or sampler arguments in %s", req->entry_name);
+            nvd_air_compile_result_free(&comp);
+            free(shader);
+            return NULL;
+        }
         shader->sass_code = comp.sass_code;
         shader->sass_size = comp.sass_size;
         comp.sass_code = NULL;
@@ -1137,7 +1182,6 @@ rmapi_shader_compile(nvd_backend_t *base,
         shader->info.num_barriers = comp.num_barriers;
         shader->info.static_threadgroup_memory_length = comp.smem_bytes;
         shader->info.buffer_binding_mask = comp.buffer_binding_mask;
-        shader->samples_texture_0 = comp.samples_texture_0;
         shader->info.workgroup_size[0] = comp.workgroup_size[0];
         shader->info.workgroup_size[1] = comp.workgroup_size[1];
         shader->info.workgroup_size[2] = comp.workgroup_size[2];
@@ -1406,6 +1450,71 @@ div_ceil_u32(uint32_t num, uint32_t den)
     return q ? q : 1U;
 }
 
+static bool
+validate_samples(nvd_backend_t *base, const nvd_sample_bindings_t *samples,
+                 const nvd_shader_t *shader, const nvd_cmd_clear_color_t *target,
+                 size_t *pairs)
+{
+    if ((samples->texture_mask >> NVD_MAX_TEXTURE_BINDINGS) ||
+        (samples->sampler_mask >> NVD_MAX_SAMPLER_BINDINGS))
+        return false;
+    if ((samples->texture_mask & shader->required_textures) != shader->required_textures ||
+        (samples->sampler_mask & shader->required_samplers) != shader->required_samplers)
+        return false;
+    if (!(samples->texture_mask | samples->sampler_mask)) return true;
+    if (++*pairs > NVD_Q_POOL_PAIRS) return false;
+    for (uint32_t mask = samples->texture_mask; mask; mask &= mask - 1) {
+        const nvd_texture_binding_t *t = &samples->textures[__builtin_ctz(mask)];
+        uint64_t span = (uint64_t)t->row_pitch * t->height;
+        if (!t->buffer || t->buffer->owner != base || !t->width || !t->height ||
+            t->width > 16384 || t->height > 16384 || t->row_pitch < t->width * 4 ||
+            t->row_pitch >= (1U << 22) || (t->row_pitch & 31) ||
+            t->offset > t->buffer->length || span > t->buffer->length - t->offset)
+            return false;
+        uint64_t src = t->buffer->mem.gpu_va + t->offset;
+        if (!src || (src & 31) || src >= (1ULL << 40) || span > (1ULL << 40) - src)
+            return false;
+        if (target) {
+            // Compare GPU ranges so overlapping heap views are caught too.
+            uint64_t dst = target->buffer->mem.gpu_va + target->offset;
+            if (src < dst + (uint64_t)target->row_pitch * target->height && dst < src + span)
+                return false;
+        }
+    }
+    return true;
+}
+
+static bool
+encode_sample_pools(nvd_queue_t *q, const nvd_sample_bindings_t *samples,
+                    unsigned *next_pair, nvd_sample_pools_t *pools)
+{
+    if (!(samples->texture_mask | samples->sampler_mask)) return true;
+    if (*next_pair >= NVD_Q_POOL_PAIRS) return false;
+    uint64_t offset = NVD_Q_OFF_SAMPLE_POOLS + (*next_pair)++ * 2 * NVD_Q_POOL_BYTES;
+    uint32_t *tic = (uint32_t *)((uint8_t *)q->ring.cpu_ptr + offset);
+    uint32_t *tsc = (uint32_t *)((uint8_t *)tic + NVD_Q_POOL_BYTES);
+    memset(tic, 0, 2 * NVD_Q_POOL_BYTES);
+    pools->tic = q->ring.gpu_va + offset;
+    pools->tsc = pools->tic + NVD_Q_POOL_BYTES;
+    // Use nvd_air_compiler.h's independent slot + 1 mapping without compacting holes.
+    // Walk in ascending order so each final index is the inclusive pool limit.
+    for (uint32_t mask = samples->texture_mask; mask; mask &= mask - 1) {
+        unsigned slot = __builtin_ctz(mask);
+        const nvd_texture_binding_t *t = &samples->textures[slot];
+        pools->tic_max = NVD_AIR_SAMPLE_POOL_INDEX + slot;
+        if (!nvd_nil_linear_texture_descriptor(t->buffer->mem.gpu_va + t->offset,
+                t->width, t->height, t->row_pitch, t->bgra, tic + NVD_DESCRIPTOR_WORDS * pools->tic_max))
+            return false;
+    }
+    for (uint32_t mask = samples->sampler_mask; mask; mask &= mask - 1) {
+        unsigned slot = __builtin_ctz(mask);
+        pools->tsc_max = NVD_AIR_SAMPLE_POOL_INDEX + slot;
+        if (!nvd_encode_sampler(&samples->samplers[slot], tsc + NVD_DESCRIPTOR_WORDS * pools->tsc_max))
+            return false;
+    }
+    return true;
+}
+
 static int
 rmapi_submit(nvd_backend_t *base,
              nvd_queue_t *q,
@@ -1430,7 +1539,7 @@ rmapi_submit(nvd_backend_t *base,
 
     // Validate the entire batch before touching ring state or mock buffers.
     size_t dispatches = 0;
-    size_t draws = 0;
+    size_t draws = 0, pairs = 0, clears = 0;
     for (size_t i = 0; i < cmd_count; i++) {
         const nvd_cmd_t *cmd = &cmds[i];
         bool valid = true;
@@ -1449,7 +1558,8 @@ rmapi_submit(nvd_backend_t *base,
         }
         case NVD_CMD_COMPUTE_DISPATCH: {
             const nvd_cmd_compute_dispatch_t *d = &cmd->u.compute;
-            valid = d->shader && d->shader->code_mem.gpu_va && ++dispatches <= NVD_RMAPI_MAX_DISPATCHES;
+            valid = d->shader && d->shader->code_mem.gpu_va && ++dispatches <= NVD_RMAPI_MAX_DISPATCHES &&
+                validate_samples(base, &d->samples, d->shader, NULL, &pairs);
             uint64_t threads = 1, smem = d->shader ? d->shader->info.static_threadgroup_memory_length : 0;
             uint32_t mask = 0;
             for (unsigned axis = 0; axis < 3; axis++) {
@@ -1477,6 +1587,7 @@ rmapi_submit(nvd_backend_t *base,
             break;
         }
         case NVD_CMD_CLEAR_COLOR: {
+            clears++;
             const nvd_cmd_clear_color_t *c = &cmd->u.clear_color;
             uint64_t span = (uint64_t)c->row_pitch * c->height;
             valid = c->buffer && !c->buffer->imported_source && c->width && c->height && c->width <= 16384 && c->height <= 16384 &&
@@ -1490,28 +1601,19 @@ rmapi_submit(nvd_backend_t *base,
             const nvd_cmd_draw_triangles_t *d = &cmd->u.draw;
             const nvd_cmd_clear_color_t *c = &d->target;
             uint64_t span = (uint64_t)c->row_pitch * c->height;
-            valid = ++draws <= NVD_Q_MAX_DRAWS && d->vertex && d->fragment && d->vertex->info.stage == 1 && d->fragment->info.stage == 2 &&
+            valid = ++draws <= NVD_Q_POOL_PAIRS && d->vertex && d->fragment && d->vertex->info.stage == 1 && d->fragment->info.stage == 2 &&
                 d->vertex_count >= 3 && (d->triangle_strip || d->vertex_count % 3 == 0) && d->first_vertex <= UINT32_MAX - d->vertex_count &&
                 c->buffer && !c->buffer->imported_source && c->width && c->height && c->width <= 16384 && c->height <= 16384 &&
                 c->row_pitch >= c->width * 4 && c->row_pitch < (1U << 28) && !(c->row_pitch & 127) &&
                 c->offset <= c->buffer->length && span <= c->buffer->length - c->offset &&
                 !((c->buffer->mem.gpu_va + c->offset) & 127);
-            if (d->scissor.enabled)
-                valid = valid && d->scissor.x <= c->width && d->scissor.y <= c->height &&
-                    d->scissor.width <= c->width - d->scissor.x &&
-                    d->scissor.height <= c->height - d->scissor.y;
-            if (valid && d->fragment->samples_texture_0) {
-                const nvd_fragment_sample_t *sample = &d->fragment_sample;
-                uint64_t src_span = (uint64_t)sample->row_pitch * sample->height;
-                valid = sample->sampler_bound && sample->buffer && sample->width && sample->height &&
-                    sample->width <= 16384 && sample->height <= 16384 &&
-                    sample->row_pitch >= sample->width * 4 && sample->row_pitch < (1U << 22) &&
-                    !(sample->row_pitch & 31) && sample->offset <= sample->buffer->length &&
-                    src_span <= sample->buffer->length - sample->offset &&
-                    !((sample->buffer->mem.gpu_va + sample->offset) & 31);
-                if (valid && sample->buffer == c->buffer)
-                    valid = sample->offset + src_span <= c->offset || c->offset + span <= sample->offset;
+            valid = valid && d->state.scissor_count <= NVD_MAX_VIEWPORTS;
+            for (unsigned j = 0; valid && j < d->state.scissor_count; j++) {
+                const nvd_scissor_rect_t *r = &d->state.scissors[j];
+                valid = r->x <= c->width && r->y <= c->height &&
+                    r->width <= c->width - r->x && r->height <= c->height - r->y;
             }
+            valid = valid && validate_samples(base, &d->samples, d->fragment, c, &pairs);
             for (unsigned stage = 0; stage < 2; stage++) {
                 const nvd_buffer_binding_t *bindings = stage ? d->fragment_buffers : d->vertex_buffers;
                 uint32_t mask = 0;
@@ -1542,7 +1644,8 @@ rmapi_submit(nvd_backend_t *base,
     }
 
     for (size_t i = 0; i < cmd_count; i++) {
-        if ((cmds[i].type == NVD_CMD_CLEAR_COLOR || cmds[i].type == NVD_CMD_DRAW_TRIANGLES) && !q->h_graphics) {
+        if ((cmds[i].type == NVD_CMD_CLEAR_COLOR || cmds[i].type == NVD_CMD_DRAW_TRIANGLES ||
+             (cmds[i].type == NVD_CMD_MEMORY_BARRIER && cmds[i].u.barrier.render)) && !q->h_graphics) {
             nvd_rm_alloc_t req = {0};
             req.h_root = b->h_client;
             req.h_parent = q->h_channel;
@@ -1559,7 +1662,7 @@ rmapi_submit(nvd_backend_t *base,
     /* Allocate a 256-byte-aligned pushbuffer slice from the queue's ring. */
     // The submit lock and synchronous fence make the full ring reusable.
     // Keep short slices for small submissions and the existing wrap tests.
-    const uint64_t pb_slice_bytes = draws > 2 ? NVD_Q_PB_RING_BYTES :
+    const uint64_t pb_slice_bytes = draws > 2 || clears > 1 || pairs > 2 ? NVD_Q_PB_RING_BYTES :
         (uint64_t)NVD_RMAPI_MAX_PB_DWORDS * sizeof(uint32_t);
     if (q->pb_cursor + pb_slice_bytes > NVD_Q_PB_RING_BYTES)
         q->pb_cursor = 0;
@@ -1593,9 +1696,17 @@ rmapi_submit(nvd_backend_t *base,
     rec.sem_gpu_va = sem_gpu_va;
     rec.qmd_sem_gpu_va = qmd_sem_gpu_va;
 
-    unsigned sampled_draws = 0;
+    unsigned next_pair = 0;
     for (size_t i = 0; i < cmd_count; i++) {
         const nvd_cmd_t *cmd = &cmds[i];
+        nvd_sample_pools_t pools = {0};
+        const nvd_sample_bindings_t *samples = cmd->type == NVD_CMD_DRAW_TRIANGLES ? &cmd->u.draw.samples :
+            cmd->type == NVD_CMD_COMPUTE_DISPATCH ? &cmd->u.compute.samples : NULL;
+        if (samples && !encode_sample_pools(q, samples, &next_pair, &pools)) {
+            snprintf(g_backend_error, sizeof(g_backend_error), "Invalid sample descriptor in command %zu", i);
+            pthread_mutex_unlock(&b->lock);
+            return NVD_RMAPI_ERROR_INVALID_COMMAND;
+        }
         switch (cmd->type) {
         case NVD_CMD_BLIT_COPY_BUFFER: {
             const nvd_cmd_blit_copy_buffer_t *c = &cmd->u.blit_copy;
@@ -1699,7 +1810,8 @@ rmapi_submit(nvd_backend_t *base,
                 return -7;
             }
 
-            if (!nvd_pushbuf_emit_compute_dispatch(&pb, qmd_gpu_va, true)) {
+            if ((pools.tic && !nvd_pushbuf_emit_compute_pools(&pb, &pools)) ||
+                !nvd_pushbuf_emit_compute_dispatch(&pb, qmd_gpu_va, true)) {
                 pthread_mutex_unlock(&b->lock);
                 return -8;
             }
@@ -1721,6 +1833,11 @@ rmapi_submit(nvd_backend_t *base,
             break;
         }
         case NVD_CMD_MEMORY_BARRIER:
+            if (cmd->u.barrier.render) {
+                if (nvd_pushbuf_emit_3d_barrier(&pb)) break;
+                pthread_mutex_unlock(&b->lock);
+                return NVD_RMAPI_ERROR_INVALID_COMMAND;
+            }
             if (!nvd_pushbuf_emit_compute_wfi(&pb) ||
                 !nvd_pushbuf_emit_invalidate_shader_caches(&pb, false, true, true, true)) {
                 pthread_mutex_unlock(&b->lock);
@@ -1738,26 +1855,6 @@ rmapi_submit(nvd_backend_t *base,
         }
         case NVD_CMD_DRAW_TRIANGLES: {
             const nvd_cmd_draw_triangles_t *d = &cmd->u.draw;
-            uint64_t texture_pool = 0, sampler_pool = 0;
-            if (d->fragment->samples_texture_0) {
-                const nvd_fragment_sample_t *sample = &d->fragment_sample;
-                // Submission waits for a fence before the queue-local tables are reused.
-                uint64_t offset = NVD_Q_OFF_DRAW_POOLS + sampled_draws++ * 2 * NVD_Q_DRAW_POOL_BYTES;
-                uint32_t *tic = (uint32_t *)((uint8_t *)q->ring.cpu_ptr + offset);
-                uint32_t *tsc = (uint32_t *)((uint8_t *)tic + NVD_Q_DRAW_POOL_BYTES);
-                memset(tic, 0, NVD_Q_DRAW_POOL_BYTES);
-                memset(tsc, 0, NVD_Q_DRAW_POOL_BYTES);
-                if (!nvd_nil_linear_texture_descriptor(sample->buffer->mem.gpu_va + sample->offset,
-                        sample->width, sample->height, sample->row_pitch, sample->bgra,
-                        tic + 8 * NVD_AIR_SAMPLE_POOL_INDEX) ||
-                    !nvd_encode_sampler(&sample->sampler, tsc + 8 * NVD_AIR_SAMPLE_POOL_INDEX)) {
-                    snprintf(g_backend_error, sizeof(g_backend_error), "Could not encode texture or sampler descriptor");
-                    pthread_mutex_unlock(&b->lock);
-                    return NVD_RMAPI_ERROR_INVALID_COMMAND;
-                }
-                texture_pool = q->ring.gpu_va + offset;
-                sampler_pool = texture_pool + NVD_Q_DRAW_POOL_BYTES;
-            }
             uint64_t cbva[2];
             for (unsigned stage = 0; stage < 2; stage++) {
                 uint32_t slot = next_cb0_slot;
@@ -1778,7 +1875,7 @@ rmapi_submit(nvd_backend_t *base,
                     d->vertex->info.num_gprs, d->fragment->info.num_gprs,
                     cbva[0], cbva[1], d->first_vertex, d->vertex_count,
                     d->triangle_strip, d->premultiplied_alpha, draw_sem_gpu_va,
-                    texture_pool, sampler_pool, NVD_AIR_SAMPLE_POOL_INDEX, &d->scissor, &d->viewport)) {
+                    &pools, &d->state)) {
                 snprintf(g_backend_error, sizeof(g_backend_error),
                     "Could not encode draw (%zu of %zu pushbuffer dwords used)", pb.count, pb.capacity);
                 pthread_mutex_unlock(&b->lock);

@@ -205,6 +205,7 @@ static uint64_t nvdTransferRate(io_service_t accelerator)
 - (MTLSize)maxThreadsPerThreadgroup
 {
     NSUInteger m = _info.max_threads_per_threadgroup ? _info.max_threads_per_threadgroup : 1024;
+    // SM75 per-axis limits, also reported by NVMTLDevice.mm::maxThreadsPerThreadgroup.
     return MTLSizeMake(m, m, 64);
 }
 
@@ -281,29 +282,57 @@ static uint64_t nvdTransferRate(io_service_t accelerator)
 
 - (BOOL)supportsFamily:(MTLGPUFamily)gpuFamily
 {
-    (void)gpuFamily;
-    // A Metal family promises every required feature in that family. This
-    // driver currently exposes a tested graphics/compute subset and does
-    // not yet meet a complete family, including Common1 or Mac2.
-    return NO;
+    // Desktop compatibility profile for TU106. See Metal/MTLDevice.h and
+    // NVMTLDevice.mm::supportsFamily:. Optional features are queried below.
+    switch (gpuFamily) {
+    case MTLGPUFamilyCommon1:
+    case MTLGPUFamilyCommon2:
+    case MTLGPUFamilyCommon3:
+    case MTLGPUFamilyMac1:
+    case MTLGPUFamilyMac2:
+        return YES;
+    default:
+        return NO;
+    }
 }
 
 - (BOOL)supportsFeatureSet:(MTLFeatureSet)featureSet
 {
-    (void)featureSet;
-    return NO;
+    switch (featureSet) {
+    case MTLFeatureSet_macOS_GPUFamily1_v1:
+    case MTLFeatureSet_macOS_GPUFamily1_v2:
+    case MTLFeatureSet_macOS_GPUFamily1_v3:
+    case MTLFeatureSet_macOS_GPUFamily1_v4:
+    case MTLFeatureSet_macOS_GPUFamily2_v1:
+        return YES;
+    default:
+        return NO;
+    }
 }
 
-- (BOOL)isDepth24Stencil8PixelFormatSupported
-{
-    // The render encoder currently supports color attachments only.
-    return NO;
-}
-
+// NVMTLDevice.mm::supportsSampleCount: and nvd_nil_layout.c support these
+// TU106 texture layouts. NVDMTLPipeline.m still requires single-sample draws.
 - (BOOL)supportsTextureSampleCount:(NSUInteger)sampleCount
 {
-    return sampleCount == 1;
+    return sampleCount == 1 || sampleCount == 2 || sampleCount == 4 || sampleCount == 8;
 }
+
+- (BOOL)supportsSampleCount:(NSUInteger)sampleCount
+{
+    return [self supportsTextureSampleCount:sampleCount];
+}
+
+// Only direct bindings and color attachments are implemented. MTLDevice.h
+// has no "none" tier for argument buffers. Do not opt into Tier 2.
+- (MTLReadWriteTextureTier)readWriteTextureSupport { return MTLReadWriteTextureTierNone; }
+- (MTLArgumentBuffersTier)argumentBuffersSupport { return MTLArgumentBuffersTier1; }
+- (BOOL)areRasterOrderGroupsSupported { return NO; }
+- (BOOL)isDepth24Stencil8PixelFormatSupported { return NO; }
+- (BOOL)supportsBCTextureCompression { return NO; }
+- (BOOL)isBCTextureCompressionSupported { return self.supportsBCTextureCompression; }
+- (BOOL)supportsRaytracing { return NO; }
+- (BOOL)supportsRaytracingFromRender { return NO; }
+- (BOOL)supportsMeshShaders { return NO; }
 
 #pragma mark - Command Queues
 

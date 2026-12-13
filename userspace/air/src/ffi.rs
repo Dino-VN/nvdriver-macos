@@ -1057,6 +1057,28 @@ mod compiler {
         count: usize,
     }
     #[repr(C)]
+    pub struct FunctionConstant {
+        index: u32,
+        data: *const u8,
+        byte_size: u32,
+    }
+    #[repr(C)]
+    pub struct LinkedFunctionC {
+        name: *const c_char,
+        symbol: *const c_char,
+        bitcode: *const u8,
+        bitcode_len: usize,
+        function_constants: *const FunctionConstant,
+        function_constant_count: usize,
+    }
+    #[repr(C)]
+    pub struct SpecializeOptions {
+        function_constants: *const FunctionConstant,
+        function_constant_count: usize,
+        linked_functions: *const LinkedFunctionC,
+        linked_function_count: usize,
+    }
+    #[repr(C)]
     #[derive(Default)]
     pub struct CompileResult {
         sass_code: *mut u8,
@@ -1072,6 +1094,39 @@ mod compiler {
         nak_asm: *mut c_char,
     }
 
+    // SAFETY: caller ensures `ptr` is valid for `count` FunctionConstant records
+    // and each record's `data` is valid for `byte_size` readable bytes.
+    unsafe fn decode_fcs<'a>(
+        ptr: *const FunctionConstant,
+        count: usize,
+    ) -> Result<Vec<crate::specialize::FunctionConstantValue<'a>>, String> {
+        if count == 0 {
+            return Ok(Vec::new());
+        }
+        if ptr.is_null() || count > isize::MAX as usize / size_of::<FunctionConstant>() {
+            return Err("invalid function constant array".into());
+        }
+        // SAFETY: validated non-null and bounded above.
+        let raw = unsafe { slice::from_raw_parts(ptr, count) };
+        let mut out = Vec::with_capacity(count);
+        for fc in raw {
+            let data = if fc.byte_size == 0 {
+                &[][..]
+            } else {
+                if fc.data.is_null() {
+                    return Err("null function constant data".into());
+                }
+                // SAFETY: caller keeps function constant data live for this call.
+                unsafe { slice::from_raw_parts(fc.data, fc.byte_size as usize) }
+            };
+            out.push(crate::specialize::FunctionConstantValue {
+                index: fc.index,
+                data,
+            });
+        }
+        Ok(out)
+    }
+
     /// # Safety
     /// C callers must supply live input buffers, an optional NUL-terminated name,
     /// and disjoint writable outputs as documented in nvd_air_compiler.h.
@@ -1085,6 +1140,7 @@ mod compiler {
         stage: u32,
         opts: *const CompileOptions,
         tg: *const ThreadgroupMemory,
+        spec: *const SpecializeOptions,
         out: *mut CompileResult,
         scratch: *mut u32,
         header: *mut u32,
@@ -1092,7 +1148,7 @@ mod compiler {
         err: *mut c_char,
         err_len: usize,
     ) -> bool {
-        use crate::{nir_ffi::Stage, pipeline};
+        use crate::{nir_ffi::Stage, pipeline, specialize::LinkedFunction};
         // SAFETY: C supplies writable result storage, or null for optional outputs.
         unsafe {
             if !scratch.is_null() {
@@ -1115,9 +1171,12 @@ mod compiler {
                 2 => Stage::Fragment,
                 _ => return Err("invalid shader stage".into()),
             };
+            let mut root_fcs = Vec::new();
+            let mut linked_fcs: Vec<Vec<crate::specialize::FunctionConstantValue<'_>>> = Vec::new();
+            let mut linked_meta: Vec<(&str, Option<&str>, &[u8])> = Vec::new();
             // SAFETY: caller keeps these C inputs alive through compilation. Null
             // options select defaults, and lengths are checked before slicing.
-            let (data, name, options) = unsafe {
+            let (data, name, mut options) = unsafe {
                 let data = slice::from_raw_parts(bytes, len);
                 let name = if entry.is_null() {
                     None
@@ -1140,8 +1199,64 @@ mod compiler {
                     }
                     options.threadgroup_lengths = slice::from_raw_parts(tg.lengths, tg.count);
                 }
+                if let Some(spec) = spec.as_ref() {
+                    root_fcs = decode_fcs(spec.function_constants, spec.function_constant_count)?;
+                    if spec.linked_function_count != 0 {
+                        if spec.linked_functions.is_null()
+                            || spec.linked_function_count
+                                > isize::MAX as usize / size_of::<LinkedFunctionC>()
+                        {
+                            return Err("invalid linked functions array".into());
+                        }
+                        let raw_lf = slice::from_raw_parts(
+                            spec.linked_functions,
+                            spec.linked_function_count,
+                        );
+                        for lf in raw_lf {
+                            if lf.bitcode.is_null()
+                                || lf.bitcode_len < 4
+                                || lf.bitcode_len > isize::MAX as usize
+                            {
+                                return Err("invalid linked function bitcode".into());
+                            }
+                            let lf_name = if lf.name.is_null() {
+                                ""
+                            } else {
+                                CStr::from_ptr(lf.name)
+                                    .to_str()
+                                    .map_err(|_| "invalid UTF-8 linked function name")?
+                            };
+                            let lf_sym = if lf.symbol.is_null() {
+                                None
+                            } else {
+                                Some(
+                                    CStr::from_ptr(lf.symbol)
+                                        .to_str()
+                                        .map_err(|_| "invalid UTF-8 linked symbol name")?,
+                                )
+                            };
+                            let lf_bc = slice::from_raw_parts(lf.bitcode, lf.bitcode_len);
+                            let fcs =
+                                decode_fcs(lf.function_constants, lf.function_constant_count)?;
+                            linked_meta.push((lf_name, lf_sym, lf_bc));
+                            linked_fcs.push(fcs);
+                        }
+                    }
+                }
                 (data, name, options)
             };
+            let linked_storage: Vec<LinkedFunction<'_>> = linked_meta
+                .iter()
+                .zip(linked_fcs.iter())
+                .map(|(&(lf_name, lf_sym, lf_bc), fcs)| LinkedFunction {
+                    name: lf_name,
+                    symbol: lf_sym,
+                    bitcode: lf_bc,
+                    function_constants: fcs.as_slice(),
+                })
+                .collect();
+            options.function_constants = root_fcs.as_slice();
+            options.linked_functions = linked_storage.as_slice();
             let compiled = pipeline::compile_sm75(data, name, stage, &options)?;
             let info = compiled.info;
             if info.slm_size != 0 && scratch.is_null() {

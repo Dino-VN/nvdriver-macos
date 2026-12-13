@@ -65,6 +65,28 @@ typedef struct nvd_air_threadgroup_memory {
     size_t count;
 } nvd_air_threadgroup_memory_t;
 
+typedef struct nvd_air_function_constant {
+    uint32_t index;                /* Metal [[function_constant(index)]] */
+    const uint8_t *data;           /* Raw little-endian constant value bytes */
+    uint32_t byte_size;
+} nvd_air_function_constant_t;
+
+typedef struct nvd_air_linked_function {
+    const char *name;              /* Visible name referenced by caller (without .MTL_VISIBLE_FN_REF) */
+    const char *symbol;            /* Optional symbol name in bitcode (NULL => match name) */
+    const uint8_t *bitcode;        /* AIR bitcode buffer (0x0B17C0DE wrapper or raw BC\xC0\xDE) */
+    size_t bitcode_len;
+    const nvd_air_function_constant_t *function_constants;
+    size_t function_constant_count;
+} nvd_air_linked_function_t;
+
+typedef struct nvd_air_specialize_opts {
+    const nvd_air_function_constant_t *function_constants;
+    size_t function_constant_count;
+    const nvd_air_linked_function_t *linked_functions;
+    size_t linked_function_count;
+} nvd_air_specialize_opts_t;
+
 /* Compile with caller-supplied lengths for dynamic threadgroup pointers.
  * Pass NULL for threadgroup if the shader has no dynamic allocations.
  * out_scratch_bytes receives the private memory requirement per thread.
@@ -73,6 +95,16 @@ typedef struct nvd_air_threadgroup_memory {
 bool nvd_air_compile_compute_sm75_with_memory(
     const uint8_t *air_bytes, size_t air_len, const char *entry_name,
     const nvd_air_compile_opts_t *opts, const nvd_air_threadgroup_memory_t *threadgroup,
+    nvd_air_compile_result_t *out_result, uint32_t *out_scratch_bytes,
+    char *err_buf, size_t err_buf_len);
+
+/* Compile a compute kernel with optional function-constant specialization,
+ * linked visible functions (MTLComputePipelineDescriptor.linkedFunctions),
+ * and dynamic threadgroup memory lengths. */
+bool nvd_air_compile_compute_sm75_specialized(
+    const uint8_t *air_bytes, size_t air_len, const char *entry_name,
+    const nvd_air_compile_opts_t *opts, const nvd_air_threadgroup_memory_t *threadgroup,
+    const nvd_air_specialize_opts_t *specialize,
     nvd_air_compile_result_t *out_result, uint32_t *out_scratch_bytes,
     char *err_buf, size_t err_buf_len);
 

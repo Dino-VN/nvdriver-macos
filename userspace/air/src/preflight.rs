@@ -577,11 +577,79 @@ fn call(
     if name == "air.get_read_sampler" && args.is_empty() {
         return Ok(());
     }
+    if (name.starts_with("air.get_null_texture_") || name.starts_with("air.get_null_sampler"))
+        && args.is_empty()
+    {
+        return Ok(());
+    }
+    if name.starts_with("air.is_null_texture_") && args.len() == 1 {
+        return Ok(());
+    }
+    if name.starts_with("air.is_uniform") && args.len() == 1 {
+        return if *result == AirType::Int(1) || arg(0)? == result {
+            Ok(())
+        } else {
+            Err(invalid())
+        };
+    }
+    if (name.starts_with("air.is_function_constant_defined")
+        || name.starts_with("air.normalize_function_constant_predicate"))
+        && args.len() == 1
+    {
+        return Ok(());
+    }
     if provenance::marker(name) || name == "llvm.assume" {
         return Ok(());
     }
     let Some(air) = name.strip_prefix("air.") else {
         return match name {
+            _ if name.starts_with("llvm.expect.") && args.len() == 2 => {
+                if arg(0)? == result {
+                    Ok(())
+                } else {
+                    Err(invalid())
+                }
+            }
+            _ if ["llvm.umax.", "llvm.umin.", "llvm.smax.", "llvm.smin."]
+                .iter()
+                .any(|p| name.starts_with(p)) =>
+            {
+                if args.len() == 2
+                    && !result.is_float_or_float_vec()
+                    && shape(result).is_some()
+                    && arg(0)? == result
+                    && arg(1)? == result
+                {
+                    Ok(())
+                } else {
+                    Err(invalid())
+                }
+            }
+            _ if ["llvm.abs.", "llvm.ctlz.", "llvm.cttz."]
+                .iter()
+                .any(|p| name.starts_with(p)) =>
+            {
+                if args.len() == 2
+                    && !result.is_float_or_float_vec()
+                    && shape(result).is_some()
+                    && arg(0)? == result
+                {
+                    Ok(())
+                } else {
+                    Err(invalid())
+                }
+            }
+            _ if name.starts_with("llvm.ctpop.") || name.starts_with("llvm.bitreverse.") => {
+                if args.len() == 1
+                    && !result.is_float_or_float_vec()
+                    && shape(result).is_some()
+                    && arg(0)? == result
+                {
+                    Ok(())
+                } else {
+                    Err(invalid())
+                }
+            }
             _ if name.starts_with("llvm.fma.") || name.starts_with("llvm.fmuladd.") => {
                 if args.len() == 3
                     && result.is_float_or_float_vec()
@@ -1039,10 +1107,9 @@ fn check_kernel(
                     Resource::Texture => 128,
                     Resource::Sampler => 16,
                 };
-                if arg.buffer_index >= limit
-                    || !bindings.insert((kind, arg.buffer_index))
-                    || bindings.len() > 64
-                {
+                let dup = !bindings.insert((kind, arg.buffer_index))
+                    && !(entry.is_some() && kind == Resource::Buffer);
+                if arg.buffer_index >= limit || dup || bindings.len() > 64 {
                     return Err(error(
                         InvalidBinding,
                         format!(

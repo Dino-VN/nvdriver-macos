@@ -66,6 +66,23 @@ parse_threadgroup_length(const char *arg, uint32_t *lengths, size_t count)
 }
 
 static bool
+parse_fc_arg(const char *arg, uint32_t *out_index, uint32_t *out_val)
+{
+   char *end;
+   errno = 0;
+   unsigned long index = strtoul(arg, &end, 0);
+   if (errno || end == arg || *end != ':' || index > UINT32_MAX)
+      return false;
+   const char *val_arg = end + 1;
+   unsigned long val = strtoul(val_arg, &end, 0);
+   if (errno || end == val_arg || *end || val > UINT32_MAX)
+      return false;
+   *out_index = (uint32_t)index;
+   *out_val = (uint32_t)val;
+   return true;
+}
+
+static bool
 write_sass(const char *path, const uint8_t *code, uint32_t code_size)
 {
    FILE *f = fopen(path, "wb");
@@ -95,6 +112,17 @@ main(int argc, char **argv)
       .count = sizeof(threadgroup_lengths) / sizeof(threadgroup_lengths[0]),
    };
    const char threadgroup_opt[] = "--threadgroup-bytes=";
+   const char fc_opt[] = "--fc=";
+   const char link_opt[] = "--link=";
+   nvd_air_function_constant_t fcs[64];
+   uint32_t fc_values[64];
+   size_t fc_count = 0;
+   nvd_air_linked_function_t linked[32];
+   uint8_t *linked_bufs[32] = {0};
+   char *linked_names[32] = {0};
+   size_t linked_count = 0;
+   memset(fcs, 0, sizeof(fcs));
+   memset(linked, 0, sizeof(linked));
 
    for (int i = 1; i < argc; i++) {
       if (strcmp(argv[i], "--dump-air") == 0) {
@@ -107,6 +135,42 @@ main(int argc, char **argv)
             fprintf(stderr, "Invalid threadgroup allocation: %s\n", argv[i]);
             return EXIT_FAILURE;
          }
+      } else if (strncmp(argv[i], fc_opt, sizeof(fc_opt) - 1) == 0) {
+         uint32_t idx = 0, val = 0;
+         if (fc_count >= 64 || !parse_fc_arg(argv[i] + sizeof(fc_opt) - 1, &idx, &val)) {
+            fprintf(stderr, "Invalid function constant: %s\n", argv[i]);
+            return EXIT_FAILURE;
+         }
+         fc_values[fc_count] = val;
+         fcs[fc_count].index = idx;
+         fcs[fc_count].data = (const uint8_t *)&fc_values[fc_count];
+         fcs[fc_count].byte_size = sizeof(uint32_t);
+         fc_count++;
+      } else if (strncmp(argv[i], link_opt, sizeof(link_opt) - 1) == 0) {
+         const char *spec = argv[i] + sizeof(link_opt) - 1;
+         const char *colon = strchr(spec, ':');
+         if (linked_count >= 32 || !colon || colon == spec || !colon[1]) {
+            fprintf(stderr, "Invalid linked function (expected NAME:FILE.air): %s\n", argv[i]);
+            return EXIT_FAILURE;
+         }
+         size_t nlen = (size_t)(colon - spec);
+         char *lname = malloc(nlen + 1);
+         if (!lname)
+            return EXIT_FAILURE;
+         memcpy(lname, spec, nlen);
+         lname[nlen] = '\0';
+         size_t lsize = 0;
+         uint8_t *lbuf = read_file_all(colon + 1, &lsize);
+         if (!lbuf) {
+            free(lname);
+            return EXIT_FAILURE;
+         }
+         linked_names[linked_count] = lname;
+         linked_bufs[linked_count] = lbuf;
+         linked[linked_count].name = lname;
+         linked[linked_count].bitcode = lbuf;
+         linked[linked_count].bitcode_len = lsize;
+         linked_count++;
       } else if (!in_path) {
          in_path = argv[i];
       } else if (!out_path) {
@@ -122,7 +186,7 @@ main(int argc, char **argv)
    if (!in_path || !out_path) {
       fprintf(stderr,
               "Usage: %s INPUT.air OUTPUT.sass [KERNEL_NAME] [--dump-air] [--dump-nir] "
-              "[--threadgroup-bytes=INDEX:SIZE ...]\n",
+              "[--threadgroup-bytes=INDEX:SIZE ...] [--fc=INDEX:U32 ...] [--link=NAME:FILE.air ...]\n",
               argv[0]);
       return EXIT_FAILURE;
    }
@@ -207,11 +271,19 @@ main(int argc, char **argv)
    uint32_t scratch_bytes = 0;
    err_buf[0] = '\0';
 
+   const nvd_air_specialize_opts_t specialize = {
+      .function_constants = fc_count ? fcs : NULL,
+      .function_constant_count = fc_count,
+      .linked_functions = linked_count ? linked : NULL,
+      .linked_function_count = linked_count,
+   };
+
    bool ok;
    if (stage == 0) {
-      ok = nvd_air_compile_compute_sm75_with_memory(air_bytes, air_len, entry_name, &opts,
-                                                    &threadgroup, &res, &scratch_bytes,
-                                                    err_buf, sizeof(err_buf));
+      ok = nvd_air_compile_compute_sm75_specialized(
+         air_bytes, air_len, entry_name, &opts, &threadgroup,
+         (fc_count || linked_count) ? &specialize : NULL,
+         &res, &scratch_bytes, err_buf, sizeof(err_buf));
    } else {
       nvd_air_graphics_result_t graphics;
       ok = nvd_air_compile_graphics_sm75_with_options(air_bytes, air_len, entry_name,
@@ -250,5 +322,9 @@ main(int argc, char **argv)
 
 cleanup:
    nvd_air_compile_result_free(&res);
+   for (size_t i = 0; i < linked_count; i++) {
+      free(linked_bufs[i]);
+      free(linked_names[i]);
+   }
    return exit_code;
 }

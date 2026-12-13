@@ -108,6 +108,11 @@ if [[ "${1:-}" == --test-air ]]; then
             "$capture" "$bundle" "$AIR_DIR/tools/builtin_smoke.metal" \
             "$shader" "$AIR_BUILD/$shader.air"
       done
+      for shader in prefixPrimary_f prefixSecondary_f prefixTertiary_f postfixPrimary_f; do
+         sandbox-exec -p '(version 1) (allow default) (deny iokit-open)' \
+            "$capture" "$bundle" "$AIR_DIR/tools/mps_ndarray_io.metal" \
+            "$shader" "$AIR_BUILD/mps_${shader}.air"
+      done
    fi
    cc -std=c11 -O2 -Wall -Wextra -Werror -I"$AIR_DIR/include" \
       "$AIR_DIR/tools/compiler_smoke.c" \

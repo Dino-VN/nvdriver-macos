@@ -1,12 +1,18 @@
 // SPDX-License-Identifier: MIT
 //! Offline SM75 pipeline. Mesa objects never escape this call.
-use crate::{cfg::Cfg, lower_air, metadata, nir_ffi as nir, parser, preflight};
+use crate::{
+    cfg::Cfg,
+    lower_air, metadata, nir_ffi as nir, parser, preflight,
+    specialize::{self, FunctionConstantValue, LinkedFunction},
+};
 use std::sync::Mutex;
 
 #[derive(Default)]
 pub struct Options<'a> {
     pub workgroup_size: [u32; 3],
     pub threadgroup_lengths: &'a [u32],
+    pub function_constants: &'a [FunctionConstantValue<'a>],
+    pub linked_functions: &'a [LinkedFunction<'a>],
     pub want_nak_asm: bool,
     pub dump_nir: bool,
 }
@@ -56,6 +62,13 @@ pub fn compile_sm75(
         return Err("AIR entry stage does not match the requested shader stage".into());
     }
     crate::lower_texture::fold_sample_wrapper(bytes, k, ep, &md.function_constants)?;
+    specialize::specialize_kernel(
+        bytes,
+        k,
+        &md.function_constants,
+        opts.function_constants,
+        opts.linked_functions,
+    )?;
     let device = preflight::Device::default();
     preflight::validate_entry(k, device, Some(ep)).map_err(|e| e.to_string())?;
     let plan = Cfg::from_air(&k.blocks)

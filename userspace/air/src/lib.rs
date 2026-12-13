@@ -28,6 +28,7 @@ pub mod parser;
 pub mod pipeline;
 pub mod preflight;
 pub mod provenance;
+pub mod specialize;
 
 #[allow(unsafe_code)]
 pub mod ffi;

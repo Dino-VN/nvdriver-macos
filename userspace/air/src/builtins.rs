@@ -14,11 +14,44 @@ pub(crate) fn math<'id>(
     args: &[NirDef<'id>],
 ) -> Result<NirDef<'id>> {
     let bad = || format!("unsupported AIR intrinsic or operands @{name}");
+    let (bits, c) = shape(ty)?;
+    let float = ty.is_float_or_float_vec();
+    if let Some(llvm_op) = name.strip_prefix("llvm.") {
+        let base = llvm_op.split('.').next().unwrap_or_default();
+        match (base, args) {
+            ("expect", [x, _]) => return Ok(*x),
+            ("umax", [x, y]) => return alu(b, "umax", &[*x, *y]),
+            ("umin", [x, y]) => return alu(b, "umin", &[*x, *y]),
+            ("smax", [x, y]) => return alu(b, "imax", &[*x, *y]),
+            ("smin", [x, y]) => return alu(b, "imin", &[*x, *y]),
+            ("abs", [x, _]) => return alu(b, "iabs", &[*x]),
+            ("ctpop", [x]) => return alu(b, "bit_count", &[*x]),
+            ("bitreverse", [x]) => return alu(b, "bitfield_reverse", &[*x]),
+            ("ctlz" | "cttz", [x, _]) if !float && bits == 32 => {
+                let n = alu(
+                    b,
+                    if base == "ctlz" {
+                        "ufind_msb"
+                    } else {
+                        "find_lsb"
+                    },
+                    &[*x],
+                )?;
+                if base == "ctlz" {
+                    let last = b.imm_uint(31);
+                    return alu(b, "isub", &[last, n]);
+                }
+                let zero = b.imm_uint(0);
+                let empty = alu(b, "ieq", &[*x, zero])?;
+                let width = b.imm_uint(32);
+                return alu(b, "bcsel", &[empty, width, n]);
+            }
+            _ => {}
+        }
+    }
     let (_, suffix) = name.split_once('.').ok_or_else(bad)?;
     let (op, overload) = suffix.split_once('.').ok_or_else(bad)?;
     let op = crate::preflight::math_op(op);
-    let (bits, c) = shape(ty)?;
-    let float = ty.is_float_or_float_vec();
     let unsigned = overload.starts_with("u.");
     let (min, max) = if float {
         ("fmin", "fmax")

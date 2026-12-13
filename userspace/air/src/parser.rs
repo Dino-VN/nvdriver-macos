@@ -632,13 +632,35 @@ fn parse_function_body(
                             Some(AirType::Pointer { addr_space, .. }) => *addr_space,
                             _ => 1,
                         };
-                        let pointee = src_elem_ty
-                            .gep_index_types()
-                            .nth(indices.len().saturating_sub(1))
-                            .cloned()
-                            .unwrap_or(AirType::Opaque);
+                        let mut cur_ty = &src_elem_ty;
+                        for (pos, &idx_vid) in indices.iter().enumerate() {
+                            if pos == 0 {
+                                continue;
+                            }
+                            cur_ty = match cur_ty {
+                                AirType::Struct { fields, .. } => {
+                                    let field_idx = match values
+                                        .get(idx_vid as usize)
+                                        .and_then(|v| v.constant.as_ref())
+                                    {
+                                        Some(AirConstant::Null) => Some(0usize),
+                                        Some(AirConstant::Int(n)) if *n >= 0 => {
+                                            usize::try_from(*n).ok()
+                                        }
+                                        _ => None,
+                                    };
+                                    field_idx
+                                        .and_then(|i| fields.get(i))
+                                        .unwrap_or(&AirType::Opaque)
+                                }
+                                AirType::Array { elem, .. } | AirType::Vector { elem, .. } => {
+                                    elem.as_ref()
+                                }
+                                _ => &AirType::Opaque,
+                            };
+                        }
                         let res_ty = AirType::Pointer {
-                            pointee: Box::new(pointee),
+                            pointee: Box::new(cur_ty.clone()),
                             addr_space,
                         };
                         values.push(AirValue::ssa(res_ty.clone()));
@@ -1268,6 +1290,49 @@ pub(crate) fn helper_body(data: &[u8], name: &str) -> Result<(u32, Vec<AirBlock>
         module.version >= 1,
     )?;
     Ok((module.module_values.len() as u32, blocks, values))
+}
+
+/// Decoded non-prototype function in an AIR bitcode module (entry points,
+/// internal helpers, global constructors, or linked visible functions).
+#[derive(Debug, Clone)]
+pub struct AirDefinedFunction {
+    pub name: String,
+    pub ret_ty: AirType,
+    pub param_tys: Vec<AirType>,
+    pub first_arg_val_id: u32,
+    pub blocks: Vec<AirBlock>,
+    pub values: Vec<AirValue>,
+}
+
+/// Parse every defined (non-prototype) function in an AIR bitcode buffer.
+pub fn parse_defined_functions(data: &[u8]) -> Result<Vec<AirDefinedFunction>> {
+    let top = parse_bitstream(data)?;
+    let module = parse_module_records(&top)?;
+    let use_rel = module.version >= 1;
+    let first_arg_val_id = module.module_values.len() as u32;
+    let mut out = Vec::new();
+    for (decl, block) in module
+        .func_decls
+        .iter()
+        .filter(|f| !f.is_proto)
+        .zip(module.func_blocks)
+    {
+        let (blocks, values) =
+            parse_function_body(block, decl, &module.types, &module.module_values, use_rel)?;
+        let (ret_ty, param_tys) = match &decl.func_ty {
+            AirType::Function { ret, params, .. } => ((**ret).clone(), params.clone()),
+            _ => (AirType::Void, Vec::new()),
+        };
+        out.push(AirDefinedFunction {
+            name: decl.name.clone(),
+            ret_ty,
+            param_tys,
+            first_arg_val_id,
+            blocks,
+            values,
+        });
+    }
+    Ok(out)
 }
 
 /// Parse an Apple AIR bitcode buffer (either `0x0B17C0DE`-wrapped or raw `BC\xC0\xDE`)

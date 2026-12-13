@@ -246,3 +246,164 @@ fn quartzcore_switch() {
         );
     }
 }
+
+#[test]
+fn mps_ndarray_conv2d() {
+    use nvd_air::{
+        metallib::Metallib,
+        pipeline::{compile_sm75, Options},
+        specialize::{FunctionConstantValue, LinkedFunction},
+    };
+    let nda_path = "/System/Library/Frameworks/MetalPerformanceShaders.framework/Versions/A/Frameworks/MPSNDArray.framework/Versions/A/Resources/default.metallib";
+    let nda_bytes = match std::fs::read(nda_path) {
+        Ok(data) => data,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            eprintln!("Skipping MPSNDArray conv2d: MPSNDArray metallib unavailable");
+            return;
+        }
+        Err(e) => panic!("{e}"),
+    };
+    let nda_lib = Metallib::parse(&nda_bytes).unwrap();
+    let ref_size = 3u32.to_le_bytes();
+    let user_const = 0x0001_2490u32.to_le_bytes(); // NHWC/HWIO, tile4, unit stride
+    let root_fcs = [
+        FunctionConstantValue {
+            index: 122,
+            data: &ref_size,
+        },
+        FunctionConstantValue {
+            index: 124,
+            data: &user_const,
+        },
+    ];
+
+    // Standalone MPSNDArray convolution kernels (no external visible functions required).
+    for name in [
+        "ndArrayConvolution3D",
+        "AMDConvolution::ndArrayConvolution2DAMD_NHWC",
+        "AMDConvolution::ndArrayConvolution2DAMD_NCHW",
+        "ndArrayConvolution2DA14",
+    ] {
+        let Some(entry) = nda_lib.entry_by_name(name) else {
+            continue;
+        };
+        let bin = compile_sm75(
+            entry.bitcode,
+            Some(name),
+            Stage::Compute,
+            &Options {
+                function_constants: &root_fcs,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(bin.info.sm, 75);
+        assert!(bin.info.num_instrs > 0);
+        eprintln!(
+            "{name} SM{}  {} bytes  {} instructions  {} GPRs  {} B scratch",
+            bin.info.sm,
+            bin.sass.len(),
+            bin.info.num_instrs,
+            bin.info.num_gprs,
+            bin.info.slm_size
+        );
+    }
+
+    // Full ndArrayConvolution2D linked transitively with MPSCore read_f/write_f
+    // when local stitched wrapper captures are present in $NVD_BUILD/air.
+    let core_path = "/System/Library/Frameworks/MetalPerformanceShaders.framework/Versions/A/Frameworks/MPSCore.framework/Versions/A/Resources/default.metallib";
+    let home = std::env::var("HOME").unwrap_or_default();
+    let air_dir = std::env::var("NVD_BUILD")
+        .map(|b| format!("{b}/air"))
+        .unwrap_or_else(|_| format!("{home}/nvd-build/air"));
+    let (Ok(core_bytes), Ok(p0), Ok(p1), Ok(p2), Ok(post)) = (
+        std::fs::read(core_path),
+        std::fs::read(format!("{air_dir}/mps_prefixPrimary_f.air")),
+        std::fs::read(format!("{air_dir}/mps_prefixSecondary_f.air")),
+        std::fs::read(format!("{air_dir}/mps_prefixTertiary_f.air")),
+        std::fs::read(format!("{air_dir}/mps_postfixPrimary_f.air")),
+    ) else {
+        return;
+    };
+    let core_lib = Metallib::parse(&core_bytes).unwrap();
+    let (Some(conv2d), Some(read_f), Some(write_f)) = (
+        nda_lib.entry_by_name("ndArrayConvolution2D"),
+        core_lib.entry_by_name("read_f"),
+        core_lib.entry_by_name("write_f"),
+    ) else {
+        return;
+    };
+
+    let dtype_f32 = 0x1000_0020u32.to_le_bytes(); // MPSDataTypeFloat32
+    let zero_u32 = 0u32.to_le_bytes();
+    let one_u32 = 1u32.to_le_bytes();
+    let two_u32 = 2u32.to_le_bytes();
+    let zero_u16 = 0u16.to_le_bytes();
+    let zero_u8 = [0u8];
+    let r0_fcs = [
+        FunctionConstantValue { index: 3, data: &zero_u32 },
+        FunctionConstantValue { index: 4, data: &dtype_f32 },
+        FunctionConstantValue { index: 7, data: &zero_u8 },
+        FunctionConstantValue { index: 14, data: &zero_u16 },
+        FunctionConstantValue { index: 15, data: &zero_u16 },
+    ];
+    let r1_fcs = [
+        FunctionConstantValue { index: 3, data: &one_u32 },
+        FunctionConstantValue { index: 4, data: &dtype_f32 },
+        FunctionConstantValue { index: 7, data: &zero_u8 },
+        FunctionConstantValue { index: 14, data: &zero_u16 },
+        FunctionConstantValue { index: 15, data: &zero_u16 },
+    ];
+    let r2_fcs = [
+        FunctionConstantValue { index: 3, data: &two_u32 },
+        FunctionConstantValue { index: 4, data: &dtype_f32 },
+        FunctionConstantValue { index: 7, data: &zero_u8 },
+        FunctionConstantValue { index: 14, data: &zero_u16 },
+        FunctionConstantValue { index: 15, data: &zero_u16 },
+    ];
+    let w2_fcs = [
+        FunctionConstantValue { index: 3, data: &two_u32 },
+        FunctionConstantValue { index: 4, data: &dtype_f32 },
+        FunctionConstantValue { index: 7, data: &zero_u8 },
+        FunctionConstantValue { index: 14, data: &zero_u16 },
+        FunctionConstantValue { index: 15, data: &zero_u16 },
+        FunctionConstantValue { index: 16, data: &zero_u8 },
+        FunctionConstantValue { index: 17, data: &zero_u8 },
+    ];
+    let linked = [
+        LinkedFunction { name: "prefixPrimary_f", symbol: None, bitcode: &p0, function_constants: &[] },
+        LinkedFunction { name: "prefixSecondary_f", symbol: None, bitcode: &p1, function_constants: &[] },
+        LinkedFunction { name: "prefixTertiary_f", symbol: None, bitcode: &p2, function_constants: &[] },
+        LinkedFunction { name: "postfixPrimary_f", symbol: None, bitcode: &post, function_constants: &[] },
+        LinkedFunction { name: "mps_read_0", symbol: Some("read_f"), bitcode: read_f.bitcode, function_constants: &r0_fcs },
+        LinkedFunction { name: "mps_read_1", symbol: Some("read_f"), bitcode: read_f.bitcode, function_constants: &r1_fcs },
+        LinkedFunction { name: "mps_read_2", symbol: Some("read_f"), bitcode: read_f.bitcode, function_constants: &r2_fcs },
+        LinkedFunction { name: "mps_write_2", symbol: Some("write_f"), bitcode: write_f.bitcode, function_constants: &w2_fcs },
+    ];
+
+    let bin = compile_sm75(
+        conv2d.bitcode,
+        Some("ndArrayConvolution2D"),
+        Stage::Compute,
+        &Options {
+            function_constants: &root_fcs,
+            linked_functions: &linked,
+            want_nak_asm: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(bin.info.sm, 75);
+    assert!(bin.info.num_instrs > 0);
+    assert!(bin.info.num_control_barriers >= 1);
+    assert_eq!(bin.buffer_binding_mask, (1 << 0) | (1 << 23) | (1 << 29));
+    eprintln!(
+        "ndArrayConvolution2D (linked MPSCore read_f/write_f) SM{}  {} bytes  {} instructions  {} GPRs  {} barriers  {} B scratch",
+        bin.info.sm,
+        bin.sass.len(),
+        bin.info.num_instrs,
+        bin.info.num_gprs,
+        bin.info.num_control_barriers,
+        bin.info.slm_size
+    );
+}

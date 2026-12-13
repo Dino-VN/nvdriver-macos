@@ -64,6 +64,7 @@ struct Emitter<'a, 'id> {
     defs: Vec<Value<'id>>,
     locals: Vec<Vec<NirVar<'id>>>,
     shared_offsets: std::collections::HashMap<u32, u32>,
+    cbuf_table_ptrs: std::collections::HashSet<u32>,
     pc: Option<NirVar<'id>>,
     freeze_undef: bool,
 }
@@ -81,6 +82,7 @@ pub(crate) fn emit<'id>(
         k,
         ep,
         shared_offsets: Default::default(),
+        cbuf_table_ptrs: Default::default(),
         bindings: Bindings::default(),
         defs: vec![vec![]; k.values.len()],
         locals: vec![vec![]; k.values.len()],
@@ -94,6 +96,7 @@ pub(crate) fn emit<'id>(
             .any(|i| matches!(i.kind, Op::Freeze { .. })),
     };
     e.inputs(lengths)?;
+    e.propagate_cbuf_tables();
     if k.blocks.len() > 1 {
         for i in k.blocks.iter().flat_map(|bb| &bb.instrs) {
             let Some(id) = i.result_id else { continue };
@@ -113,7 +116,63 @@ pub(crate) fn emit<'id>(
 }
 
 impl<'a, 'id> Emitter<'a, 'id> {
+    fn propagate_cbuf_tables(&mut self) {
+        if self.cbuf_table_ptrs.is_empty() {
+            return;
+        }
+        loop {
+            let before = self.cbuf_table_ptrs.len();
+            for bb in &self.k.blocks {
+                for ins in &bb.instrs {
+                    let Some(res) = ins.result_id else {
+                        continue;
+                    };
+                    let derived = match &ins.kind {
+                        Op::Gep { ptr, .. } => self.cbuf_table_ptrs.contains(ptr),
+                        Op::Cast { opcode: 11, src } => self.cbuf_table_ptrs.contains(src),
+                        Op::Select {
+                            true_val,
+                            false_val,
+                            ..
+                        } => {
+                            self.cbuf_table_ptrs.contains(true_val)
+                                || self.cbuf_table_ptrs.contains(false_val)
+                        }
+                        Op::Phi { incoming } => {
+                            incoming.iter().any(|(v, _)| self.cbuf_table_ptrs.contains(v))
+                        }
+                        _ => false,
+                    };
+                    if derived {
+                        self.cbuf_table_ptrs.insert(res);
+                    }
+                }
+            }
+            if self.cbuf_table_ptrs.len() == before {
+                break;
+            }
+        }
+    }
+
     fn inputs(&mut self, lengths: &[u32]) -> Result<()> {
+        let tg_arg_count = self
+            .ep
+            .args
+            .iter()
+            .filter(|d| d.semantic == A::Threadgroup)
+            .count();
+        let has_shared_global = self
+            .k
+            .blocks
+            .iter()
+            .flat_map(|bb| &bb.instrs)
+            .flat_map(|i| provenance::operands(&i.kind))
+            .any(|id| {
+                self.k.values.get(id as usize).is_some_and(|v| {
+                    v.global.is_some()
+                        && matches!(v.ty, Ty::Pointer { addr_space: 3, .. })
+                })
+            });
         for desc in &self.ep.args {
             let a = &desc.arg;
             let id = a.value_id as usize;
@@ -146,6 +205,29 @@ impl<'a, 'id> Emitter<'a, 'id> {
                     self.bindings.buffers |= 1 << slot;
                     self.b.load_buffer_addr(slot)
                 }
+                // Metal array_ref<device/constant T*> [[buffer(slot)]]: AIR encodes
+                // it as an addrspace(0) pointer to an array of 64-bit device/constant
+                // pointers backed by consecutive cb0[slot * 8] entries.
+                A::Buffer
+                    if slot < 32
+                        && matches!(
+                            &a.ty,
+                            Ty::Pointer {
+                                pointee,
+                                addr_space: 0,
+                            } if matches!(
+                                pointee.as_ref(),
+                                Ty::Pointer {
+                                    addr_space: 1 | 2,
+                                    ..
+                                }
+                            )
+                        ) =>
+                {
+                    self.bindings.buffers |= 1 << slot;
+                    self.cbuf_table_ptrs.insert(a.value_id);
+                    self.b.imm_uint(slot * 8)
+                }
                 A::Threadgroup if self.b.stage() == Stage::Compute => {
                     let Ty::Pointer {
                         pointee,
@@ -154,20 +236,26 @@ impl<'a, 'id> Emitter<'a, 'id> {
                     else {
                         return Err("invalid threadgroup pointer".into());
                     };
-                    let len = lengths
-                        .get(slot as usize)
-                        .copied()
-                        .filter(|&n| n != 0)
-                        .ok_or_else(|| {
-                            format!("missing byte length for [[threadgroup({slot})]]")
-                        })?;
-                    let align = if a.type_align != 0 {
-                        a.type_align
+                    if lengths.iter().all(|&n| n == 0) && tg_arg_count == 1 && !has_shared_global {
+                        // Single dynamic [[threadgroup(N)]] slot with no static shared
+                        // globals starts at offset 0; runtime dispatch supplies its byte size.
+                        self.b.imm_uint(0)
                     } else {
-                        layout(pointee).ok_or("unknown threadgroup alignment")?.1
-                    };
-                    let base = compute::allocate(&mut self.bindings.shared, len, align)?;
-                    self.b.imm_uint(base)
+                        let len = lengths
+                            .get(slot as usize)
+                            .copied()
+                            .filter(|&n| n != 0)
+                            .ok_or_else(|| {
+                                format!("missing byte length for [[threadgroup({slot})]]")
+                            })?;
+                        let align = if a.type_align != 0 {
+                            a.type_align
+                        } else {
+                            layout(pointee).ok_or("unknown threadgroup alignment")?.1
+                        };
+                        let base = compute::allocate(&mut self.bindings.shared, len, align)?;
+                        self.b.imm_uint(base)
+                    }
                 }
                 sem => {
                     let (bits, c) = shape(&a.ty)?;
@@ -578,17 +666,25 @@ impl<'a, 'id> Emitter<'a, 'id> {
                 if bits < 8 {
                     return Err("unsupported packed boolean load".into());
                 }
-                match self.k.values[*ptr as usize].ty {
-                    Ty::Pointer { addr_space: 0, .. } if !volatile => {
-                        self.b.load_scratch(addr, c, bits, a)
+                if self.cbuf_table_ptrs.contains(ptr) {
+                    if (bits, c) != (64, 1) {
+                        return Err("unsupported buffer table load".into());
                     }
-                    Ty::Pointer { addr_space: 3, .. } if self.b.stage() == Stage::Compute => {
-                        self.b.load_shared(addr, c, bits, a, *volatile)
+                    let pair = self.b.load_cbuf(0, addr, 2, 32, 8);
+                    alu(self.b, "pack_64_2x32", &[pair])?
+                } else {
+                    match self.k.values[*ptr as usize].ty {
+                        Ty::Pointer { addr_space: 0, .. } if !volatile => {
+                            self.b.load_scratch(addr, c, bits, a)
+                        }
+                        Ty::Pointer { addr_space: 3, .. } if self.b.stage() == Stage::Compute => {
+                            self.b.load_shared(addr, c, bits, a, *volatile)
+                        }
+                        Ty::Pointer {
+                            addr_space: 1 | 2, ..
+                        } => self.b.load_global(addr, c, bits, a, *volatile),
+                        _ => return Err("unsupported AIR load".into()),
                     }
-                    Ty::Pointer {
-                        addr_space: 1 | 2, ..
-                    } => self.b.load_global(addr, c, bits, a, *volatile),
-                    _ => return Err("unsupported AIR load".into()),
                 }
             }
             Op::Store {
@@ -684,6 +780,39 @@ impl<'a, 'id> Emitter<'a, 'id> {
                         return Ok(());
                     }
                     _ if provenance::marker(name) => return Ok(()),
+                    _ if name.starts_with("air.get_null_texture_")
+                        || name.starts_with("air.get_null_sampler") =>
+                    {
+                        let (bits, c) = shape(ty)?;
+                        self.b.zero(c, bits)
+                    }
+                    _ if name.starts_with("air.is_null_texture_") => {
+                        let p = self.get(*args.first().ok_or("missing null check arg")?)?;
+                        let z = self.b.zero(p.components(), p.bits());
+                        alu(self.b, "ieq", &[p, z])?
+                    }
+                    _ if name.starts_with("air.is_uniform") => {
+                        if *ty == Ty::Int(1) {
+                            self.b.imm_raw(1, &[1])
+                        } else {
+                            self.get(*args.first().ok_or("missing is_uniform arg")?)?
+                        }
+                    }
+                    _ if name.starts_with("air.is_function_constant_defined") => {
+                        let (bits, c) = shape(ty)?;
+                        self.b.zero(c, bits)
+                    }
+                    _ if name.starts_with("air.normalize_function_constant_predicate") => {
+                        let x = self.get(*args.first().ok_or("missing fc predicate arg")?)?;
+                        let z = self.b.zero(x.components(), x.bits());
+                        let nz = alu(self.b, "ine", &[x, z])?;
+                        let (bits, _) = shape(ty)?;
+                        if bits == 1 {
+                            nz
+                        } else {
+                            self.b.convert(nz, Scalar::Bool, Scalar::Uint, bits)
+                        }
+                    }
                     "air.wg.barrier" | "air.threadgroup_barrier" => {
                         return compute::barrier(self.b, self.k, args)
                     }

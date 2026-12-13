@@ -167,3 +167,82 @@ fn mps_image_f7h() {
     assert!(asm.contains("0x100002"));
     assert!(!bin.samples_texture_0);
 }
+
+#[test]
+fn quartzcore_switch() {
+    use nvd_air::{
+        cfg::Cfg,
+        metallib::Metallib,
+        parse_air_module,
+        pipeline::{compile_sm75, Options},
+        AirInstrKind,
+    };
+    let path = "/System/Library/Frameworks/QuartzCore.framework/Resources/default.metallib";
+    let data = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+        Err(e) => panic!("{e}"),
+    };
+    // The 25G342 library wraps AIR and native GPU slices in a universal
+    // binary. Read the big-endian fat_header and fat_arch from SDK mach-o/fat.h.
+    let air = if data.starts_with(&0xcafebabeu32.to_be_bytes()) {
+        let word = |s: &[u8]| u32::from_be_bytes(s[..4].try_into().unwrap()) as usize;
+        let Some(slice) = data[8..]
+            .chunks_exact(20)
+            .take(word(&data[4..]))
+            .find_map(|arch| {
+                let start = word(&arch[8..]);
+                let len = word(&arch[12..]);
+                data.get(start..start + len)
+                    .filter(|s| s.starts_with(b"MTLB"))
+            })
+        else {
+            eprintln!("Skipping QuartzCore without an AIR slice");
+            return;
+        };
+        slice
+    } else {
+        &data[..]
+    };
+    let lib = Metallib::parse(air).unwrap();
+    for name in [
+        "fixed_vert_lph_gen",
+        "image_rect_blit_vert_lpf",
+        "image_rect_blit_vert_lph",
+    ] {
+        let Some(entry) = lib.entry_by_name(name) else {
+            continue;
+        };
+        let module = parse_air_module(entry.bitcode).unwrap();
+        let k = module.kernels.iter().find(|k| k.name == name).unwrap();
+        let cfg = Cfg::from_air(&k.blocks).unwrap();
+        if name == "fixed_vert_lph_gen" {
+            // This vertex also needs function constant specialization.
+            assert!(matches!(
+                k.blocks[0].instrs[2].kind,
+                AirInstrKind::Switch { .. }
+            ));
+            assert_eq!(cfg.successors(0), &[1, 4, 7, 8]);
+            continue;
+        }
+        assert!(k
+            .blocks
+            .iter()
+            .flat_map(|b| &b.instrs)
+            .any(|i| matches!(i.kind, AirInstrKind::Switch { .. })));
+        let bin = compile_sm75(
+            entry.bitcode,
+            Some(name),
+            Stage::Vertex,
+            &Options::default(),
+        )
+        .unwrap();
+        assert!(bin.info.sph.iter().any(|&word| word != 0));
+        eprintln!(
+            "{name} SM{}  {} bytes  {} instructions",
+            bin.info.sm,
+            bin.sass.len(),
+            bin.info.num_instrs
+        );
+    }
+}

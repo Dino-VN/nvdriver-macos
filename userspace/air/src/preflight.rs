@@ -582,7 +582,18 @@ fn call(
     }
     let Some(air) = name.strip_prefix("air.") else {
         return match name {
-            _ if name.starts_with("llvm.fma.") && args.len() == 3 => Ok(()),
+            _ if name.starts_with("llvm.fma.") || name.starts_with("llvm.fmuladd.") => {
+                if args.len() == 3
+                    && result.is_float_or_float_vec()
+                    && arg(0)? == result
+                    && arg(1)? == result
+                    && arg(2)? == result
+                {
+                    Ok(())
+                } else {
+                    Err(invalid())
+                }
+            }
             _ if ["llvm.memcpy.", "llvm.memmove.", "llvm.memset."]
                 .iter()
                 .any(|p| name.starts_with(p))
@@ -868,6 +879,14 @@ fn check_instruction(k: &AirKernel, device: Device, stage: Stage, ins: &AirInstr
                 ));
             }
         }
+        Op::FNeg { src, .. } | Op::Freeze { src } => {
+            if &get(*src)?.ty != ty
+                || shape(ty).is_none()
+                || (matches!(ins.kind, Op::FNeg { .. }) && !ty.is_float_or_float_vec())
+            {
+                return Err(error(InvalidValue, "invalid unary operand or result"));
+            }
+        }
         Op::Cast { opcode: 13.., .. } => {
             return Err(error(UnsupportedOpcode, "unsupported cast opcode"))
         }
@@ -897,6 +916,23 @@ fn check_instruction(k: &AirKernel, device: Device, stage: Stage, ins: &AirInstr
                     InvalidControlFlow,
                     "invalid branch target or condition",
                 ));
+            }
+        }
+        Op::Switch {
+            selector,
+            default,
+            cases,
+        } => {
+            let AirType::Int(bits) = get(*selector)?.ty else {
+                return Err(error(InvalidControlFlow, "invalid switch selector"));
+            };
+            let valid = |id: u32| k.blocks.get(id as usize).is_some_and(|b| b.id == id);
+            if !valid(*default)
+                || cases
+                    .iter()
+                    .any(|&(key, bb)| !valid(bb) || (bits < 64 && key >= 1u64 << bits))
+            {
+                return Err(error(InvalidControlFlow, "invalid switch target or case"));
             }
         }
         Op::Phi { incoming } => {
@@ -1073,7 +1109,7 @@ fn check_kernel(
                 if ins.result_id.is_some_and(|id| !ids.insert(id)) {
                     return Err(error(InvalidValue, "duplicate SSA result"));
                 }
-                if matches!(ins.kind, Op::Br { .. } | Op::Ret { .. })
+                if ins.kind.is_terminator()
                     != (i + 1 == block.instrs.len())
                 {
                     return Err(error(
@@ -1395,6 +1431,15 @@ mod tests {
                 UnsupportedStage
             );
         }
+    }
+
+    #[test]
+    fn renderbox_fmuladd_requires_matching_float_operands() {
+        use AirType::{Float, Half};
+        let check = |args: &[AirType]| builtin(Stage::Vertex, "llvm.fmuladd.f32", args, Float);
+        check(&[Float, Float, Float]).unwrap();
+        assert!(check(&[Float, Float, Half]).is_err());
+        assert!(check(&[Float, Float]).is_err());
     }
 
     #[test]

@@ -72,3 +72,26 @@ The offline run compiled 22 captures to 16-byte-aligned SM75 binaries.
 F7H produced 1,696 bytes, five samples, one store and no scratch storage.
 The checks cover code generation only. Runtime descriptor setup and
 rendered output have not been verified.
+
+## QuartzCore and RenderBox switch coverage (25G342)
+
+LLVM's classic switch record (12) uses a relative selector in AIR 2.8 and
+absolute integer constant IDs for cases. The CFG dispatcher compares unsigned
+keys at the selector width and applies PHI copies on the selected edge.
+The parser also handles unreachable (15), floating negation (56) and freeze
+(58). For shaders using freeze, explicit undefined constants and shuffle
+lanes take zero. RenderBox's `llvm.fmuladd` lowers to NIR `ffma`.
+
+The commands above passed locally with 71 Rust tests and six linked tests.
+`--test-air` captured `switch_fragment` through the sandboxed offline bundle
+and compiled it to 1,712 bytes of SM75 code (107 instructions). `--test-nir`
+compiled QuartzCore's `image_rect_blit_vert_lpf` and `image_rect_blit_vert_lph`
+to 7,520 bytes each (470 instructions) and checked the four successors of
+`fixed_vert_lph_gen` block 0. That entry still stops at global %17
+(`vry_has_color_per`) in block 21. Its function constant initialization is
+unresolved. The library did not contain `VfxXgb`. Live presentation is untested.
+
+The optional `cargo test --offline --lib -- --ignored` metadata comparison
+with `NVD_METALLIB_FIXTURES` set to RenderBox's default library fails at
+entry 17 (`__RB::C0`). Its MTLB stage is unknown and the AIR metadata reader
+falls back to compute for unclassified functions.

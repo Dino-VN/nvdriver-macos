@@ -65,6 +65,7 @@ struct Emitter<'a, 'id> {
     locals: Vec<Vec<NirVar<'id>>>,
     shared_offsets: std::collections::HashMap<u32, u32>,
     pc: Option<NirVar<'id>>,
+    freeze_undef: bool,
 }
 
 pub(crate) fn emit<'id>(
@@ -84,6 +85,13 @@ pub(crate) fn emit<'id>(
         defs: vec![vec![]; k.values.len()],
         locals: vec![vec![]; k.values.len()],
         pc,
+        // LLVM LangRef, freeze: NIR undef can vary per use. Pick zero at
+        // the source, including undef lanes reaching freeze via a PHI.
+        freeze_undef: k
+            .blocks
+            .iter()
+            .flat_map(|bb| &bb.instrs)
+            .any(|i| matches!(i.kind, Op::Freeze { .. })),
     };
     e.inputs(lengths)?;
     if k.blocks.len() > 1 {
@@ -307,6 +315,7 @@ impl<'a, 'id> Emitter<'a, 'id> {
                 let (bits, c) = shape(field)?;
                 Ok(match constant {
                     Const::Null => self.b.zero(c, bits),
+                    Const::Undef if self.freeze_undef => self.b.zero(c, bits),
                     Const::Undef => self.b.undef(c, bits),
                     Const::Data(data) if data.len() == c as usize => self.b.imm_raw(bits, data),
                     other if c == 1 => self
@@ -446,7 +455,9 @@ impl<'a, 'id> Emitter<'a, 'id> {
                     }
                     self.b.jump(Jump::Return);
                 }
-                Node::Unreachable => return Err("unexpected unreachable terminator".into()),
+                // LLVM unreachable has no successor. End this path without
+                // inventing a graphics result or continuing the dispatch loop.
+                Node::Unreachable => self.b.jump(Jump::Return),
             }
         }
         Ok(())
@@ -468,7 +479,16 @@ impl<'a, 'id> Emitter<'a, 'id> {
         let ty = &i.result_ty;
         let id = || i.result_id.ok_or("missing AIR instruction result");
         let v = match &i.kind {
-            Op::Br { .. } | Op::Ret { .. } | Op::Phi { .. } => return Ok(()),
+            Op::Br { .. }
+            | Op::Switch { .. }
+            | Op::Unreachable
+            | Op::Ret { .. }
+            | Op::Phi { .. } => return Ok(()),
+            Op::FNeg { src, .. } => {
+                let x = self.get(*src)?;
+                alu(self.b, "fneg", &[x])?
+            }
+            Op::Freeze { src } => self.get(*src)?,
             Op::Unknown { .. } => return Err("unknown AIR opcode".into()),
             Op::BinOp {
                 opcode, lhs, rhs, ..
@@ -642,6 +662,7 @@ impl<'a, 'id> Emitter<'a, 'id> {
                 for n in 0..c {
                     let lane = constant_lane(self.k, *mask, n)?;
                     lanes.push(match lane {
+                        None | Some(u32::MAX) if self.freeze_undef => self.b.zero(1, bits),
                         None | Some(u32::MAX) => self.b.undef(1, bits),
                         Some(j) if j < x.components() => self.b.channel(x, j),
                         Some(j) if j < x.components() + y.components() => {

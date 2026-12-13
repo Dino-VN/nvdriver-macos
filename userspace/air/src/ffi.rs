@@ -805,6 +805,29 @@ pub unsafe extern "C" fn nvd_air_block_instr(
                 c.operands[0] = *cond_id;
             }
         }
+        AirInstrKind::Switch {
+            selector,
+            default,
+            cases,
+        } => {
+            c.opcode = 19;
+            c.num_operands = 1;
+            c.operands[0] = *selector;
+            c.true_bb = *default;
+            c.subop = cases.len() as u32;
+        }
+        AirInstrKind::Unreachable => c.opcode = 20,
+        AirInstrKind::FNeg { src, flags } => {
+            c.opcode = 21;
+            c.flags = *flags;
+            c.num_operands = 1;
+            c.operands[0] = *src;
+        }
+        AirInstrKind::Freeze { src } => {
+            c.opcode = 22;
+            c.num_operands = 1;
+            c.operands[0] = *src;
+        }
         AirInstrKind::Ret { val } => {
             c.opcode = 9;
             if let Some(v) = val {
@@ -895,6 +918,45 @@ pub unsafe extern "C" fn nvd_air_block_instr(
     // SAFETY: `out` is non-null and caller-provided for writing one `NvdAirInstr`.
     unsafe {
         *out = c;
+    }
+    true
+}
+
+/// # Safety
+/// A non-null module must remain live for the duration of the call.
+/// Non-null outputs must be disjoint, aligned and writable.
+#[no_mangle]
+pub unsafe extern "C" fn nvd_air_switch_case(
+    mod_ptr: *const NvdAirModuleHandle,
+    kidx: u32,
+    bb_idx: u32,
+    iidx: u32,
+    index: u32,
+    key: *mut u64,
+    destination: *mut u32,
+) -> bool {
+    if mod_ptr.is_null() || key.is_null() || destination.is_null() {
+        return false;
+    }
+    // SAFETY: Caller guarantees `mod_ptr` is valid.
+    let handle = unsafe { &*mod_ptr };
+    let Some(AirInstrKind::Switch { cases, .. }) = handle
+        .module
+        .kernels
+        .get(kidx as usize)
+        .and_then(|k| k.blocks.get(bb_idx as usize))
+        .and_then(|bb| bb.instrs.get(iidx as usize))
+        .map(|ins| &ins.kind)
+    else {
+        return false;
+    };
+    let Some(&(val, dest)) = cases.get(index as usize) else {
+        return false;
+    };
+    // SAFETY: The caller provides writable pointers for the key and destination.
+    unsafe {
+        *key = val;
+        *destination = dest;
     }
     true
 }

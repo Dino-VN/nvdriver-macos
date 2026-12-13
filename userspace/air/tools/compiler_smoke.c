@@ -2,6 +2,7 @@
  * Offline C ABI regressions using captured bitcode. Run bridge/build.sh --test-air.
  */
 #include "nvd_air_compiler.h"
+#include "nvd_air.h"
 #include <assert.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -129,6 +130,33 @@ main(int argc, char **argv)
     assert(strstr(g.code.nak_asm, "0x300008") && strstr(g.code.nak_asm, "0xd00004"));
     check_and_free(&g.code, 0);
     free(air);
+    air = capture(argv[1], "air/switch_fragment", &len);
+    nvd_air_module_t *mod = nvd_air_parse(air, len, err, sizeof(err));
+    assert(mod);
+    uint32_t last = nvd_air_block_instr_count(mod, 0, 0) - 1;
+    nvd_air_instr_t term;
+    assert(nvd_air_block_instr(mod, 0, 0, last, &term));
+    assert(term.opcode == NVD_AIR_OP_SWITCH && term.num_operands == 1 && term.subop == 5);
+    uint64_t key;
+    const uint64_t keys[] = {0, 2, 7, 42, 255};
+    uint32_t dest, seen = 0;
+    for (uint32_t i = 0; i < term.subop; i++) {
+        assert(nvd_air_switch_case(mod, 0, 0, last, i, &key, &dest));
+        assert(dest < nvd_air_kernel_block_count(mod, 0) && dest != term.true_bb);
+        for (unsigned j = 0; j < sizeof(keys) / sizeof(*keys); j++)
+            if (key == keys[j])
+                seen |= 1u << j;
+    }
+    assert(seen == 31 && !nvd_air_switch_case(mod, 0, 0, last, term.subop, &key, &dest));
+    nvd_air_free(mod);
+    assert(nvd_air_compile_graphics_sm75_with_options(air, len, "switch_fragment", 2, &opts,
+                                                       &g, err, sizeof(err)));
+    assert(g.header[0] && g.code.nak_asm && strstr(g.code.nak_asm, "isetp"));
+    printf("PASS: switch_fragment (%zu bytes, %u instructions)\n",
+           (size_t)g.code.sass_size, g.code.num_instrs);
+    check_and_free(&g.code, 1);
+    free(air);
+
     const char *builtins[] = {"builtin_fragment", "builtin_math", "builtin_pack", "builtin_half"};
     for (unsigned i = 0; i < sizeof(builtins) / sizeof(*builtins); i++) {
         char file[64];

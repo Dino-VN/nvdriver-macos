@@ -78,6 +78,8 @@ const FUNC_CODE_INST_INSERTELT: u32 = 7;
 const FUNC_CODE_INST_SHUFFLEVEC: u32 = 8;
 const FUNC_CODE_INST_RET: u32 = 10;
 const FUNC_CODE_INST_BR: u32 = 11;
+const FUNC_CODE_INST_SWITCH: u32 = 12;
+const FUNC_CODE_INST_UNREACHABLE: u32 = 15;
 const FUNC_CODE_INST_PHI: u32 = 16;
 const FUNC_CODE_INST_ALLOCA: u32 = 19;
 const FUNC_CODE_INST_LOAD: u32 = 20;
@@ -88,6 +90,8 @@ const FUNC_CODE_INST_VSELECT: u32 = 29;
 const FUNC_CODE_INST_CALL: u32 = 34;
 const FUNC_CODE_INST_GEP: u32 = 43;
 const FUNC_CODE_INST_STORE: u32 = 44;
+const FUNC_CODE_INST_UNOP: u32 = 56;
+const FUNC_CODE_INST_FREEZE: u32 = 58;
 
 // VALUE_SYMTAB record codes
 const VST_CODE_ENTRY: u32 = 1;
@@ -440,6 +444,48 @@ fn aggregate_instruction(
     Ok(AirInstr { result_id: Some(next), result_ty: result_ty.clone(), kind })
 }
 
+// LLVM lib/Bitcode/Reader/BitcodeReader.cpp, classic FUNC_CODE_INST_SWITCH.
+// Only the selector uses relative numbering. Case constants are absolute
+// value IDs, even in AIR 2.8. Branch destinations are absolute block IDs.
+fn switch_instruction(
+    ops: &[u64],
+    types: &[AirType],
+    values: &[AirValue],
+    use_rel: bool,
+) -> Result<AirInstrKind> {
+    let &[ty, cond, default, ref tail @ ..] = ops else {
+        return Err(err("SWITCH missing selector or default"));
+    };
+    let (pairs, rest) = tail.as_chunks::<2>();
+    if !rest.is_empty() {
+        return Err(err("SWITCH incomplete case"));
+    }
+    let Some(ty @ AirType::Int(bits @ 1..=64)) = types.get(ty as usize) else {
+        return Err(err("SWITCH requires a scalar integer type up to 64 bits"));
+    };
+    let block = |id| u32::try_from(id).map_err(|_| err("SWITCH block ID overflow"));
+    let selector = resolve_rel(values.len() as u32, cond, use_rel);
+    if cond > u32::MAX as u64 || values.get(selector as usize).map(|v| &v.ty) != Some(ty) {
+        return Err(err("SWITCH invalid selector"));
+    }
+    let mask = u64::MAX >> (64 - bits);
+    let mut cases = Vec::with_capacity(pairs.len());
+    for &[id, dest] in pairs {
+        let value = values.get(id as usize).filter(|v| &v.ty == ty);
+        let key = match value.and_then(|v| v.constant.as_ref()) {
+            Some(AirConstant::Null) => 0,
+            Some(AirConstant::Int(n)) => *n as u64 & mask,
+            _ => return Err(err("SWITCH expected a matching integer case constant")),
+        };
+        cases.push((key, block(dest)?));
+    }
+    Ok(AirInstrKind::Switch {
+        selector,
+        default: block(default)?,
+        cases,
+    })
+}
+
 fn parse_function_body(
     block: &Block,
     func: &FuncDecl,
@@ -493,7 +539,6 @@ fn parse_function_body(
                 }
 
                 let next_id = values.len() as u32;
-                let mut is_terminator = false;
 
                 let instr = match rec.code {
                     FUNC_CODE_INST_BINOP => {
@@ -518,6 +563,36 @@ fn parse_function_body(
                                 rhs,
                                 flags,
                             },
+                        }
+                    }
+                    // LLVMBitCodes.h UnaryOpcodes defines only UNOP_FNEG (0).
+                    // Both records inherit their operand type and define one SSA ID.
+                    FUNC_CODE_INST_UNOP | FUNC_CODE_INST_FREEZE => {
+                        let (&operand, rest) = rec
+                            .ops
+                            .split_first()
+                            .ok_or_else(|| err("missing unary operand"))?;
+                        let src = resolve_rel(next_id, operand, use_rel);
+                        let ty = values
+                            .get(src as usize)
+                            .filter(|_| operand <= u32::MAX as u64)
+                            .ok_or_else(|| err("invalid unary operand"))?
+                            .ty
+                            .clone();
+                        let kind = match (rec.code, rest) {
+                            (FUNC_CODE_INST_UNOP, [0] | [0, _]) if ty.is_float_or_float_vec() => {
+                                let flags = u32::try_from(*rest.get(1).unwrap_or(&0))
+                                    .map_err(|_| err("invalid FNEG flags"))?;
+                                AirInstrKind::FNeg { src, flags }
+                            }
+                            (FUNC_CODE_INST_FREEZE, []) => AirInstrKind::Freeze { src },
+                            _ => return Err(err("invalid or unsupported unary record")),
+                        };
+                        values.push(AirValue::ssa(ty.clone()));
+                        AirInstr {
+                            result_id: Some(next_id),
+                            result_ty: ty,
+                            kind,
                         }
                     }
                     FUNC_CODE_INST_CAST => {
@@ -689,7 +764,6 @@ fn parse_function_body(
                         }
                     }
                     FUNC_CODE_INST_BR => {
-                        is_terminator = true;
                         if rec.ops.len() == 1 {
                             AirInstr {
                                 result_id: None,
@@ -715,8 +789,22 @@ fn parse_function_body(
                             return Err(err("BR record malformed"));
                         }
                     }
+                    FUNC_CODE_INST_SWITCH => AirInstr {
+                        result_id: None,
+                        result_ty: AirType::Void,
+                        kind: switch_instruction(&rec.ops, types, &values, use_rel)?,
+                    },
+                    FUNC_CODE_INST_UNREACHABLE => {
+                        if !rec.ops.is_empty() {
+                            return Err(err("UNREACHABLE takes no operands"));
+                        }
+                        AirInstr {
+                            result_id: None,
+                            result_ty: AirType::Void,
+                            kind: AirInstrKind::Unreachable,
+                        }
+                    }
                     FUNC_CODE_INST_RET => {
-                        is_terminator = true;
                         let val = rec.ops.first().map(|&op| resolve_rel(next_id, op, use_rel));
                         AirInstr {
                             result_id: None,
@@ -916,6 +1004,7 @@ fn parse_function_body(
                     },
                 };
 
+                let is_terminator = instr.kind.is_terminator();
                 blocks[cur_bb].instrs.push(instr);
                 if is_terminator {
                     cur_bb += 1;
@@ -1468,6 +1557,110 @@ mod aggregate_tests {
                 assert!(matches!(&ins.kind, AirInstrKind::InsertValue { aggregate, indices, .. }
                     if (i == 0 || *aggregate == id-1) && indices == &[i as u32]));
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod control_flow_tests {
+    use super::*;
+    use crate::bitstream::{BlockItem, Record};
+    use crate::cfg::{Cfg, Fallback};
+
+    fn record(code: u32, ops: &[u64]) -> BlockItem {
+        BlockItem::Record(Record {
+            code,
+            ops: ops.to_vec(),
+            blob: None,
+        })
+    }
+
+    fn constant(c: AirConstant) -> AirValue {
+        AirValue {
+            constant: Some(c),
+            ..AirValue::ssa(AirType::Int(8))
+        }
+    }
+
+    #[test]
+    fn switch_splits_blocks_and_preserves_phi_numbering() {
+        let values = [
+            constant(AirConstant::Null),
+            constant(AirConstant::Int(-1)),
+            AirValue::ssa(AirType::Int(8)),
+            AirValue::ssa(AirType::Float),
+        ];
+        let func = FuncDecl {
+            name: "test".into(),
+            value_id: 0,
+            func_ty: AirType::Function {
+                ret: Box::new(AirType::Float),
+                params: vec![],
+                vararg: false,
+            },
+            is_proto: false,
+        };
+        let block = Block {
+            id: FUNCTION_BLOCK_ID,
+            items: vec![
+                record(1, &[4]),
+                record(58, &[2]),                   // %4 = freeze %2
+                record(12, &[0, 1, 1, 0, 2, 1, 2]), // both cases go to bb2
+                record(15, &[]),
+                record(16, &[1, 4, 0, 4, 0]), // %5 = phi [%3, bb0] twice
+                record(56, &[1, 0, 254]),     // %6 = fneg %5
+                record(11, &[3]),
+                record(10, &[1]),
+            ],
+        };
+        let types = [AirType::Int(8), AirType::Float];
+        let (blocks, values) = parse_function_body(&block, &func, &types, &values, true).unwrap();
+        assert_eq!(values.len(), 7);
+        assert!(matches!(
+            blocks[0].instrs[0].kind,
+            AirInstrKind::Freeze { src: 2 }
+        ));
+        assert!(matches!(&blocks[0].instrs[1].kind,
+            AirInstrKind::Switch { selector: 4, default: 1, cases } if cases == &[(0, 2), (255, 2)]));
+        assert!(matches!(
+            blocks[1].instrs[0].kind,
+            AirInstrKind::Unreachable
+        ));
+        assert!(matches!(
+            blocks[2].instrs[1].kind,
+            AirInstrKind::FNeg { src: 5, flags: 254 }
+        ));
+        assert!(matches!(
+            blocks[3].instrs[0].kind,
+            AirInstrKind::Ret { val: Some(6) }
+        ));
+        let cfg = Cfg::from_air(&blocks).unwrap();
+        assert_eq!(cfg.successors(0), &[1, 2]);
+        assert_eq!(cfg.predecessors(2), &[0]);
+        assert_eq!(cfg.structurize().fallback, Some(Fallback::Switch));
+    }
+
+    #[test]
+    fn absolute_switch_and_malformed_cases() {
+        let values = [
+            AirValue::ssa(AirType::Int(8)),
+            constant(AirConstant::Undef),
+            AirValue::ssa(AirType::Float),
+        ];
+        let parse = |ops: &[u64]| switch_instruction(ops, &[AirType::Int(8)], &values, false);
+        assert!(matches!(parse(&[0, 0, 1]).unwrap(),
+            AirInstrKind::Switch { selector: 0, default: 1, cases } if cases.is_empty()));
+        for ops in [
+            &[0, 0][..],
+            &[0, 0, 1, 1],
+            &[0, 0, 1, 0, 2],
+            &[0, 0, 1, 1, 2],
+            &[0, 0, 1, 99, 2],
+            &[0, 2, 1],
+            &[0, 0, u64::MAX],
+            &[1, 0, 1],
+        ] {
+            assert!(parse(ops).is_err(), "{ops:?}");
         }
     }
 }

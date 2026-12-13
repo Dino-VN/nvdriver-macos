@@ -135,10 +135,7 @@ impl Cfg {
                 .instrs
                 .split_last()
                 .ok_or(CfgError::InvalidTerminator(id))?;
-            if body
-                .iter()
-                .any(|i| matches!(i.kind, Br { .. } | Ret { .. }))
-            {
+            if body.iter().any(|i| i.kind.is_terminator()) {
                 return Err(CfgError::InvalidTerminator(id));
             }
             terms.push(match last.kind {
@@ -156,6 +153,16 @@ impl Cfg {
                     then_bb: true_bb as usize,
                     else_bb: f as usize,
                 },
+                AirInstrKind::Switch {
+                    selector,
+                    default,
+                    ref cases,
+                } => Terminator::Switch {
+                    selector,
+                    default: default as usize,
+                    cases: cases.iter().map(|&(v, bb)| (v, bb as usize)).collect(),
+                },
+                AirInstrKind::Unreachable => Terminator::Unreachable,
                 Ret { val } => Terminator::Return(val),
                 _ => return Err(CfgError::InvalidTerminator(id)),
             });

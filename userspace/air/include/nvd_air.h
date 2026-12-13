@@ -122,6 +122,10 @@ typedef enum nvd_air_opcode {
     NVD_AIR_OP_ALLOCA = 16,
     NVD_AIR_OP_EXTRACTVAL = 17,
     NVD_AIR_OP_INSERTVAL = 18, /* operands: aggregate, value. subop: field index */
+    NVD_AIR_OP_SWITCH = 19, /* operands[0] = selector, true_bb = default, subop = case count */
+    NVD_AIR_OP_UNREACHABLE = 20,
+    NVD_AIR_OP_FNEG = 21,
+    NVD_AIR_OP_FREEZE = 22,
 } nvd_air_opcode_t;
 
 /* LLVM bitcode binary opcodes (LLVMBitCodes.h BinaryOpcodes). */
@@ -247,6 +251,10 @@ uint32_t nvd_air_block_instr_count(const nvd_air_module_t *mod, uint32_t kidx,
                                    uint32_t bb_idx);
 bool nvd_air_block_instr(const nvd_air_module_t *mod, uint32_t kidx,
                          uint32_t bb_idx, uint32_t iidx, nvd_air_instr_t *out);
+/* Case keys are zero-extended to 64 bits. */
+bool nvd_air_switch_case(const nvd_air_module_t *mod, uint32_t kidx,
+                         uint32_t bb_idx, uint32_t iidx, uint32_t index,
+                         uint64_t *key, uint32_t *destination);
 /* Access PHI inputs beyond the inline operand array. */
 bool nvd_air_phi_incoming(const nvd_air_module_t *mod, uint32_t kidx,
                           uint32_t bb_idx, uint32_t iidx, uint32_t incoming,

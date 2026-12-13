@@ -36,3 +36,15 @@ fragment float4 builtin_half(float4 p [[position]]) {
     half peak = max3(x.x, x.y, x.z);
     return float4(half4(mix(x.xyz, y.xyz, w), bool(p.w) ? peak : y.w));
 }
+
+fragment float4 switch_fragment(float4 p [[position]], constant uchar &mode [[buffer(0)]]) {
+    float4 v;
+    switch (mode) {
+        case 0: v = -p; break;
+        case 2: case 7: v = p.wzyx; break;
+        case 42: v = p + 2.0f; break;
+        case 255: v = p * p; break;
+        default: v = p - 1.0f; break;
+    }
+    return v * p;
+}

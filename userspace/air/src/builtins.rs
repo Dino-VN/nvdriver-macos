@@ -212,7 +212,8 @@ pub(crate) fn math<'id>(
         ("abs" | "fabs", _) if float => "fabs",
         ("abs", [x]) if unsigned => return Ok(*x),
         ("abs", _) => "iabs",
-        ("fma", _) if float => "ffma",
+        // LLVM LangRef permits fusion for llvm.fmuladd (RenderBox vertices).
+        ("fma" | "fmuladd", [_, _, _]) if float => "ffma",
         ("sin", _) if float => "fsin",
         ("cos", _) if float => "fcos",
         ("sqrt", _) if float => "fsqrt",

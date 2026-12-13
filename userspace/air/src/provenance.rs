@@ -289,13 +289,15 @@ pub(crate) fn operands(op: &Op) -> Vec<u32> {
         Op::BinOp { lhs, rhs, .. } | Op::FCmp { lhs, rhs, .. } | Op::ICmp { lhs, rhs, .. } => {
             vec![*lhs, *rhs]
         }
-        Op::Cast { src, .. } => vec![*src],
+        Op::Cast { src, .. } | Op::FNeg { src, .. } | Op::Freeze { src } => vec![*src],
         Op::Gep { ptr, indices, .. } => std::iter::once(*ptr)
             .chain(indices.iter().copied())
             .collect(),
         Op::Alloca { count, .. } => vec![*count],
         Op::Load { ptr, .. } => vec![*ptr],
         Op::Store { ptr, val, .. } => vec![*ptr, *val],
+        Op::Switch { selector, .. } => vec![*selector],
+        Op::Unreachable => vec![],
         Op::Br { cond, .. } => cond.iter().copied().collect(),
         Op::Ret { val } => val.iter().copied().collect(),
         Op::Select {

@@ -260,6 +260,13 @@ pub enum AirInstrKind {
         rhs: u32,
         flags: u32,
     },
+    FNeg {
+        src: u32,
+        flags: u32,
+    },
+    Freeze {
+        src: u32,
+    },
     Cast {
         opcode: u32,
         src: u32,
@@ -300,6 +307,13 @@ pub enum AirInstrKind {
         false_bb: Option<u32>,
         cond: Option<u32>,
     },
+    Switch {
+        selector: u32,
+        default: u32,
+        /// Zero-extended bit patterns at the selector width and destination IDs.
+        cases: Vec<(u64, u32)>,
+    },
+    Unreachable,
     Ret {
         val: Option<u32>,
     },
@@ -343,6 +357,15 @@ pub enum AirInstrKind {
         record_code: u32,
         ops: Vec<u64>,
     },
+}
+
+impl AirInstrKind {
+    pub(crate) fn is_terminator(&self) -> bool {
+        matches!(
+            self,
+            Self::Br { .. } | Self::Switch { .. } | Self::Unreachable | Self::Ret { .. }
+        )
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -499,6 +522,12 @@ impl AirModule {
                                 flags
                             );
                         }
+                        AirInstrKind::FNeg { src, flags } => {
+                            let _ = writeln!(out, "{prefix}fneg %{src} ; flags={flags}");
+                        }
+                        AirInstrKind::Freeze { src } => {
+                            let _ = writeln!(out, "{prefix}freeze %{src}");
+                        }
                         AirInstrKind::Cast { opcode, src } => {
                             let _ = writeln!(
                                 out,
@@ -581,6 +610,20 @@ impl AirModule {
                             } else {
                                 let _ = writeln!(out, "{}br label %bb{}", prefix, true_bb);
                             }
+                        }
+                        AirInstrKind::Switch {
+                            selector,
+                            default,
+                            cases,
+                        } => {
+                            let _ = write!(out, "{prefix}switch %{selector}, label %bb{default} [");
+                            for (value, dest) in cases {
+                                let _ = write!(out, " {value}, label %bb{dest}");
+                            }
+                            let _ = writeln!(out, " ]");
+                        }
+                        AirInstrKind::Unreachable => {
+                            let _ = writeln!(out, "{prefix}unreachable");
                         }
                         AirInstrKind::Ret { val } => {
                             if let Some(v) = val {

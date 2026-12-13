@@ -46,6 +46,9 @@ bool nvd_nil_compute_layout(const nvd_texture_desc_t *desc,
 /* Encode a single-level normalized 2D texture view over linear GPU memory. */
 bool nvd_nil_linear_texture_descriptor(uint64_t gpu_va, uint32_t width, uint32_t height,
                                        uint32_t pitch, bool bgra, uint32_t words[8]);
+bool nvd_nil_linear_view_descriptor(uint64_t gpu_va, uint32_t width, uint32_t height,
+                                    uint32_t pitch, bool bgra, bool srgb, const uint8_t swizzle[4],
+                                    uint32_t words[8]);
 
 #ifdef __cplusplus
 }

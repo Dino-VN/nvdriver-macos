@@ -61,7 +61,7 @@ static NSUInteger rowPitch(MTLTextureDescriptor *d)
         d.width > 16384 || d.height > 16384 || d.depth != 1 || d.arrayLength != 1 ||
         d.mipmapLevelCount != 1 || d.sampleCount != 1 ||
         (d.pixelFormat != MTLPixelFormatRGBA8Unorm && d.pixelFormat != MTLPixelFormatBGRA8Unorm) ||
-        (d.usage & ~(MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget)))
+        (d.usage & ~(MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget | MTLTextureUsagePixelFormatView)))
         return (MTLSizeAndAlign){0};
     return [self bufferLayout:rowPitch(d) * d.height options:d.resourceOptions limit:limit];
 }

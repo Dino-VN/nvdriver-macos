@@ -51,6 +51,8 @@ typedef bool (*fn_rmapi_fail_control_t)(nvd_backend_t *, uint32_t, uint32_t);
 typedef bool (*fn_rmapi_stall_t)(nvd_backend_t *);
 
 @protocol NVDTestDeviceIntrospect <NSObject>
+- (id<MTLTexture>)newTiledTextureWithBytesNoCopy:(void *)bytes length:(NSUInteger)length
+    descriptor:(MTLTextureDescriptor *)descriptor offset:(NSUInteger)offset bytesPerRow:(NSUInteger)pitch;
 + (nullable instancetype)newOfflineRmapiDevice;
 - (nullable instancetype)initWithAcceleratorPort:(io_service_t)port;
 - (id)_deviceWrapper;
@@ -290,6 +292,220 @@ static int test_heaps(id<MTLDevice> device)
     return EXIT_SUCCESS;
 }
 
+// MTLSharedEventListener initialization may return nil with iokit-open
+// denied. Only its public dispatchQueue getter is needed by the driver.
+@interface NVDOfflineListener : NSObject
+@property (strong) dispatch_queue_t dispatchQueue;
+@end
+@implementation NVDOfflineListener
+@end
+
+static int test_wave1(id<MTLDevice> device, id<MTLDevice> peer)
+{
+    id<MTLEvent> event = [device newEvent];
+    id<MTLSharedEvent> shared = [device newSharedEvent];
+    id<MTLFence> fence = [device newFence];
+    event.label = @"producer";
+    fence.label = @"encoder";
+    shared.label = @"timeline";
+    CHECK(event.device == device && [event.label isEqual:@"producer"] &&
+          fence.device == device && [fence.label isEqual:@"encoder"] &&
+          shared && shared.device == nil && shared.signaledValue == 0, "event/fence metadata");
+    MTLSharedEventHandle *handle = [shared newSharedEventHandle];
+    id<MTLSharedEvent> imported = [peer newSharedEventWithHandle:handle];
+    CHECK(imported && [handle.label isEqual:@"timeline"] && ![imported waitUntilSignaledValue:1 timeoutMS:1],
+          "shared handle import or timeout");
+    static char key;
+    dispatch_queue_t callbacks = dispatch_queue_create("org.nvdriver.test.events", DISPATCH_QUEUE_SERIAL);
+    dispatch_queue_set_specific(callbacks, &key, &key, NULL);
+    MTLSharedEventListener *listener = [[MTLSharedEventListener alloc] initWithDispatchQueue:callbacks];
+    if (!listener) {
+        NVDOfflineListener *offline = [NVDOfflineListener new];
+        offline.dispatchQueue = callbacks;
+        listener = (id)offline;
+    }
+    dispatch_semaphore_t done = dispatch_semaphore_create(0);
+    __block NSUInteger delivered = 0;
+    MTLSharedEventNotificationBlock notify = ^(id<MTLSharedEvent> e, uint64_t value) {
+        delivered += (e == shared && value == 9 && dispatch_get_specific(&key) == &key) ? 1 : 100;
+        dispatch_semaphore_signal(done);
+    };
+    [shared notifyListener:listener atValue:8 block:notify];
+    imported.signaledValue = 4;
+    dispatch_sync(callbacks, ^{});
+    CHECK(!delivered && shared.signaledValue == 4, "premature event callback");
+    id<MTLCommandQueue> q = [device newCommandQueue];
+    id<MTLCommandBuffer> wait = [q commandBuffer], after = [q commandBuffer];
+    id<MTLBuffer> output = [device newBufferWithLength:64 options:MTLResourceStorageModeShared];
+    memset(output.contents, 0, 64);
+    id<MTLBlitCommandEncoder> b = [wait blitCommandEncoder];
+    [b fillBuffer:output range:NSMakeRange(0,4) value:1];
+    [b updateFence:fence];
+    [b endEncoding];
+    [wait encodeWaitForEvent:event value:2];
+    id<MTLComputeCommandEncoder> c = [wait computeCommandEncoder];
+    [c waitForFence:fence];
+    [c updateFence:fence];
+    [c endEncoding];
+    b = [wait blitCommandEncoder];
+    [b waitForFence:fence];
+    [b fillBuffer:output range:NSMakeRange(4,4) value:2];
+    [b endEncoding];
+    [wait encodeSignalEvent:shared value:9];
+    [after encodeWaitForEvent:shared value:9];
+    [wait commit];
+    [after commit];
+    uint8_t *out = output.contents;
+    CHECK(out[0] == 1 && out[4] == 0 && shared.signaledValue == 4 &&
+          after.status == MTLCommandBufferStatusCommitted, "event wait failed to split submission");
+    id<MTLCommandBuffer> signal = [[device newCommandQueue] commandBuffer];
+    [signal encodeSignalEvent:event value:2];
+    [signal commit];
+    CHECK([imported waitUntilSignaledValue:9 timeoutMS:2000] &&
+          !dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 2*NSEC_PER_SEC)),
+          "cross-queue wait did not resume");
+    [after waitUntilCompleted];
+    CHECK(wait.status == MTLCommandBufferStatusCompleted && after.status == MTLCommandBufferStatusCompleted &&
+          out[4] == 2, "queued work failed to resume");
+    imported.signaledValue = 3;
+    [shared notifyListener:listener atValue:9 block:notify];
+    CHECK(!dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 2*NSEC_PER_SEC)) &&
+          delivered == 2 && shared.signaledValue == 9, "late or repeated notification");
+    id<MTLCommandBuffer> foreign = [[peer newCommandQueue] commandBuffer];
+    [foreign encodeSignalEvent:event value:3];
+    [foreign encodeSignalEvent:shared value:11];
+    [foreign commit];
+    CHECK(foreign.status == MTLCommandBufferStatusError && shared.signaledValue == 9, "foreign event signaled");
+
+    MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+                                                                              width:4 height:4 mipmapped:YES];
+    d.textureType = MTLTextureType2DArray;
+    d.arrayLength = 2;
+    d.storageMode = MTLStorageModeManaged;
+    d.usage = MTLTextureUsageShaderRead | MTLTextureUsagePixelFormatView;
+    id<MTLTexture> t = [device newTextureWithDescriptor:d];
+    id<MTLTexture> v = [t newTextureViewWithPixelFormat:t.pixelFormat textureType:MTLTextureType2D
+        levels:NSMakeRange(0,3) slices:NSMakeRange(1,1)];
+    MTLTextureSwizzleChannels channels = MTLTextureSwizzleChannelsMake(MTLTextureSwizzleBlue,
+        MTLTextureSwizzleGreen, MTLTextureSwizzleRed, MTLTextureSwizzleOne);
+    id<MTLTexture> sub = [v newTextureViewWithPixelFormat:t.pixelFormat textureType:MTLTextureType2D
+        levels:NSMakeRange(1,2) slices:NSMakeRange(0,1) swizzle:channels];
+    id<MTLTexture> alias = [sub newTextureViewWithPixelFormat:MTLPixelFormatRGBA8Unorm_sRGB];
+    CHECK(t && v.parentTexture == t && v.parentRelativeSlice == 1 && sub.parentTexture == v &&
+          sub.parentRelativeLevel == 1 && sub.width == 2 && sub.mipmapLevelCount == 2 &&
+          sub.swizzle.alpha == MTLTextureSwizzleOne && alias.rootResource == t &&
+          ![v newTextureViewWithPixelFormat:MTLPixelFormatRGBA16Float] &&
+          ![v newTextureViewWithPixelFormat:t.pixelFormat textureType:MTLTextureType2D
+            levels:NSMakeRange(NSUIntegerMax,1) slices:NSMakeRange(0,1)], "texture view bounds/metadata");
+    uint32_t marker = 0xdeb09a14, read = 0;
+    [alias replaceRegion:MTLRegionMake2D(0,0,1,1) mipmapLevel:0 withBytes:&marker bytesPerRow:4];
+    [t getBytes:&read bytesPerRow:4 bytesPerImage:0 fromRegion:MTLRegionMake2D(0,0,1,1) mipmapLevel:1 slice:1];
+    CHECK(read == marker, "nested view did not alias parent");
+    id<MTLBuffer> input = [device newBufferWithLength:128 options:MTLResourceStorageModeShared];
+    memset(input.contents, 0, 128);
+    memset(output.contents, 0x55, 64);
+    d.textureType = MTLTextureType2D;
+    d.width = d.height = 2;
+    d.arrayLength = 1;
+    d.mipmapLevelCount = 2;
+    id<MTLTexture> copy = [device newTextureWithDescriptor:d];
+    id<MTLCommandBuffer> cb = [q commandBuffer];
+    b = [cb blitCommandEncoder];
+    for (NSUInteger i = 0; i < 4; i++)
+        [b fillBuffer:input range:NSMakeRange(8 + 28*i,16) value:(uint8_t)(i * 20)];
+    MTLOrigin zero = MTLOriginMake(0,0,0);
+    [b copyFromBuffer:input sourceOffset:8 sourceBytesPerRow:28 sourceBytesPerImage:0
+        sourceSize:MTLSizeMake(4,4,1) toTexture:v destinationSlice:0 destinationLevel:0 destinationOrigin:zero];
+    [b generateMipmapsForTexture:v];
+    [b copyFromTexture:v toTexture:copy];
+    [b copyFromTexture:copy sourceSlice:0 sourceLevel:0 sourceOrigin:zero sourceSize:MTLSizeMake(2,2,1)
+        toBuffer:output destinationOffset:4 destinationBytesPerRow:16 destinationBytesPerImage:0 options:0];
+    [b synchronizeTexture:t slice:1 level:1];
+    [b synchronizeResource:output];
+    [b endEncoding];
+    CHECK(out[4] == 0x55, "blit ran at encode time");
+    [cb commit];
+    [cb waitUntilCompleted];
+    [copy getBytes:&read bytesPerRow:4 fromRegion:MTLRegionMake2D(0,0,1,1) mipmapLevel:1];
+    CHECK(cb.status == MTLCommandBufferStatusCompleted && out[4] == 10 && out[11] == 10 &&
+          out[12] == 0x55 && out[20] == 50 && out[27] == 50 && read == 0x1e1e1e1e,
+          "padded roundtrip, mip averaging or matching mip selection");
+    [t getBytes:&read bytesPerRow:4 bytesPerImage:0 fromRegion:MTLRegionMake2D(0,0,1,1) mipmapLevel:1 slice:0];
+    CHECK(read == 0, "unrelated slice changed");
+    cb = [q commandBuffer];
+    b = [cb blitCommandEncoder];
+    [b fillBuffer:output range:NSMakeRange(0,4) value:0];
+    [b copyFromTexture:copy sourceSlice:0 sourceLevel:0 sourceOrigin:zero sourceSize:MTLSizeMake(2,2,1)
+        toBuffer:output destinationOffset:0 destinationBytesPerRow:NSUIntegerMax destinationBytesPerImage:0];
+    [b endEncoding];
+    [cb commit];
+    CHECK(cb.status == MTLCommandBufferStatusError && out[0] == 0x55, "overflowing pitch partially executed");
+
+    // Image stride is independent of row stride. Stage the upload through
+    // private storage to exercise the backend-to-host submission boundary.
+    MTLTextureDescriptor *volume = [MTLTextureDescriptor new];
+    volume.textureType = MTLTextureType3D;
+    volume.pixelFormat = MTLPixelFormatR8Unorm;
+    volume.width = volume.height = volume.depth = 2;
+    id<MTLTexture> voxels = [device newTextureWithDescriptor:volume];
+    id<MTLBuffer> gpu = [device newBufferWithLength:64 options:MTLResourceStorageModePrivate];
+    uint8_t *in = input.contents;
+    for (unsigned i = 0; i < 64; i++) in[i] = (uint8_t)i;
+    memset(out, 0xaa, 64);
+    cb = [q commandBuffer];
+    b = [cb blitCommandEncoder];
+    [b copyFromBuffer:input sourceOffset:0 toBuffer:gpu destinationOffset:0 size:64];
+    [b copyFromBuffer:gpu sourceOffset:4 sourceBytesPerRow:8 sourceBytesPerImage:24 sourceSize:MTLSizeMake(2,2,2)
+        toTexture:voxels destinationSlice:0 destinationLevel:0 destinationOrigin:zero options:MTLBlitOptionNone];
+    [b copyFromTexture:voxels sourceSlice:0 sourceLevel:0 sourceOrigin:zero sourceSize:MTLSizeMake(2,2,2)
+        toBuffer:output destinationOffset:0 destinationBytesPerRow:4 destinationBytesPerImage:16];
+    [b endEncoding];
+    [cb commit];
+    [cb waitUntilCompleted];
+    CHECK(cb.status == MTLCommandBufferStatusCompleted && out[0] == 4 && out[5] == 13 &&
+          out[16] == 28 && out[21] == 37 && out[2] == 0xaa && out[22] == 0xaa, "3D blit or image padding");
+
+    d.pixelFormat = MTLPixelFormatDepth32Float_Stencil8;
+    d.mipmapLevelCount = 1;
+    d.usage = MTLTextureUsageRenderTarget;
+    d.storageMode = MTLStorageModePrivate;
+    id<MTLTexture> zs = [device newTextureWithDescriptor:d];
+    float depth[] = {0, 0.25f, 0.5f, 1};
+    uint8_t stencil[] = {8, 3, 2, 1};
+    memcpy(input.contents, depth, sizeof(depth));
+    memcpy((uint8_t *)input.contents + 16, stencil, sizeof(stencil));
+    cb = [q commandBuffer];
+    b = [cb blitCommandEncoder];
+    for (unsigned pass = 0; pass < 2; pass++) {
+        for (unsigned aspect = 0; aspect < 2; aspect++) {
+            NSUInteger offset = aspect ? 16 : 0, row = aspect ? 2 : 8;
+            MTLBlitOption opt = aspect ? MTLBlitOptionStencilFromDepthStencil : MTLBlitOptionDepthFromDepthStencil;
+            if (!pass)
+                [b copyFromBuffer:input sourceOffset:offset sourceBytesPerRow:row sourceBytesPerImage:0
+                    sourceSize:MTLSizeMake(2,2,1) toTexture:zs destinationSlice:0 destinationLevel:0
+                    destinationOrigin:zero options:opt];
+            else
+                [b copyFromTexture:zs sourceSlice:0 sourceLevel:0 sourceOrigin:zero sourceSize:MTLSizeMake(2,2,1)
+                    toBuffer:output destinationOffset:offset destinationBytesPerRow:row destinationBytesPerImage:0
+                    options:opt];
+        }
+    }
+    [b endEncoding];
+    [cb commit];
+    [cb waitUntilCompleted];
+    CHECK(cb.status == MTLCommandBufferStatusCompleted && !memcmp(input.contents, output.contents, 20),
+          "packed depth and stencil blits must preserve the other aspect");
+
+    SEL tiled = @selector(newTiledTextureWithBytesNoCopy:length:descriptor:offset:bytesPerRow:);
+    Method apple = class_getInstanceMethod(NSClassFromString(@"MTLIOAccelDevice"), tiled);
+    Method plugin = class_getInstanceMethod([device class], tiled);
+    CHECK(apple && plugin && !strcmp(method_getTypeEncoding(apple), method_getTypeEncoding(plugin)) &&
+          ![(id<NVDTestDeviceIntrospect>)device newTiledTextureWithBytesNoCopy:input.contents
+                length:input.length descriptor:d offset:0 bytesPerRow:16], "tiled import fallback ABI");
+    printf("  PASS: event timelines, callbacks, fences, views, mip blits, padded 3D copies, depth/stencil and tiled import SPI\n");
+    return EXIT_SUCCESS;
+}
+
 static int test_compositor_spi(Class deviceClass, id<MTLDevice> foreignDevice)
 {
     id<MTLDevice> device = [(id)deviceClass newOfflineRmapiDevice];
@@ -399,7 +615,10 @@ static int test_compositor_spi(Class deviceClass, id<MTLDevice> foreignDevice)
     command = [queue commandBuffer];
     id<MTLRenderCommandEncoder> encoder = [command renderCommandEncoderWithDescriptor:pass];
     CHECK(encoder, "compositor render encoder creation failed");
+    id<MTLFence> passFence = [device newFence];
+    [encoder waitForFence:passFence beforeStages:MTLRenderStageVertex];
     [encoder setDepthStencilState:disabled];
+    [encoder updateFence:passFence afterStages:MTLRenderStageFragment];
     [encoder setDepthStencilState:nil];
     [encoder endEncoding];
     [command commit];
@@ -1462,7 +1681,10 @@ main(int argc, char **argv)
             test_heaps([(id)nvdDeviceClass newOfflineRmapiDevice]) != EXIT_SUCCESS ||
             test_heaps([[(id)nvdDeviceClass alloc] initWithAcceleratorPort:IO_OBJECT_NULL]) != EXIT_SUCCESS)
             return EXIT_FAILURE;
-        if (test_compositor_spi(nvdDeviceClass, device) != EXIT_SUCCESS) return EXIT_FAILURE;
+        id<MTLDevice> peer = [(id)nvdDeviceClass newOfflineRmapiDevice];
+        if (test_compositor_spi(nvdDeviceClass, device) != EXIT_SUCCESS ||
+            test_wave1(device, peer) != EXIT_SUCCESS || test_wave1(peer, device) != EXIT_SUCCESS)
+            return EXIT_FAILURE;
 
         printf("PASS: all NVDMetal bundle, SM 75 SASS, Mesa nil layout, and Turing QMD/pushbuf assertions succeeded!\n");
     }

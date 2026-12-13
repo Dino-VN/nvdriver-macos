@@ -400,7 +400,7 @@ nvdBytesPerPixel(MTLPixelFormat fmt)
     if (!device || !d || !surface || plane || IOSurfaceGetPlaneCount(surface) ||
         d.textureType != MTLTextureType2D ||
         (d.storageMode != MTLStorageModeShared && d.storageMode != MTLStorageModeManaged) ||
-        (d.usage & ~(MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead)) ||
+        (d.usage & ~(MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead | MTLTextureUsagePixelFormatView)) ||
         d.depth != 1 || d.arrayLength != 1 ||
         d.mipmapLevelCount != 1 || d.sampleCount != 1 || !d.width || !d.height ||
         d.width > 16384 || d.height > 16384 || d.width != IOSurfaceGetWidth(surface) ||
@@ -521,7 +521,7 @@ nvdBytesPerPixel(MTLPixelFormat fmt)
     // The C597 sampler consumes nvd_nil_linear_texture_descriptor. A CPU
     // shadow of a block-linear allocation cannot supply its texture data.
     BOOL sampled = device.backend->ops->linear_color_sampling &&
-        (descriptor.usage == MTLTextureUsageShaderRead || descriptor.usage == MTLTextureUsageUnknown);
+        ((descriptor.usage & ~MTLTextureUsagePixelFormatView) == MTLTextureUsageShaderRead || descriptor.usage == MTLTextureUsageUnknown);
     if (((descriptor.usage & MTLTextureUsageRenderTarget) || sampled) &&
         descriptor.textureType == MTLTextureType2D &&
         (descriptor.pixelFormat == MTLPixelFormatRGBA8Unorm || descriptor.pixelFormat == MTLPixelFormatBGRA8Unorm) &&

@@ -436,6 +436,7 @@ struct nvd_shader {
     nvd_rmapi_gpu_alloc_t code_mem;
     uint32_t graphics_header[32];
     uint32_t required_textures, required_samplers;
+    bool writes_texture;
 };
 
 struct nvd_queue {
@@ -1037,8 +1038,12 @@ reflect_samples(const nvd_shader_compile_req_t *req, nvd_shader_t *shader)
         ok = nvd_air_kernel_arg_info(module, entry, i, &arg);
         if (!ok) break;
         if (arg.kind == NVD_AIR_ARG_TEXTURE) {
-            ok = req->stage != 1 && arg.buffer_index < NVD_MAX_TEXTURE_BINDINGS &&
-                arg.access != NVD_AIR_ACCESS_WRITE && arg.access != NVD_AIR_ACCESS_READ_WRITE;
+            ok = req->stage != 1 && arg.buffer_index < NVD_MAX_TEXTURE_BINDINGS;
+            // MPS precompiles kernels with image outputs during initialization.
+            // Preserve successful compilation, but reject execution before
+            // descriptor encoding until writable image bindings are supported.
+            if (arg.access == NVD_AIR_ACCESS_WRITE || arg.access == NVD_AIR_ACCESS_READ_WRITE)
+                shader->writes_texture = true;
             if (ok) shader->required_textures |= 1U << arg.buffer_index;
         } else if (arg.kind == NVD_AIR_ARG_SAMPLER) {
             ok = req->stage != 1 && arg.buffer_index < NVD_MAX_SAMPLER_BINDINGS;
@@ -1426,7 +1431,7 @@ validate_samples(nvd_backend_t *base, const nvd_sample_bindings_t *samples,
                  const nvd_shader_t *shader, const nvd_cmd_clear_color_t *target,
                  size_t *pairs)
 {
-    if ((samples->texture_mask >> NVD_MAX_TEXTURE_BINDINGS) ||
+    if (shader->writes_texture || (samples->texture_mask >> NVD_MAX_TEXTURE_BINDINGS) ||
         (samples->sampler_mask >> NVD_MAX_SAMPLER_BINDINGS))
         return false;
     if ((samples->texture_mask & shader->required_textures) != shader->required_textures ||
@@ -1473,8 +1478,8 @@ encode_sample_pools(nvd_queue_t *q, const nvd_sample_bindings_t *samples,
         unsigned slot = __builtin_ctz(mask);
         const nvd_texture_binding_t *t = &samples->textures[slot];
         pools->tic_max = NVD_AIR_SAMPLE_POOL_INDEX + slot;
-        if (!nvd_nil_linear_texture_descriptor(t->buffer->mem.gpu_va + t->offset,
-                t->width, t->height, t->row_pitch, t->bgra, tic + NVD_DESCRIPTOR_WORDS * pools->tic_max))
+        if (!nvd_nil_linear_view_descriptor(t->buffer->mem.gpu_va + t->offset,
+                t->width, t->height, t->row_pitch, t->bgra, t->srgb, t->swizzle, tic + NVD_DESCRIPTOR_WORDS * pools->tic_max))
             return false;
     }
     for (uint32_t mask = samples->sampler_mask; mask; mask &= mask - 1) {

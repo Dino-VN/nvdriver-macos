@@ -58,7 +58,10 @@ enum {
     NVD_MTL_PF_RGBA32Uint        = 123,
     NVD_MTL_PF_RGBA32Sint        = 124,
     NVD_MTL_PF_RGBA32Float       = 125,
+    NVD_MTL_PF_Depth16Unorm      = 250,
     NVD_MTL_PF_Depth32Float      = 252,
+    NVD_MTL_PF_Stencil8          = 253,
+    NVD_MTL_PF_Depth32Float_Stencil8 = 260,
 };
 
 /* Apple Metal MTLTextureType numeric values (MacOSX SDK MTLTexture.h). */
@@ -116,7 +119,10 @@ mtl_pixel_format_to_pipe(uint32_t mtl_fmt)
     case NVD_MTL_PF_RGBA32Uint:      return PIPE_FORMAT_R32G32B32A32_UINT;
     case NVD_MTL_PF_RGBA32Sint:      return PIPE_FORMAT_R32G32B32A32_SINT;
     case NVD_MTL_PF_RGBA32Float:     return PIPE_FORMAT_R32G32B32A32_FLOAT;
+    case NVD_MTL_PF_Depth16Unorm:    return PIPE_FORMAT_Z16_UNORM;
     case NVD_MTL_PF_Depth32Float:    return PIPE_FORMAT_Z32_FLOAT;
+    case NVD_MTL_PF_Stencil8:        return PIPE_FORMAT_S8_UINT;
+    case NVD_MTL_PF_Depth32Float_Stencil8: return PIPE_FORMAT_Z32_FLOAT_S8X24_UINT;
     default:                         return PIPE_FORMAT_NONE;
     }
 }
@@ -230,6 +236,14 @@ bool
 nvd_nil_linear_texture_descriptor(uint64_t gpu_va, uint32_t width, uint32_t height,
                                   uint32_t pitch, bool bgra, uint32_t words[8])
 {
+    return nvd_nil_linear_view_descriptor(gpu_va, width, height, pitch, bgra, false, NULL, words);
+}
+
+bool
+nvd_nil_linear_view_descriptor(uint64_t gpu_va, uint32_t width, uint32_t height,
+                                  uint32_t pitch, bool bgra, bool srgb, const uint8_t swizzle[4],
+                                  uint32_t words[8])
+{
     /* nil/image.rs::new_linear and nil/descriptor.rs::nvcb97_fill_image_view_desc. */
     if (!words || !gpu_va || (gpu_va & 31) || gpu_va >= (1ULL << 40) ||
         !width || !height || width > 16384 || height > 16384 ||
@@ -238,6 +252,8 @@ nvd_nil_linear_texture_descriptor(uint64_t gpu_va, uint32_t width, uint32_t heig
 
     struct nil_format format = nil_format(bgra ? PIPE_FORMAT_B8G8R8A8_UNORM :
                                                  PIPE_FORMAT_R8G8B8A8_UNORM);
+    if (srgb)
+        format = nil_format(bgra ? PIPE_FORMAT_B8G8R8A8_SRGB : PIPE_FORMAT_R8G8B8A8_SRGB);
     struct nil_image_init_info info = {
         .dim = NIL_IMAGE_DIM_2D,
         .format = format,
@@ -260,6 +276,15 @@ nvd_nil_linear_texture_descriptor(uint64_t gpu_va, uint32_t width, uint32_t heig
         .array_len = 1,
         .swizzle = { PIPE_SWIZZLE_X, PIPE_SWIZZLE_Y, PIPE_SWIZZLE_Z, PIPE_SWIZZLE_W },
     };
+    // MTLTexture.h MTLTextureSwizzle -> Mesa util/format/u_format.h.
+    if (swizzle) {
+        const uint8_t channels[] = { PIPE_SWIZZLE_0, PIPE_SWIZZLE_1,
+            PIPE_SWIZZLE_X, PIPE_SWIZZLE_Y, PIPE_SWIZZLE_Z, PIPE_SWIZZLE_W };
+        for (unsigned i = 0; i < 4; i++) {
+            if (swizzle[i] >= sizeof(channels)) return false;
+            view.swizzle[i] = channels[swizzle[i]];
+        }
+    }
     struct nil_descriptor descriptor = nil_image_view_descriptor(&turing_tu106, &image, &view, gpu_va);
     memcpy(words, descriptor.bits, sizeof(descriptor.bits));
     return true;

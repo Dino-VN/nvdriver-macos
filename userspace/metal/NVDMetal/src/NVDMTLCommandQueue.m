@@ -520,6 +520,9 @@
     cmd.u.barrier.scope = MTLBarrierScopeBuffers | MTLBarrierScopeTextures | MTLBarrierScopeRenderTargets;
     cmd.u.barrier.render = render;
     [self appendCommand:&cmd];
+    // DMA, compute and graphics have distinct engines. Finish the entire
+    // preceding batch, including DMA, before submitting the next one.
+    [self appendBoundary];
 }
 
 - (void)rejectEncoding

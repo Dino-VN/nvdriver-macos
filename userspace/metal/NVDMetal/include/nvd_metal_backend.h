@@ -123,7 +123,8 @@ typedef struct nvd_texture_binding {
     nvd_buffer_t *buffer;
     uint64_t offset;
     uint32_t width, height, row_pitch;
-    bool bgra;
+    bool bgra, srgb;
+    uint8_t swizzle[4]; /* MTLTextureSwizzle, MTLTexture.h */
 } nvd_texture_binding_t;
 
 typedef struct nvd_buffer_binding {

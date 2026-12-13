@@ -64,10 +64,17 @@ static BOOL snapshotSamples(NVDSampleState *state, NVDMTLCommandBuffer *command,
             continue;
         if (!t.linearBuffer || (t.iosurface && ![command useIOSurfaceSampleTexture:t]))
             return NO;
+        MTLPixelFormat f = t.pixelFormat;
+        BOOL srgb = f == MTLPixelFormatRGBA8Unorm_sRGB || f == MTLPixelFormatBGRA8Unorm_sRGB;
+        if (t.textureType != MTLTextureType2D ||
+            (!srgb && f != MTLPixelFormatBGRA8Unorm && f != MTLPixelFormatRGBA8Unorm)) return NO;
+        MTLTextureSwizzleChannels swizzle = t.swizzle;
         out->textures[i] = (nvd_texture_binding_t){
             .buffer = t.linearBuffer.backendBuffer, .offset = t.bufferOffset,
             .width = (uint32_t)t.width, .height = (uint32_t)t.height,
-            .row_pitch = (uint32_t)t.linearRowPitch, .bgra = t.pixelFormat == MTLPixelFormatBGRA8Unorm,
+            .row_pitch = (uint32_t)t.linearRowPitch,
+            .bgra = f == MTLPixelFormatBGRA8Unorm || f == MTLPixelFormatBGRA8Unorm_sRGB,
+            .srgb = srgb, .swizzle = {swizzle.red, swizzle.green, swizzle.blue, swizzle.alpha},
         };
     }
     for (uint32_t mask = state->samplerMask; mask; mask &= mask - 1) {
@@ -258,6 +265,11 @@ static BOOL snapshotSamples(NVDSampleState *state, NVDMTLCommandBuffer *command,
     [self memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures];
 }
 
+- (void)updateFence:(id<MTLFence>)fence
+{ if (!_ended) [_cmdBuf encodeFence:fence render:NO]; }
+- (void)waitForFence:(id<MTLFence>)fence
+{ if (!_ended) [_cmdBuf encodeFence:fence render:NO]; }
+
 - (void)endEncoding
 {
     if (_ended)
@@ -300,7 +312,11 @@ static BOOL snapshotSamples(NVDSampleState *state, NVDMTLCommandBuffer *command,
     if (_ended)
         return;
     if (![sourceBuffer isKindOfClass:[NVDMTLBuffer class]] ||
-        ![destinationBuffer isKindOfClass:[NVDMTLBuffer class]]) {
+        ![destinationBuffer isKindOfClass:[NVDMTLBuffer class]] ||
+        sourceBuffer.device != self.device || destinationBuffer.device != self.device ||
+        sourceOffset > sourceBuffer.length || size > sourceBuffer.length - sourceOffset ||
+        destinationOffset > destinationBuffer.length || size > destinationBuffer.length - destinationOffset) {
+        [_cmdBuf rejectEncoding];
         return;
     }
 
@@ -322,8 +338,11 @@ static BOOL snapshotSamples(NVDSampleState *state, NVDMTLCommandBuffer *command,
 
 - (void)fillBuffer:(id<MTLBuffer>)buffer range:(NSRange)range value:(uint8_t)value
 {
-    if (_ended || ![buffer isKindOfClass:[NVDMTLBuffer class]])
-        return;
+    if (_ended) return;
+    if (![buffer isKindOfClass:NVDMTLBuffer.class] || buffer.device != self.device ||
+        !validBindingRange(range, buffer.length)) {
+        [_cmdBuf rejectEncoding]; return;
+    }
     NVDMTLBuffer *dst = (NVDMTLBuffer *)buffer;
     [_cmdBuf retainResourceIfNeeded:dst];
 
@@ -337,11 +356,311 @@ static BOOL snapshotSamples(NVDSampleState *state, NVDMTLCommandBuffer *command,
     [_cmdBuf appendCommand:&cmd];
 }
 
+- (BOOL)validTexture:(id<MTLTexture>)texture
+{
+    return [texture isKindOfClass:NVDMTLTexture.class] && texture.device == self.device &&
+        texture.sampleCount == 1 && texture.storageMode != MTLStorageModeMemoryless;
+}
+
 - (void)synchronizeResource:(id<MTLResource>)resource
 {
-    (void)resource;
-    /* No-op in mock backend; real backend will flush host/VRAM staging. */
+    if (_ended) return;
+    if ((![resource isKindOfClass:NVDMTLBuffer.class] && ![resource isKindOfClass:NVDMTLTexture.class]) ||
+        resource.device != self.device || resource.storageMode == MTLStorageModeMemoryless) {
+        [_cmdBuf rejectEncoding]; return;
+    }
+    // Managed storage uses a single mapping. Flush writes before the backend
+    // completion fence makes the mapping visible to subsequent host transfers.
+    [_cmdBuf retainResourceIfNeeded:resource];
+    nvd_cmd_t cmd = {.type = NVD_CMD_MEMORY_BARRIER};
+    cmd.u.barrier.scope = MTLBarrierScopeBuffers | MTLBarrierScopeTextures;
+    cmd.u.barrier.render = [resource isKindOfClass:NVDMTLTexture.class];
+    [_cmdBuf appendCommand:&cmd];
 }
+
+- (void)synchronizeTexture:(id<MTLTexture>)texture slice:(NSUInteger)slice level:(NSUInteger)level
+{
+    if (_ended) return;
+    if (![self validTexture:texture] || slice >= [(NVDMTLTexture *)texture sliceCount] ||
+        level >= texture.mipmapLevelCount) {
+        [_cmdBuf rejectEncoding]; return;
+    }
+    [self synchronizeResource:texture];
+}
+
+// MTLBlitCommandEncoder.h selects one aspect of Depth32Float_Stencil8.
+// The host representation follows Mesa util/format/u_format_zs.c,
+// util_format_z32_float_s8x24_uint_pack_{z_float,s_8uint}.
+static BOOL transferAspect(NVDMTLTexture *texture, MTLRegion region, NSUInteger level, NSUInteger slice,
+                           uint8_t *bytes, NSUInteger row, NSUInteger image, BOOL upload, BOOL stencil)
+{
+    NSUInteger width = region.size.width, component = stencil ? 1 : sizeof(float);
+    uint8_t *packed = malloc(width * 8);
+    if (!packed) return NO;
+    BOOL ok = YES;
+    for (NSUInteger k = 0; ok && k < region.size.depth; k++) {
+        for (NSUInteger j = 0; ok && j < region.size.height; j++) {
+            MTLRegion line = MTLRegionMake3D(region.origin.x, region.origin.y+j, region.origin.z+k, width, 1, 1);
+            ok = [texture transfer:line level:level slice:slice bytes:packed row:width*8 image:0 upload:NO];
+            if (!ok) break;
+            uint8_t *external = bytes + k*image + j*row;
+            for (NSUInteger i = 0; i < width; i++) {
+                uint8_t *pixel = packed + i*8 + (stencil ? 4 : 0);
+                if (upload) memcpy(pixel, external + i*component, component);
+                else memcpy(external + i*component, pixel, component);
+            }
+            if (upload)
+                ok = [texture transfer:line level:level slice:slice bytes:packed row:width*8 image:0 upload:YES];
+        }
+    }
+    free(packed);
+    return ok;
+}
+
+// Validate the last addressed byte, excluding padding after the last row.
+// Private buffers are copied through GPU-visible staging, preserving row gaps.
+- (void)transferBuffer:(id<MTLBuffer>)buffer offset:(NSUInteger)offset row:(NSUInteger)row
+                 image:(NSUInteger)image texture:(NVDMTLTexture *)texture slice:(NSUInteger)slice
+                 level:(NSUInteger)level region:(MTLRegion)region upload:(BOOL)upload options:(MTLBlitOption)options
+{
+    if (_ended) return;
+    BOOL stencil = options == MTLBlitOptionStencilFromDepthStencil;
+    if (![self validTexture:texture] || ![buffer isKindOfClass:NVDMTLBuffer.class] ||
+        (options && (texture.pixelFormat != MTLPixelFormatDepth32Float_Stencil8 ||
+                     (!stencil && options != MTLBlitOptionDepthFromDepthStencil))) ||
+        buffer.device != self.device || offset > buffer.length ||
+        ![texture validRegion:region level:level slice:slice] ||
+        (upload && texture.linearBuffer.importedSurface)) {
+        [_cmdBuf rejectEncoding]; return;
+    }
+    MTLSize size = region.size;
+    NSUInteger span = size.width * (options ? (stencil ? 1 : sizeof(float)) : texture.texelBytes);
+    if (!row && size.height == 1) row = span;
+    if (row < span || row > NSUIntegerMax / size.height ||
+        (size.depth > 1 && (image < row * size.height || image > NSUIntegerMax / size.depth))) {
+        [_cmdBuf rejectEncoding]; return;
+    }
+    NSUInteger extent = (size.depth - 1) * image + (size.height - 1) * row + span;
+    if (extent > buffer.length - offset) { [_cmdBuf rejectEncoding]; return; }
+
+    NVDMTLBuffer *linear = texture.linearBuffer;
+    if (linear && !texture.iosurface && !linear.contents) {
+        NSUInteger start = texture.bufferOffset + region.origin.y * texture.linearRowPitch +
+                           region.origin.x * texture.texelBytes;
+        [_cmdBuf retainResourceIfNeeded:texture];
+        for (NSUInteger y = 0; y < size.height; y++) {
+            NSUInteger a = offset + y * row, b = start + y * texture.linearRowPitch;
+            [self copyFromBuffer:upload ? buffer : linear sourceOffset:upload ? a : b
+                        toBuffer:upload ? linear : buffer destinationOffset:upload ? b : a size:span];
+        }
+        return;
+    }
+    id<MTLBuffer> mapped = buffer;
+    NSUInteger base = offset;
+    if (!buffer.contents) {
+        mapped = [self.device newBufferWithLength:extent options:MTLResourceStorageModeShared];
+        if (!mapped.contents) { [_cmdBuf rejectEncoding]; return; }
+        base = 0;
+        if (upload) [self copyFromBuffer:buffer sourceOffset:offset toBuffer:mapped destinationOffset:0 size:extent];
+    }
+    [_cmdBuf appendTransfer:^BOOL{
+        uint8_t *bytes = (uint8_t *)mapped.contents + base;
+        BOOL ok = options ? transferAspect(texture, region, level, slice, bytes, row, image, upload, stencil) :
+            [texture transfer:region level:level slice:slice bytes:bytes row:row image:image upload:upload];
+        if (ok && !upload) [mapped didModifyRange:NSMakeRange(base, extent)];
+        return ok;
+    }];
+    if (!upload && mapped != buffer) {
+        for (NSUInteger z = 0; z < size.depth; z++) {
+            for (NSUInteger y = 0; y < size.height; y++) {
+                NSUInteger pos = z * image + y * row;
+                [self copyFromBuffer:mapped sourceOffset:pos toBuffer:buffer destinationOffset:offset + pos size:span];
+            }
+        }
+    }
+}
+
+- (void)copyFromBuffer:(id<MTLBuffer>)src sourceOffset:(NSUInteger)offset sourceBytesPerRow:(NSUInteger)row
+    sourceBytesPerImage:(NSUInteger)image sourceSize:(MTLSize)size toTexture:(id<MTLTexture>)dst
+    destinationSlice:(NSUInteger)slice destinationLevel:(NSUInteger)level destinationOrigin:(MTLOrigin)origin
+{
+    [self copyFromBuffer:src sourceOffset:offset sourceBytesPerRow:row sourceBytesPerImage:image sourceSize:size
+        toTexture:dst destinationSlice:slice destinationLevel:level destinationOrigin:origin options:MTLBlitOptionNone];
+}
+
+- (void)copyFromBuffer:(id<MTLBuffer>)src sourceOffset:(NSUInteger)offset sourceBytesPerRow:(NSUInteger)row
+    sourceBytesPerImage:(NSUInteger)image sourceSize:(MTLSize)size toTexture:(id<MTLTexture>)dst
+    destinationSlice:(NSUInteger)slice destinationLevel:(NSUInteger)level destinationOrigin:(MTLOrigin)origin
+    options:(MTLBlitOption)options
+{
+    [self transferBuffer:src offset:offset row:row image:image texture:(NVDMTLTexture *)dst slice:slice
+        level:level region:(MTLRegion){origin, size} upload:YES options:options];
+}
+
+- (void)copyFromTexture:(id<MTLTexture>)src sourceSlice:(NSUInteger)slice sourceLevel:(NSUInteger)level
+    sourceOrigin:(MTLOrigin)origin sourceSize:(MTLSize)size toBuffer:(id<MTLBuffer>)dst
+    destinationOffset:(NSUInteger)offset destinationBytesPerRow:(NSUInteger)row destinationBytesPerImage:(NSUInteger)image
+{
+    [self copyFromTexture:src sourceSlice:slice sourceLevel:level sourceOrigin:origin sourceSize:size
+        toBuffer:dst destinationOffset:offset destinationBytesPerRow:row destinationBytesPerImage:image
+        options:MTLBlitOptionNone];
+}
+
+- (void)copyFromTexture:(id<MTLTexture>)src sourceSlice:(NSUInteger)slice sourceLevel:(NSUInteger)level
+    sourceOrigin:(MTLOrigin)origin sourceSize:(MTLSize)size toBuffer:(id<MTLBuffer>)dst
+    destinationOffset:(NSUInteger)offset destinationBytesPerRow:(NSUInteger)row destinationBytesPerImage:(NSUInteger)image
+    options:(MTLBlitOption)options
+{
+    [self transferBuffer:dst offset:offset row:row image:image texture:(NVDMTLTexture *)src slice:slice
+        level:level region:(MTLRegion){origin, size} upload:NO options:options];
+}
+
+- (void)copyFromTexture:(id<MTLTexture>)source sourceSlice:(NSUInteger)ss sourceLevel:(NSUInteger)sl
+    sourceOrigin:(MTLOrigin)so sourceSize:(MTLSize)size toTexture:(id<MTLTexture>)destination
+    destinationSlice:(NSUInteger)ds destinationLevel:(NSUInteger)dl destinationOrigin:(MTLOrigin)origin
+{
+    if (_ended) return;
+    NVDMTLTexture *src = (NVDMTLTexture *)source, *dst = (NVDMTLTexture *)destination;
+    MTLRegion from = {so, size}, to = {origin, size};
+    if (![self validTexture:src] || ![self validTexture:dst] || src.pixelFormat != dst.pixelFormat ||
+        ![src validRegion:from level:sl slice:ss] || ![dst validRegion:to level:dl slice:ds] ||
+        dst.linearBuffer.importedSurface) {
+        [_cmdBuf rejectEncoding]; return;
+    }
+    NSUInteger row = size.width * src.texelBytes, image = row * size.height;
+    if ((src.linearBuffer && !src.linearBuffer.contents) || (dst.linearBuffer && !dst.linearBuffer.contents)) {
+        id<MTLBuffer> staging = [self.device newBufferWithLength:image * size.depth options:MTLResourceStorageModeShared];
+        [self transferBuffer:staging offset:0 row:row image:image texture:src slice:ss level:sl
+                      region:from upload:NO options:0];
+        [self transferBuffer:staging offset:0 row:row image:image texture:dst slice:ds level:dl
+                      region:to upload:YES options:0];
+        return;
+    }
+    [_cmdBuf appendTransfer:^BOOL{
+        void *pixels = malloc(image * size.depth);
+        BOOL ok = pixels && [src transfer:from level:sl slice:ss bytes:pixels row:row image:image upload:NO] &&
+            [dst transfer:to level:dl slice:ds bytes:pixels row:row image:image upload:YES];
+        free(pixels);
+        return ok;
+    }];
+}
+
+static BOOL equalSize(MTLSize a, MTLSize b)
+{
+    return a.width == b.width && a.height == b.height && a.depth == b.depth;
+}
+
+- (void)copyFromTexture:(id<MTLTexture>)source sourceSlice:(NSUInteger)ss sourceLevel:(NSUInteger)sl
+    toTexture:(id<MTLTexture>)destination destinationSlice:(NSUInteger)ds destinationLevel:(NSUInteger)dl
+    sliceCount:(NSUInteger)slices levelCount:(NSUInteger)levels
+{
+    if (_ended) return;
+    NVDMTLTexture *src = (NVDMTLTexture *)source, *dst = (NVDMTLTexture *)destination;
+    if (![self validTexture:src] || ![self validTexture:dst] || !levels || !slices ||
+        !validBindingRange(NSMakeRange(ss, slices), src.sliceCount) ||
+        !validBindingRange(NSMakeRange(ds, slices), dst.sliceCount) ||
+        !validBindingRange(NSMakeRange(sl, levels), src.mipmapLevelCount) ||
+        !validBindingRange(NSMakeRange(dl, levels), dst.mipmapLevelCount) ||
+        !equalSize([src sizeAtLevel:sl], [dst sizeAtLevel:dl])) {
+        [_cmdBuf rejectEncoding]; return;
+    }
+    for (NSUInteger l = 0; l < levels; l++)
+        for (NSUInteger i = 0; i < slices; i++)
+            [self copyFromTexture:src sourceSlice:ss+i sourceLevel:sl+l sourceOrigin:MTLOriginMake(0,0,0)
+                sourceSize:[src sizeAtLevel:sl+l] toTexture:dst destinationSlice:ds+i destinationLevel:dl+l
+                destinationOrigin:MTLOriginMake(0,0,0)];
+}
+
+- (void)copyFromTexture:(id<MTLTexture>)source toTexture:(id<MTLTexture>)destination
+{
+    if (_ended) return;
+    NVDMTLTexture *src = (NVDMTLTexture *)source, *dst = (NVDMTLTexture *)destination;
+    if (![self validTexture:src] || ![self validTexture:dst]) { [_cmdBuf rejectEncoding]; return; }
+    // MTLBlitCommandEncoder.h chooses the largest matching pair of mips.
+    NSUInteger sl = 0, dl = 0;
+    while (sl < src.mipmapLevelCount && !equalSize([src sizeAtLevel:sl], [dst sizeAtLevel:0])) sl++;
+    if (sl == src.mipmapLevelCount) {
+        sl = 0;
+        while (dl < dst.mipmapLevelCount && !equalSize([src sizeAtLevel:0], [dst sizeAtLevel:dl])) dl++;
+    }
+    [self copyFromTexture:src sourceSlice:0 sourceLevel:sl toTexture:dst destinationSlice:0 destinationLevel:dl
+        sliceCount:MIN(src.sliceCount, dst.sliceCount) levelCount:MIN(src.mipmapLevelCount-sl, dst.mipmapLevelCount-dl)];
+}
+
+// Host box filter for the packed color formats. Include the last source
+// texel for odd dimensions and filter sRGB color channels in linear light.
+static BOOL generateLevel(NVDMTLTexture *t, NSUInteger slice, NSUInteger level, NSUInteger component, BOOL srgb)
+{
+    MTLSize a = [t sizeAtLevel:level - 1], b = [t sizeAtLevel:level];
+    NSUInteger bytes = t.texelBytes, channels = bytes / component;
+    NSUInteger row = a.width * bytes, image = a.height * row;
+    uint8_t *pixels = malloc(image * a.depth);
+    if (!pixels) return NO;
+    BOOL ok = [t transfer:(MTLRegion){{0,0,0},a} level:level-1 slice:slice
+                    bytes:pixels row:row image:image upload:NO];
+    // Compact the result in place. Each output precedes every unread input.
+    for (NSUInteger z = 0; ok && z < b.depth; z++)
+        for (NSUInteger y = 0; y < b.height; y++)
+            for (NSUInteger x = 0; x < b.width; x++) {
+                float sum[4] = {0};
+                unsigned samples = 0;
+                for (NSUInteger k = z*a.depth/b.depth; k < (z+1)*a.depth/b.depth; k++)
+                    for (NSUInteger j = y*a.height/b.height; j < (y+1)*a.height/b.height; j++)
+                        for (NSUInteger i = x*a.width/b.width; i < (x+1)*a.width/b.width; i++) {
+                            uint8_t *p = pixels + k*image + j*row + i*bytes;
+                            for (NSUInteger c = 0; c < channels; c++) {
+                                float v = component == 4 ? ((float *)p)[c] :
+                                    component == 2 ? ((__fp16 *)p)[c] : p[c] / 255.0f;
+                                if (srgb && c < 3)
+                                    v = v <= 0.04045f ? v/12.92f : powf((v+0.055f)/1.055f, 2.4f);
+                                sum[c] += v;
+                            }
+                            samples++;
+                        }
+                uint8_t *out = pixels + ((z*b.height + y)*b.width + x)*bytes;
+                for (NSUInteger c = 0; c < channels; c++) {
+                    float v = sum[c] / samples;
+                    if (srgb && c < 3)
+                        v = v <= 0.0031308f ? v*12.92f : 1.055f*powf(v, 1/2.4f)-0.055f;
+                    if (component == 4) ((float *)out)[c] = v;
+                    else if (component == 2) ((__fp16 *)out)[c] = v;
+                    else out[c] = (uint8_t)lroundf(v * 255);
+                }
+            }
+    if (ok) ok = [t transfer:(MTLRegion){{0,0,0},b} level:level slice:slice bytes:pixels
+                         row:b.width*bytes image:b.width*b.height*bytes upload:YES];
+    free(pixels);
+    return ok;
+}
+
+- (void)generateMipmapsForTexture:(id<MTLTexture>)texture
+{
+    if (_ended) return;
+    if (![self validTexture:texture]) { [_cmdBuf rejectEncoding]; return; }
+    if (texture.mipmapLevelCount == 1) return;
+    NVDMTLTexture *t = (NVDMTLTexture *)texture;
+    NSUInteger component = 1;
+    BOOL srgb = NO;
+    switch (t.pixelFormat) {
+        case MTLPixelFormatR8Unorm: case MTLPixelFormatRG8Unorm:
+        case MTLPixelFormatRGBA8Unorm: case MTLPixelFormatBGRA8Unorm: break;
+        case MTLPixelFormatRGBA8Unorm_sRGB: case MTLPixelFormatBGRA8Unorm_sRGB: srgb = YES; break;
+        case MTLPixelFormatR16Float: case MTLPixelFormatRG16Float: case MTLPixelFormatRGBA16Float: component = 2; break;
+        case MTLPixelFormatR32Float: case MTLPixelFormatRG32Float: case MTLPixelFormatRGBA32Float: component = 4; break;
+        default: [_cmdBuf rejectEncoding]; return;
+    }
+    [_cmdBuf appendTransfer:^BOOL{
+        for (NSUInteger s = 0; s < t.sliceCount; s++)
+            for (NSUInteger l = 1; l < t.mipmapLevelCount; l++)
+                if (!generateLevel(t, s, l, component, srgb)) return NO;
+        return YES;
+    }];
+}
+
+- (void)updateFence:(id<MTLFence>)fence
+{ if (!_ended) [_cmdBuf encodeFence:fence render:NO]; }
+- (void)waitForFence:(id<MTLFence>)fence
+{ if (!_ended) [_cmdBuf encodeFence:fence render:NO]; }
 
 - (void)endEncoding
 {
@@ -381,7 +700,9 @@ enum { VertexTextures = 128 };
     MTLRenderPassColorAttachmentDescriptor *a = d.colorAttachments[0];
     if (![a.texture isKindOfClass:[NVDMTLTexture class]]) { [super endEncoding]; return nil; }
     NVDMTLTexture *texture = (NVDMTLTexture *)a.texture;
-    if (!texture.linearBuffer || texture.device != commandBuffer.device || a.level || a.slice || a.depthPlane ||
+    if (!texture.linearBuffer || texture.textureType != MTLTextureType2D ||
+        (texture.pixelFormat != MTLPixelFormatBGRA8Unorm && texture.pixelFormat != MTLPixelFormatRGBA8Unorm) ||
+        texture.device != commandBuffer.device || a.level || a.slice || a.depthPlane ||
         a.resolveTexture || d.depthAttachment.texture || d.stencilAttachment.texture ||
         (a.loadAction != MTLLoadActionClear && a.loadAction != MTLLoadActionLoad &&
          a.loadAction != MTLLoadActionDontCare) ||
@@ -808,6 +1129,18 @@ enum { VertexTextures = 128 };
     [self encodeTriangles:type first:0 count:count instances:instances baseVertex:baseVertex baseInstance:baseInstance
               indexBuffer:indices offset:offset indexBytes:indexType == MTLIndexTypeUInt16 ? 2 : 4];
 }
+- (void)updateFence:(id<MTLFence>)fence afterStages:(MTLRenderStages)stages
+{
+    if (!stages) [self rejectDraw];
+    else if (!_ended) [_renderCommand encodeFence:fence render:YES];
+}
+
+- (void)waitForFence:(id<MTLFence>)fence beforeStages:(MTLRenderStages)stages
+{
+    if (!stages) [self rejectDraw];
+    else if (!_ended) [_renderCommand encodeFence:fence render:YES];
+}
+
 - (void)endEncoding {
     if (_ended) return;
     _ended = YES;

@@ -503,6 +503,17 @@ static uint64_t nvdTransferRate(io_service_t accelerator)
     return [[NVDMTLTexture alloc] initWithNVDDevice:self descriptor:descriptor iosurface:surface plane:plane];
 }
 
+// QuartzCore MetalContext::copy_image_to_texture asks for a tiled
+// no-copy import. MTLIOAccelDevice (Metal.framework) measured with
+// method_getTypeEncoding: @56@0:8^v16Q24@32Q40Q48. We cannot import an
+// arbitrary external tiled allocation. Decline without touching its bytes.
+- (nullable id<MTLTexture>)newTiledTextureWithBytesNoCopy:(void *)bytes length:(NSUInteger)length
+    descriptor:(MTLTextureDescriptor *)descriptor offset:(NSUInteger)offset bytesPerRow:(NSUInteger)pitch
+{
+    (void)bytes; (void)length; (void)descriptor; (void)offset; (void)pitch;
+    return nil;
+}
+
 #pragma mark - Libraries & Compute Pipelines
 
 - (nullable id<MTLRenderPipelineState>)newRenderPipelineStateWithDescriptor:(MTLRenderPipelineDescriptor *)descriptor

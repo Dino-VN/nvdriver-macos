@@ -69,6 +69,15 @@ typedef struct NvdRmHandle NvdRmHandle;
 #define NVD_SHADER_SHARED_WINDOW_VA        0x00000000FE000000ULL
 #define NVD_SHADER_LOCAL_WINDOW_VA         0x00000000FF000000ULL
 
+/* Turing Compute A SLM methods (Mesa clc5c0.h:376-383,494-498 & nvk_queue.c:224-233). */
+#define NVD_MTHD_C5C0_SET_SHADER_LOCAL_MEM_NON_THROTTLED_A 0x02E4U
+#define NVD_MTHD_C5C0_SET_SHADER_LOCAL_MEM_A               0x0790U
+
+/* TU106 SM 7.5 SLM geometry (Mesa nouveau_device.c:129-130,209-210 & nvk_device.c:68-100). */
+#define NVD_TU106_MAX_WARPS_PER_MP                         32ULL
+#define NVD_TU106_MP_PER_TPC                               2ULL
+#define NVD_TU106_MAX_TPC_COUNT                            18ULL
+
 typedef struct nvd_rm_pci_info {
     uint32_t domain;
     uint8_t bus;
@@ -458,6 +467,8 @@ struct nvd_queue {
     uint64_t pb_cursor;
     uint32_t qmd_slot;
     uint32_t cb0_slot;
+    uint64_t bound_slm_va;
+    uint64_t bound_slm_bytes_per_tpc;
     uint64_t next_fence;
     bool failed;
 };
@@ -475,6 +486,9 @@ typedef struct nvd_rmapi_backend {
     uint32_t h_usermode;
     void *usermode_cpu;
     uint64_t usermode_addr_key;
+    nvd_rmapi_gpu_alloc_t slm_mem;
+    uint64_t slm_bytes_per_warp;
+    uint64_t slm_bytes_per_tpc;
     nvd_device_info_t dev_info;
     uint64_t next_queue_id;
     nvd_rmapi_stats_t stats;
@@ -740,6 +754,7 @@ rmapi_destroy(nvd_backend_t *base)
     }
 
     if (b->rm) {
+        rmapi_gpu_free(b, &b->slm_mem);
         if (b->usermode_cpu && b->h_usermode) {
             nvd_rm_unmap_memory_t um;
             memset(&um, 0, sizeof(um));
@@ -1040,6 +1055,8 @@ reflect_samples(const nvd_shader_compile_req_t *req, nvd_shader_t *shader)
     nvd_air_module_t *module = nvd_air_parse(req->ir_bytes, req->ir_size, NULL, 0);
     if (!module) return false;
     int entry = nvd_air_find_kernel(module, req->entry_name);
+    if (entry < 0 && nvd_air_kernel_count(module) == 1)
+        entry = 0;
     bool ok = entry >= 0;
     uint32_t count = ok ? nvd_air_kernel_arg_count(module, entry) : 0;
     for (uint32_t i = 0; ok && i < count; i++) {
@@ -1063,6 +1080,40 @@ reflect_samples(const nvd_shader_compile_req_t *req, nvd_shader_t *shader)
     return ok;
 }
 
+/* Allocate or grow per-backend Turing Shader Local Memory (SLM) backing VRAM.
+ * Sizing and alignment match Mesa NVK nvk_slm_area_ensure (nvk_device.c:60-126).
+ * Caller holds b->lock. */
+static bool
+rmapi_ensure_slm(nvd_rmapi_backend_t *b,
+                 uint32_t slm_bytes_per_lane,
+                 uint32_t crs_bytes_per_warp)
+{
+    if (slm_bytes_per_lane == 0 && crs_bytes_per_warp == 0)
+        return true;
+    if (slm_bytes_per_lane >= (1U << 24) || crs_bytes_per_warp > (1U << 20))
+        return false;
+
+    uint64_t lane_aligned = align_up_u64(slm_bytes_per_lane, 16ULL);
+    uint64_t crs_aligned = align_up_u64(crs_bytes_per_warp, 0x200ULL);
+    uint64_t bytes_per_warp = align_up_u64(lane_aligned * 32ULL + crs_aligned, 0x200ULL);
+    uint64_t bytes_per_mp = bytes_per_warp * NVD_TU106_MAX_WARPS_PER_MP;
+    uint64_t bytes_per_tpc = align_up_u64(bytes_per_mp * NVD_TU106_MP_PER_TPC, 0x8000ULL);
+
+    if (b->slm_mem.gpu_va != 0 && bytes_per_tpc <= b->slm_bytes_per_tpc)
+        return true;
+
+    uint64_t total_size = align_up_u64(bytes_per_tpc * NVD_TU106_MAX_TPC_COUNT, 0x20000ULL);
+    nvd_rmapi_gpu_alloc_t new_mem;
+    if (!rmapi_gpu_alloc(b, total_size, false /* VRAM */, false /* GPU-only */, &new_mem))
+        return false;
+
+    rmapi_gpu_free(b, &b->slm_mem);
+    b->slm_mem = new_mem;
+    b->slm_bytes_per_warp = bytes_per_warp;
+    b->slm_bytes_per_tpc = bytes_per_tpc;
+    return true;
+}
+
 static nvd_shader_t *
 rmapi_shader_compile(nvd_backend_t *base,
                      const nvd_shader_compile_req_t *req,
@@ -1075,16 +1126,17 @@ rmapi_shader_compile(nvd_backend_t *base,
             snprintf(err_buf, err_buf_size, "missing shader compile request or entry_name");
         return NULL;
     }
-    if (req->stage > 2 || (req->stage && req->ir_kind != NVD_SHADER_IR_AIR)) {
+    if (req->stage > 2 || (req->stage && req->ir_kind != NVD_SHADER_IR_AIR && !req->precompiled)) {
         if (err_buf && err_buf_size) snprintf(err_buf, err_buf_size, "graphics requires a valid vertex/fragment AIR stage");
         return NULL;
     }
 
     nvd_rmapi_backend_t *b = (nvd_rmapi_backend_t *)base;
+    bool from_archive = (req->precompiled != NULL);
     uint32_t magic = 0;
     if (req->ir_bytes && req->ir_size >= sizeof(uint32_t))
         memcpy(&magic, req->ir_bytes, sizeof(uint32_t));
-    if (b->live_mode && req->ir_kind != NVD_SHADER_IR_AIR) {
+    if (b->live_mode && !from_archive && req->ir_kind != NVD_SHADER_IR_AIR) {
         if (err_buf && err_buf_size)
             snprintf(err_buf, err_buf_size, "live compute requires compiled AIR; placeholder shader IR is unsupported");
         return NULL;
@@ -1104,7 +1156,39 @@ rmapi_shader_compile(nvd_backend_t *base,
     shader->info.sm_version = 75;
     shader->info.stage = req->stage;
 
-    if (req->ir_kind == NVD_SHADER_IR_AIR) {
+    if (from_archive) {
+        const nvd_shader_precompiled_t *pc = req->precompiled;
+        if (!pc->sass_bytes || pc->sass_size == 0 || (pc->sass_size % 16) != 0 ||
+            (req->stage && !pc->has_graphics_header)) {
+            if (err_buf && err_buf_size)
+                snprintf(err_buf, err_buf_size, "invalid precompiled binary archive shader payload");
+            free(shader);
+            return NULL;
+        }
+        shader->sass_code = malloc(pc->sass_size);
+        if (!shader->sass_code) {
+            if (err_buf && err_buf_size)
+                snprintf(err_buf, err_buf_size, "out of memory copying cached SASS");
+            free(shader);
+            return NULL;
+        }
+        memcpy(shader->sass_code, pc->sass_bytes, pc->sass_size);
+        shader->sass_size = pc->sass_size;
+        shader->info = pc->info;
+        shader->info.stage = req->stage;
+        if (!shader->info.max_total_threads_per_threadgroup)
+            shader->info.max_total_threads_per_threadgroup = 1024;
+        if (!shader->info.thread_execution_width)
+            shader->info.thread_execution_width = 32;
+        if (!shader->info.sm_version)
+            shader->info.sm_version = 75;
+        shader->info.sass_size = (uint32_t)pc->sass_size;
+        if (pc->has_graphics_header)
+            memcpy(shader->graphics_header, pc->graphics_header, sizeof(shader->graphics_header));
+        shader->required_textures = pc->required_textures;
+        shader->required_samplers = pc->required_samplers;
+        shader->writes_texture = pc->writes_texture;
+    } else if (req->ir_kind == NVD_SHADER_IR_AIR) {
         if (!req->ir_bytes || req->ir_size < sizeof(uint32_t) ||
             (magic != NVD_MAGIC_LLVM_BC && magic != NVD_MAGIC_LLVM_WRAPPER)) {
             if (err_buf && err_buf_size)
@@ -1119,6 +1203,7 @@ rmapi_shader_compile(nvd_backend_t *base,
         memset(&opts, 0, sizeof(opts));
         nvd_air_compile_result_t comp;
         memset(&comp, 0, sizeof(comp));
+        uint32_t scratch_bytes = 0;
 
         bool compiled = false;
         if (req->stage) {
@@ -1135,13 +1220,94 @@ rmapi_shader_compile(nvd_backend_t *base,
             }
             comp = graphics.code;
             memcpy(shader->graphics_header, graphics.header, sizeof(graphics.header));
-        } else compiled = nvd_air_compile_compute_sm75((const uint8_t *)req->ir_bytes,
-                                          req->ir_size,
-                                          req->entry_name,
-                                          &opts,
-                                          &comp,
-                                          err_buf,
-                                          err_buf_size);
+        } else {
+            nvd_air_threadgroup_memory_t tg = {
+                .lengths = req->threadgroup_mem_lengths,
+                .count = req->threadgroup_mem_count,
+            };
+            const nvd_air_threadgroup_memory_t *tg_ptr =
+                (req->threadgroup_mem_lengths && req->threadgroup_mem_count > 0) ? &tg : NULL;
+
+            nvd_air_function_constant_t *root_fcs = NULL;
+            nvd_air_linked_function_t *linked_arr = NULL;
+            nvd_air_function_constant_t **linked_fcs = NULL;
+            bool alloc_ok = true;
+
+            if (req->function_constant_count > 0 && req->function_constants) {
+                root_fcs = calloc(req->function_constant_count, sizeof(*root_fcs));
+                if (!root_fcs) {
+                    alloc_ok = false;
+                } else {
+                    for (size_t i = 0; i < req->function_constant_count; i++) {
+                        root_fcs[i].index = req->function_constants[i].index;
+                        root_fcs[i].data = req->function_constants[i].data;
+                        root_fcs[i].byte_size = req->function_constants[i].byte_size;
+                    }
+                }
+            }
+            if (alloc_ok && req->linked_function_count > 0 && req->linked_functions) {
+                linked_arr = calloc(req->linked_function_count, sizeof(*linked_arr));
+                linked_fcs = calloc(req->linked_function_count, sizeof(*linked_fcs));
+                if (!linked_arr || !linked_fcs) {
+                    alloc_ok = false;
+                } else {
+                    for (size_t i = 0; i < req->linked_function_count; i++) {
+                        const nvd_shader_linked_function_t *src = &req->linked_functions[i];
+                        linked_arr[i].name = src->name;
+                        linked_arr[i].symbol = src->symbol;
+                        linked_arr[i].bitcode = src->bitcode;
+                        linked_arr[i].bitcode_len = src->bitcode_len;
+                        if (src->function_constant_count > 0 && src->function_constants) {
+                            linked_fcs[i] = calloc(src->function_constant_count, sizeof(*linked_fcs[i]));
+                            if (!linked_fcs[i]) {
+                                alloc_ok = false;
+                                break;
+                            }
+                            for (size_t j = 0; j < src->function_constant_count; j++) {
+                                linked_fcs[i][j].index = src->function_constants[j].index;
+                                linked_fcs[i][j].data = src->function_constants[j].data;
+                                linked_fcs[i][j].byte_size = src->function_constants[j].byte_size;
+                            }
+                            linked_arr[i].function_constants = linked_fcs[i];
+                            linked_arr[i].function_constant_count = src->function_constant_count;
+                        }
+                    }
+                }
+            }
+
+            if (!alloc_ok) {
+                if (err_buf && err_buf_size)
+                    snprintf(err_buf, err_buf_size, "out of memory preparing shader specialization");
+            } else {
+                nvd_air_specialize_opts_t spec = {
+                    .function_constants = root_fcs,
+                    .function_constant_count = root_fcs ? req->function_constant_count : 0,
+                    .linked_functions = linked_arr,
+                    .linked_function_count = linked_arr ? req->linked_function_count : 0,
+                };
+                const nvd_air_specialize_opts_t *spec_ptr =
+                    (spec.function_constant_count || spec.linked_function_count) ? &spec : NULL;
+                compiled = nvd_air_compile_compute_sm75_specialized(
+                    (const uint8_t *)req->ir_bytes,
+                    req->ir_size,
+                    req->entry_name,
+                    &opts,
+                    tg_ptr,
+                    spec_ptr,
+                    &comp,
+                    &scratch_bytes,
+                    err_buf,
+                    err_buf_size);
+            }
+
+            if (linked_fcs) {
+                for (size_t i = 0; i < req->linked_function_count; i++)
+                    free(linked_fcs[i]);
+                free(linked_fcs);
+            }
+            free(linked_arr);
+            free(root_fcs);
+        }
         if (!compiled) {
             free(shader);
             return NULL;
@@ -1164,6 +1330,7 @@ rmapi_shader_compile(nvd_backend_t *base,
         shader->info.num_gprs = comp.num_gprs;
         shader->info.num_barriers = comp.num_barriers;
         shader->info.static_threadgroup_memory_length = comp.smem_bytes;
+        shader->info.scratch_bytes = scratch_bytes;
         shader->info.buffer_binding_mask = comp.buffer_binding_mask;
         shader->info.workgroup_size[0] = comp.workgroup_size[0];
         shader->info.workgroup_size[1] = comp.workgroup_size[1];
@@ -1189,7 +1356,8 @@ rmapi_shader_compile(nvd_backend_t *base,
             if (header_bytes) memcpy(shader->code_mem.cpu_ptr, shader->graphics_header, header_bytes);
             memcpy((uint8_t *)shader->code_mem.cpu_ptr + header_bytes, shader->sass_code, shader->sass_size);
         }
-        b->stats.shaders_compiled++;
+        if (!from_archive)
+            b->stats.shaders_compiled++;
     }
     pthread_mutex_unlock(&b->lock);
 
@@ -1218,6 +1386,26 @@ rmapi_shader_sass_bytes(nvd_backend_t *base, nvd_shader_t *shader, size_t *out_s
     if (out_size)
         *out_size = shader->sass_size;
     return shader->sass_code;
+}
+
+static bool
+rmapi_shader_get_precompiled(nvd_backend_t *base,
+                             nvd_shader_t *shader,
+                             nvd_shader_precompiled_t *out)
+{
+    (void)base;
+    if (!shader || !out || !shader->sass_code || shader->sass_size == 0)
+        return false;
+    memset(out, 0, sizeof(*out));
+    out->sass_bytes = shader->sass_code;
+    out->sass_size = shader->sass_size;
+    out->info = shader->info;
+    memcpy(out->graphics_header, shader->graphics_header, sizeof(out->graphics_header));
+    out->required_textures = shader->required_textures;
+    out->required_samplers = shader->required_samplers;
+    out->writes_texture = shader->writes_texture;
+    out->has_graphics_header = (shader->info.stage != 0);
+    return true;
 }
 
 static void
@@ -1565,6 +1753,14 @@ rmapi_submit(nvd_backend_t *base,
     // Validate the entire batch before touching ring state or mock buffers.
     size_t dispatches = 0;
     size_t draws = 0, pairs = 0, clears = 0;
+    uint32_t max_scratch_bytes = 0;
+    if (max_scratch_bytes > 0 && !rmapi_ensure_slm(b, max_scratch_bytes, 0)) {
+        snprintf(g_backend_error, sizeof(g_backend_error),
+                 "failed to allocate Turing SLM scratch buffer (%u B/thread)", max_scratch_bytes);
+        pthread_mutex_unlock(&b->lock);
+        return NVD_RMAPI_ERROR_INVALID_COMMAND;
+    }
+
     for (size_t i = 0; i < cmd_count; i++) {
         const nvd_cmd_t *cmd = &cmds[i];
         bool valid = true;
@@ -1609,6 +1805,8 @@ rmapi_submit(nvd_backend_t *base,
                 smem += d->threadgroup_mem_lengths[slot];
             valid = valid && smem <= NVD_TURING_MAX_SMEM_BYTES &&
                 (mask & d->shader->info.buffer_binding_mask) == d->shader->info.buffer_binding_mask;
+            if (valid && d->shader->info.scratch_bytes > max_scratch_bytes)
+                max_scratch_bytes = d->shader->info.scratch_bytes;
             break;
         }
         case NVD_CMD_CLEAR_COLOR: {
@@ -1674,6 +1872,13 @@ rmapi_submit(nvd_backend_t *base,
         }
     }
 
+    if (max_scratch_bytes > 0 && !rmapi_ensure_slm(b, max_scratch_bytes, 0)) {
+        snprintf(g_backend_error, sizeof(g_backend_error),
+                 "failed to allocate Turing SLM scratch buffer (%u B/thread)", max_scratch_bytes);
+        pthread_mutex_unlock(&b->lock);
+        return NVD_RMAPI_ERROR_INVALID_COMMAND;
+    }
+
     for (size_t i = 0; i < cmd_count; i++) {
         if ((cmds[i].type == NVD_CMD_CLEAR_COLOR || cmds[i].type == NVD_CMD_DRAW_TRIANGLES ||
              (cmds[i].type == NVD_CMD_MEMORY_BARRIER && cmds[i].u.barrier.render)) && !q->h_graphics) {
@@ -1708,6 +1913,8 @@ rmapi_submit(nvd_backend_t *base,
     uint64_t fence = q->next_fence + 1;
     uint32_t next_cb0_slot = q->cb0_slot;
     uint32_t next_qmd_slot = q->qmd_slot;
+    uint64_t next_slm_va = q->bound_slm_va;
+    uint64_t next_slm_bytes_per_tpc = q->bound_slm_bytes_per_tpc;
     uint64_t sem_gpu_va = q->ring.gpu_va + NVD_Q_OFF_SEM_MAIN;
     uint64_t qmd_sem_gpu_va = q->ring.gpu_va + NVD_Q_OFF_SEM_QMD;
     uint64_t draw_sem_gpu_va = q->ring.gpu_va + NVD_Q_OFF_SEM_DRAW;
@@ -1728,6 +1935,13 @@ rmapi_submit(nvd_backend_t *base,
     rec.qmd_sem_gpu_va = qmd_sem_gpu_va;
 
     unsigned next_pair = 0;
+    if (max_scratch_bytes > 0 && !rmapi_ensure_slm(b, max_scratch_bytes, 0)) {
+        snprintf(g_backend_error, sizeof(g_backend_error),
+                 "failed to allocate Turing SLM scratch buffer (%u B/thread)", max_scratch_bytes);
+        pthread_mutex_unlock(&b->lock);
+        return NVD_RMAPI_ERROR_INVALID_COMMAND;
+    }
+
     for (size_t i = 0; i < cmd_count; i++) {
         const nvd_cmd_t *cmd = &cmds[i];
         nvd_sample_pools_t pools = {0};
@@ -1811,6 +2025,34 @@ rmapi_submit(nvd_backend_t *base,
             for (unsigned s = 0; s < NVD_MAX_THREADGROUP_MEM_BINDINGS; s++)
                 smem_bytes += d->threadgroup_mem_lengths[s];
 
+            /* Bind Turing Compute A Shader Local Memory backing VA and per-TPC
+             * stride when the kernel requires per-thread scratch (Mesa
+             * nvk_queue.c:224-233 & clc5c0.h:376-383,494-498). */
+            if (d->shader->info.scratch_bytes > 0 &&
+                (next_slm_va != b->slm_mem.gpu_va ||
+                 next_slm_bytes_per_tpc != b->slm_bytes_per_tpc)) {
+                uint32_t slm_addr_words[2] = {
+                    (uint32_t)(b->slm_mem.gpu_va >> 32),
+                    (uint32_t)(b->slm_mem.gpu_va & 0xFFFFFFFFULL),
+                };
+                uint32_t slm_nt_words[3] = {
+                    (uint32_t)(b->slm_bytes_per_tpc >> 32),
+                    (uint32_t)(b->slm_bytes_per_tpc & 0xFFFFFFFFULL),
+                    0xFFU,
+                };
+                if (!nvd_pushbuf_inc(&pb, NVD_SUBCH_COMPUTE,
+                                     NVD_MTHD_C5C0_SET_SHADER_LOCAL_MEM_A,
+                                     slm_addr_words, 2) ||
+                    !nvd_pushbuf_inc(&pb, NVD_SUBCH_COMPUTE,
+                                     NVD_MTHD_C5C0_SET_SHADER_LOCAL_MEM_NON_THROTTLED_A,
+                                     slm_nt_words, 3)) {
+                    pthread_mutex_unlock(&b->lock);
+                    return -8;
+                }
+                next_slm_va = b->slm_mem.gpu_va;
+                next_slm_bytes_per_tpc = b->slm_bytes_per_tpc;
+            }
+
             /* Build 256-byte Turing QMD v2.2 directly in GPU-mapped QMD ring slot. */
             uint32_t qmd_idx = next_qmd_slot;
             next_qmd_slot = (next_qmd_slot + 1U) % NVD_Q_QMD_SLOTS;
@@ -1831,6 +2073,9 @@ rmapi_submit(nvd_backend_t *base,
             qdesc.block_dim[2] = block_dim[2];
             qdesc.register_count = d->shader->info.num_gprs;
             qdesc.shared_mem_bytes = smem_bytes;
+            qdesc.local_mem_low_bytes = d->shader->info.scratch_bytes;
+            qdesc.local_mem_high_bytes = 0;
+            qdesc.local_mem_crs_bytes = 0;
             qdesc.barrier_count = d->shader->info.num_barriers;
             qdesc.release0_va = qmd_sem_gpu_va;
             qdesc.release0_payload = (uint32_t)fence;
@@ -1936,6 +2181,8 @@ rmapi_submit(nvd_backend_t *base,
     if (init_graphics_helpers) q->graphics_helpers_initialized = true;
     q->cb0_slot = next_cb0_slot;
     q->qmd_slot = next_qmd_slot;
+    q->bound_slm_va = next_slm_va;
+    q->bound_slm_bytes_per_tpc = next_slm_bytes_per_tpc;
 
     volatile uint32_t *userd_gpput =
         (volatile uint32_t *)((uint8_t *)q->userd.cpu_ptr + NVD_USERD_OFFSET_GPPUT);
@@ -1949,7 +2196,14 @@ rmapi_submit(nvd_backend_t *base,
 
     ring_doorbell(b, q);
     if (!b->live_mode && !b->mock_stall_next_submission) {
-        for (size_t i = 0; i < cmd_count; i++) {
+        if (max_scratch_bytes > 0 && !rmapi_ensure_slm(b, max_scratch_bytes, 0)) {
+        snprintf(g_backend_error, sizeof(g_backend_error),
+                 "failed to allocate Turing SLM scratch buffer (%u B/thread)", max_scratch_bytes);
+        pthread_mutex_unlock(&b->lock);
+        return NVD_RMAPI_ERROR_INVALID_COMMAND;
+    }
+
+    for (size_t i = 0; i < cmd_count; i++) {
             if (cmds[i].type == NVD_CMD_BLIT_COPY_BUFFER) {
                 const nvd_cmd_blit_copy_buffer_t *c = &cmds[i].u.blit_copy;
                 if (c->size && c->src->mem.cpu_ptr && c->dst->mem.cpu_ptr)
@@ -2031,6 +2285,7 @@ static const nvd_backend_ops_t g_rmapi_ops = {
     .texture_download = rmapi_texture_download,
     .shader_compile = rmapi_shader_compile,
     .shader_sass_bytes = rmapi_shader_sass_bytes,
+    .shader_get_precompiled = rmapi_shader_get_precompiled,
     .shader_destroy = rmapi_shader_destroy,
     .queue_create = rmapi_queue_create,
     .queue_destroy = rmapi_queue_destroy,

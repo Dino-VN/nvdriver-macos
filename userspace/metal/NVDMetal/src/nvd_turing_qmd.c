@@ -181,6 +181,15 @@ nvd_turing_qmd_build(const nvd_turing_qmd_desc_t *desc,
         return false;
     }
 
+    /* Mesa nvk_device.c:68-69 & nak/qmd.rs:173,353: 24-bit SLM low/high (16 B
+     * aligned) and <= 1 MiB CRS per warp (512 B aligned). */
+    if (desc->local_mem_low_bytes > 0xFFFFF0U ||
+        desc->local_mem_high_bytes > 0xFFFFF0U ||
+        desc->local_mem_crs_bytes > (1U << 20)) {
+        set_err(err_buf, err_buf_len, "local memory or CRS size exceeds QMD v2.2 limit");
+        return false;
+    }
+
     if (desc->release0_va != 0) {
         if ((desc->release0_va & 3ULL) != 0 || desc->release0_va >= (1ULL << 40)) {
             set_err(err_buf, err_buf_len,
@@ -220,9 +229,13 @@ nvd_turing_qmd_build(const nvd_turing_qmd_desc_t *desc,
     NVVAL_MW_SET(w, NVC3C0, QMDV02_02, REGISTER_COUNT_V, desc->register_count);
     NVVAL_MW_SET(w, NVC3C0, QMDV02_02, BARRIER_COUNT, desc->barrier_count);
 
+    /* Mesa nak/qmd.rs:169-177,349-379,682,687 & clc3c0qmd.h:205-210. */
     uint32_t slm_low = align_up_u32(desc->local_mem_low_bytes, 16U);
+    uint32_t slm_high = align_up_u32(desc->local_mem_high_bytes, 16U);
+    uint32_t slm_crs = align_up_u32(desc->local_mem_crs_bytes, 0x200U);
     NVVAL_MW_SET(w, NVC3C0, QMDV02_02, SHADER_LOCAL_MEMORY_LOW_SIZE, slm_low);
-    NVVAL_MW_SET(w, NVC3C0, QMDV02_02, SHADER_LOCAL_MEMORY_HIGH_SIZE, 0);
+    NVVAL_MW_SET(w, NVC3C0, QMDV02_02, SHADER_LOCAL_MEMORY_HIGH_SIZE, slm_high);
+    NVVAL_MW_SET(w, NVC3C0, QMDV02_02, SHADER_LOCAL_MEMORY_CRS_SIZE, slm_crs);
 
     uint32_t smem_aligned = align_up_u32(desc->shared_mem_bytes, 256U);
     uint32_t min_cfg = 0, target_cfg = 0, max_cfg = 0;
@@ -323,6 +336,8 @@ nvd_turing_qmd_decode(const nvd_turing_qmd_t *qmd,
     out->target_sm_smem_cfg = (uint32_t)NVVAL_MW_GET(w, NVC3C0, QMDV02_02, TARGET_SM_CONFIG_SHARED_MEM_SIZE);
     out->max_sm_smem_cfg = (uint32_t)NVVAL_MW_GET(w, NVC3C0, QMDV02_02, MAX_SM_CONFIG_SHARED_MEM_SIZE);
     out->local_mem_low_bytes = (uint32_t)NVVAL_MW_GET(w, NVC3C0, QMDV02_02, SHADER_LOCAL_MEMORY_LOW_SIZE);
+    out->local_mem_high_bytes = (uint32_t)NVVAL_MW_GET(w, NVC3C0, QMDV02_02, SHADER_LOCAL_MEMORY_HIGH_SIZE);
+    out->local_mem_crs_bytes = (uint32_t)NVVAL_MW_GET(w, NVC3C0, QMDV02_02, SHADER_LOCAL_MEMORY_CRS_SIZE);
     out->barrier_count = (uint32_t)NVVAL_MW_GET(w, NVC3C0, QMDV02_02, BARRIER_COUNT);
 
     out->release0_enable = NVVAL_MW_GET(w, NVC3C0, QMDV02_02, SEMAPHORE_RELEASE_ENABLE0) != 0;

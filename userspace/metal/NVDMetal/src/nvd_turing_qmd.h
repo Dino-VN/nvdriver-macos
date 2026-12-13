@@ -59,7 +59,9 @@ typedef struct nvd_turing_qmd_desc {
     uint16_t block_dim[3];        /* CTA_THREAD_DIMENSION0/1/2 (16b each) */
     uint32_t register_count;      /* REGISTER_COUNT_V (9b, from NAK num_gprs) */
     uint32_t shared_mem_bytes;    /* Total shared memory bytes per CTA (rounded up to 256 B) */
-    uint32_t local_mem_low_bytes; /* Optional per-thread SLM bytes (rounded up to 16 B) */
+    uint32_t local_mem_low_bytes; /* Optional per-thread SLM low bytes (rounded up to 16 B) */
+    uint32_t local_mem_high_bytes;/* Optional per-thread SLM high bytes (rounded up to 16 B) */
+    uint32_t local_mem_crs_bytes; /* Optional per-warp CRS bytes (rounded up to 512 B) */
     uint32_t barrier_count;       /* BARRIER_COUNT (5b, 0..31) */
     uint64_t release0_va;         /* Optional 40-bit GPU VA for 1-word completion semaphore */
     uint32_t release0_payload;    /* 32-bit payload written to release0_va */
@@ -82,6 +84,8 @@ typedef struct nvd_turing_qmd_decoded {
     uint32_t target_sm_smem_cfg;
     uint32_t max_sm_smem_cfg;
     uint32_t local_mem_low_bytes;
+    uint32_t local_mem_high_bytes;
+    uint32_t local_mem_crs_bytes;
     uint32_t barrier_count;
     bool sm_global_caching;
     bool api_visible_call_limit_no_check;

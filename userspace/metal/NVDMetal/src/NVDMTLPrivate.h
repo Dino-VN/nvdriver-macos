@@ -75,7 +75,12 @@ NS_ASSUME_NONNULL_BEGIN
 @class NVDMTLTexture;
 @class NVDMTLLibrary;
 @class NVDMTLFunction;
+@class NVDMTLFunctionHandle;
+@class NVDMTLVisibleFunctionTable;
+@class NVDMTLDynamicLibrary;
 @class NVDMTLComputePipelineState;
+@class NVDMTLRenderPipelineState;
+@class NVDMTLBinaryArchive;
 @interface NVDHeapRange : NSObject
 @property (nonatomic) NSRange span;
 @end
@@ -110,6 +115,7 @@ NS_ASSUME_NONNULL_BEGIN
 - (nullable id<MTLBinaryArchive>)newBinaryArchiveWithDescriptor:(MTLBinaryArchiveDescriptor *)descriptor
                                                         options:(NSUInteger)options
                                                           error:(NSError *_Nullable *_Nullable)error;
+- (MTLLanguageVersion)maxLanguageVersion;
 @end
 
 @interface NVDMTLBinaryArchive : NSObject <MTLBinaryArchive>
@@ -118,6 +124,12 @@ NS_ASSUME_NONNULL_BEGIN
                                 options:(NSUInteger)options
                                   error:(NSError *_Nullable *_Nullable)error;
 @property (nonatomic, readonly) NSUInteger options;
+- (BOOL)lookupPrecompiledForFunction:(id<MTLFunction>)function
+                     linkedFunctions:(nullable MTLLinkedFunctions *)linkedFunctions
+                               stage:(uint32_t)stage
+                             outSass:(NSData * _Nullable * _Nonnull)outSass
+                      outPrecompiled:(nvd_shader_precompiled_t *)outPrecompiled;
+- (BOOL)hasStitchedLibraryForDescriptor:(MTLStitchedLibraryDescriptor *)descriptor;
 @end
 
 @interface NVDMTLHeap : NSObject <MTLHeap>
@@ -196,7 +208,14 @@ NS_ASSUME_NONNULL_BEGIN
 @property (nonatomic, readonly) MTLPixelFormat stencilAttachmentPixelFormat;
 @property (nonatomic, readonly) BOOL premultipliedAlpha;
 @property (nonatomic, readonly) nvd_vertex_layout_t vertexLayout;
-- (nullable instancetype)initWithDevice:(NVDMTLDevice *)device descriptor:(MTLRenderPipelineDescriptor *)descriptor
+@property (nonatomic, readonly, nullable) MTLRenderPipelineReflection *reflection;
+- (nullable instancetype)initWithDevice:(NVDMTLDevice *)device
+                             descriptor:(MTLRenderPipelineDescriptor *)descriptor
+                                  error:(NSError *__autoreleasing _Nullable *)error;
+- (nullable instancetype)initWithDevice:(NVDMTLDevice *)device
+                             descriptor:(MTLRenderPipelineDescriptor *)descriptor
+                                options:(MTLPipelineOption)options
+                             reflection:(MTLAutoreleasedRenderPipelineReflection *_Nullable)reflection
                                   error:(NSError *__autoreleasing _Nullable *)error;
 @end
 
@@ -265,17 +284,58 @@ NS_ASSUME_NONNULL_BEGIN
 
 @interface NVDMTLFunction : _MTLFunction <MTLFunction>
 @property (nonatomic, readonly) nvd_shader_ir_kind_t irKind;
+@property (nonatomic, readonly, copy) NSString *symbolName;
+@property (nonatomic, readonly, nullable, copy) MTLFunctionConstantValues *constantValues;
+@property (nonatomic, readonly, nullable, copy) NSArray<id<MTLFunction>> *stitchedDependencies;
 - (nullable instancetype)initWithNVDDevice:(NVDMTLDevice *)device
                                       name:(NSString *)name
                               functionType:(MTLFunctionType)functionType
                                bitcodeData:(nullable NSData *)bitcodeData
                                     irKind:(nvd_shader_ir_kind_t)irKind;
+- (nullable instancetype)initWithNVDDevice:(NVDMTLDevice *)device
+                                      name:(NSString *)name
+                                symbolName:(nullable NSString *)symbolName
+                              functionType:(MTLFunctionType)functionType
+                               bitcodeData:(nullable NSData *)bitcodeData
+                                    irKind:(nvd_shader_ir_kind_t)irKind
+                            constantValues:(nullable MTLFunctionConstantValues *)constantValues
+                      stitchedDependencies:(nullable NSArray<id<MTLFunction>> *)dependencies;
 @end
 
 @interface NVDMTLLibrary : _MTLLibrary <MTLLibrary>
+@property (nonatomic, readonly, copy) NSDictionary<NSString *, NSData *> *functionBitcodeMap;
 - (nullable instancetype)initWithNVDDevice:(NVDMTLDevice *)device
                                  functions:(NSDictionary<NSString *, NSData *> *)functions
                                     irKind:(nvd_shader_ir_kind_t)irKind;
+- (nullable instancetype)initWithNVDDevice:(NVDMTLDevice *)device
+                        stitchedFunctions:(NSDictionary<NSString *, NVDMTLFunction *> *)stitchedFunctions;
+@end
+
+@interface NVDMTLFunctionHandle : NSObject <MTLFunctionHandle>
+@property (nonatomic, readonly) uint64_t functionId;
+@property (nonatomic, readonly, strong) id<MTLFunction> function;
+- (nullable instancetype)initWithDevice:(NVDMTLDevice *)device
+                               function:(id<MTLFunction>)function
+                             functionId:(uint64_t)functionId;
+@end
+
+@interface NVDMTLVisibleFunctionTable : NVDMTLResource <MTLVisibleFunctionTable>
+@property (nonatomic, readonly) NSUInteger functionCount;
+@property (nonatomic, readonly, strong) NVDMTLBuffer *backingBuffer;
+- (nullable instancetype)initWithDevice:(NVDMTLDevice *)device
+                             descriptor:(MTLVisibleFunctionTableDescriptor *)descriptor;
+- (uint64_t)functionIdAtIndex:(NSUInteger)index;
+@end
+
+@interface NVDMTLDynamicLibrary : NSObject <MTLDynamicLibrary>
+@property (nonatomic, readonly, nullable, strong) id<MTLLibrary> sourceLibrary;
+@property (nonatomic, readonly, nullable, copy) NSData *serializedData;
+- (nullable instancetype)initWithDevice:(NVDMTLDevice *)device
+                                library:(id<MTLLibrary>)library
+                                  error:(NSError *__autoreleasing _Nullable *)error;
+- (nullable instancetype)initWithDevice:(NVDMTLDevice *)device
+                                    url:(NSURL *)url
+                                  error:(NSError *__autoreleasing _Nullable *)error;
 @end
 
 @interface NVDMTLComputePipelineState : _MTLComputePipelineState <MTLComputePipelineState>
@@ -286,12 +346,38 @@ NS_ASSUME_NONNULL_BEGIN
 @property (nonatomic, readonly) uint32_t instructionCount;
 @property (nonatomic, readonly) uint32_t barrierCount;
 @property (nonatomic, readonly) uint32_t bufferBindingMask;
+@property (nonatomic, readonly) uint32_t scratchBytes;
 @property (nonatomic, readonly) uint32_t smVersion;
+@property (nonatomic, readonly, nullable) MTLComputePipelineReflection *reflection;
 - (nullable instancetype)initWithNVDDevice:(NVDMTLDevice *)device
                              backendShader:(nvd_shader_t *)shader
                                 shaderInfo:(const nvd_shader_info_t *)info
                                      label:(nullable NSString *)label;
+- (nullable instancetype)initWithNVDDevice:(NVDMTLDevice *)device
+                             backendShader:(nvd_shader_t *)shader
+                                shaderInfo:(const nvd_shader_info_t *)info
+                                     label:(nullable NSString *)label
+                                descriptor:(nullable MTLComputePipelineDescriptor *)descriptor
+                                reflection:(nullable MTLComputePipelineReflection *)reflection;
 @end
+
+/* Pipeline helper entry points implemented in NVDMTLPipeline.m. */
+NSData *_Nullable nvdExtractFunctionBitcode(id<MTLFunction> fn);
+NSString *_Nullable nvdFunctionSymbolName(id<MTLFunction> fn);
+NSArray<NSData *> *nvdExtractFunctionConstantEntries(id<MTLFunction> fn,
+                                                     uint32_t *_Nullable outIndices,
+                                                     size_t maxEntries,
+                                                     size_t *_Nullable outCount);
+id<MTLComputePipelineState> _Nullable nvdCompileComputePipeline(
+    NVDMTLDevice *device,
+    MTLComputePipelineDescriptor *descriptor,
+    MTLPipelineOption options,
+    MTLAutoreleasedComputePipelineReflection *_Nullable reflection,
+    NSError *__autoreleasing _Nullable *error);
+id<MTLLibrary> _Nullable nvdBuildStitchedLibrary(
+    NVDMTLDevice *device,
+    MTLStitchedLibraryDescriptor *descriptor,
+    NSError *__autoreleasing _Nullable *error);
 
 NS_ASSUME_NONNULL_END
 

@@ -361,10 +361,11 @@ static uint64_t nvdTransferRate(io_service_t accelerator)
 - (BOOL)supportsMeshShaders { return NO; }
 - (BOOL)supportsObjectShaders { return NO; }
 - (BOOL)supportsVertexAmplificationCount:(NSUInteger)count { return count == 1; }
-- (BOOL)supportsDynamicLibraries { return NO; }
-- (BOOL)supportsRenderDynamicLibraries { return NO; }
-- (BOOL)supportsFunctionPointers { return NO; }
-- (BOOL)supportsFunctionPointersFromRender { return NO; }
+- (BOOL)supportsDynamicLibraries { return YES; }
+- (BOOL)supportsRenderDynamicLibraries { return YES; }
+- (BOOL)supportsFunctionPointers { return YES; }
+- (BOOL)supportsFunctionPointersFromRender { return YES; }
+- (MTLLanguageVersion)maxLanguageVersion { return MTLLanguageVersion3_2; }
 - (BOOL)supportsPullModelInterpolation { return NO; }
 - (BOOL)supportsBarycentricCoords { return NO; }
 - (BOOL)supportsShaderBarycentricCoordinates { return NO; }
@@ -575,19 +576,161 @@ static uint64_t nvdTransferRate(io_service_t accelerator)
 
 #pragma mark - Libraries & Compute Pipelines
 
-- (nullable id<MTLRenderPipelineState>)newRenderPipelineStateWithDescriptor:(MTLRenderPipelineDescriptor *)descriptor
-                                                                    error:(NSError *__autoreleasing _Nullable *)error
+- (nullable id<MTLLibrary>)newLibraryWithSource:(NSString *)source
+                                        options:(nullable MTLCompileOptions *)options
+                                          error:(NSError *__autoreleasing _Nullable *)error
 {
-    return [[NVDMTLRenderPipelineState alloc] initWithDevice:self descriptor:descriptor error:error];
+    MTLCompileOptions *opts = options ? [options copy] : nil;
+    if (opts && opts.languageVersion > MTLLanguageVersion3_2) {
+        if (error)
+            *error = nvdMakeError(3, @"Unsupported Metal Shading Language version");
+        return nil;
+    }
+    return [super newLibraryWithSource:source options:opts error:error];
+}
+
+- (void)newLibraryWithSource:(NSString *)source
+                     options:(nullable MTLCompileOptions *)options
+           completionHandler:(MTLNewLibraryCompletionHandler)completionHandler
+{
+    NSError *err = nil;
+    id<MTLLibrary> lib = [self newLibraryWithSource:source options:options error:&err];
+    if (completionHandler)
+        completionHandler(lib, err);
+}
+
+- (nullable id<MTLLibrary>)newLibraryWithStitchedDescriptor:(MTLStitchedLibraryDescriptor *)descriptor
+                                                      error:(NSError *__autoreleasing _Nullable *)error
+{
+    if (!descriptor) {
+        if (error)
+            *error = [NSError errorWithDomain:MTLLibraryErrorDomain
+                                         code:MTLLibraryErrorCompileFailure
+                                     userInfo:@{ NSLocalizedDescriptionKey : @"MTLStitchedLibraryDescriptor is nil" }];
+        return nil;
+    }
+    if ((descriptor.options & MTLStitchedLibraryOptionFailOnBinaryArchiveMiss) != 0) {
+        BOOL found = NO;
+        for (id<MTLBinaryArchive> arch in descriptor.binaryArchives) {
+            if ([arch isKindOfClass:[NVDMTLBinaryArchive class]] &&
+                [(NVDMTLBinaryArchive *)arch hasStitchedLibraryForDescriptor:descriptor]) {
+                found = YES;
+                break;
+            }
+        }
+        if (!found) {
+            if (error)
+                *error = [NSError errorWithDomain:MTLLibraryErrorDomain
+                                             code:MTLLibraryErrorCompileFailure
+                                         userInfo:@{ NSLocalizedDescriptionKey : @"Stitched library not found in binaryArchives" }];
+            return nil;
+        }
+    }
+
+    BOOL allFrameworkFunctions = descriptor.functions.count > 0;
+    for (id<MTLFunction> fn in descriptor.functions) {
+        if ([fn isKindOfClass:[NVDMTLFunction class]]) {
+            allFrameworkFunctions = NO;
+            break;
+        }
+    }
+    if (allFrameworkFunctions) {
+        MTLStitchedLibraryDescriptor *cleanDesc = [descriptor copy];
+        cleanDesc.binaryArchives = @[];
+        cleanDesc.options = MTLStitchedLibraryOptionNone;
+        NSError *superErr = nil;
+        id<MTLLibrary> superLib = [super newLibraryWithStitchedDescriptor:cleanDesc error:&superErr];
+        if (superLib)
+            return superLib;
+    }
+    return nvdBuildStitchedLibrary(self, descriptor, error);
+}
+
+- (void)newLibraryWithStitchedDescriptor:(MTLStitchedLibraryDescriptor *)descriptor
+                       completionHandler:(MTLNewLibraryCompletionHandler)completionHandler
+{
+    NSError *err = nil;
+    id<MTLLibrary> lib = [self newLibraryWithStitchedDescriptor:descriptor error:&err];
+    if (completionHandler)
+        completionHandler(lib, err);
+}
+
+- (nullable id<MTLDynamicLibrary>)newDynamicLibrary:(id<MTLLibrary>)library
+                                              error:(NSError *__autoreleasing _Nullable *)error
+{
+    return [[NVDMTLDynamicLibrary alloc] initWithDevice:self library:library error:error];
+}
+
+- (nullable id<MTLDynamicLibrary>)newDynamicLibrary:(id<MTLLibrary>)library
+                                  computeDescriptor:(nullable MTLComputePipelineDescriptor *)descriptor
+                                              error:(NSError *__autoreleasing _Nullable *)error
+{
+    (void)descriptor;
+    return [self newDynamicLibrary:library error:error];
+}
+
+- (nullable id<MTLDynamicLibrary>)newDynamicLibraryWithURL:(NSURL *)url
+                                                   options:(NSUInteger)options
+                                                     error:(NSError *__autoreleasing _Nullable *)error
+{
+    (void)options;
+    return [[NVDMTLDynamicLibrary alloc] initWithDevice:self url:url error:error];
+}
+
+- (nullable id<MTLDynamicLibrary>)newDynamicLibraryWithURL:(NSURL *)url
+                                                     error:(NSError *__autoreleasing _Nullable *)error
+{
+    return [self newDynamicLibraryWithURL:url options:0 error:error];
+}
+
+- (nullable id<MTLDynamicLibrary>)newDynamicLibraryFromURL:(NSURL *)url
+                                                     error:(NSError *__autoreleasing _Nullable *)error
+{
+    return [self newDynamicLibraryWithURL:url options:0 error:error];
+}
+
+- (nullable id<MTLRenderPipelineState>)newRenderPipelineStateWithDescriptor:(MTLRenderPipelineDescriptor *)descriptor
+                                                                      error:(NSError *__autoreleasing _Nullable *)error
+{
+    return [[NVDMTLRenderPipelineState alloc] initWithDevice:self
+                                                  descriptor:descriptor
+                                                     options:MTLPipelineOptionNone
+                                                  reflection:nil
+                                                       error:error];
 }
 
 - (nullable id<MTLRenderPipelineState>)newRenderPipelineStateWithDescriptor:(MTLRenderPipelineDescriptor *)descriptor
     options:(MTLPipelineOption)options reflection:(MTLAutoreleasedRenderPipelineReflection *_Nullable)reflection
     error:(NSError *__autoreleasing _Nullable *)error
 {
-    (void)options;
-    if (reflection) *reflection = nil;
-    return [self newRenderPipelineStateWithDescriptor:descriptor error:error];
+    return [[NVDMTLRenderPipelineState alloc] initWithDevice:self
+                                                  descriptor:descriptor
+                                                     options:options
+                                                  reflection:reflection
+                                                       error:error];
+}
+
+- (void)newRenderPipelineStateWithDescriptor:(MTLRenderPipelineDescriptor *)descriptor
+                           completionHandler:(MTLNewRenderPipelineStateCompletionHandler)completionHandler
+{
+    NSError *err = nil;
+    id<MTLRenderPipelineState> pso = [self newRenderPipelineStateWithDescriptor:descriptor error:&err];
+    if (completionHandler)
+        completionHandler(pso, err);
+}
+
+- (void)newRenderPipelineStateWithDescriptor:(MTLRenderPipelineDescriptor *)descriptor
+                                     options:(MTLPipelineOption)options
+                           completionHandler:(MTLNewRenderPipelineStateWithReflectionCompletionHandler)completionHandler
+{
+    NSError *err = nil;
+    MTLRenderPipelineReflection *refl = nil;
+    id<MTLRenderPipelineState> pso = [self newRenderPipelineStateWithDescriptor:descriptor
+                                                                        options:options
+                                                                     reflection:&refl
+                                                                          error:&err];
+    if (completionHandler)
+        completionHandler(pso, refl, err);
 }
 
 - (NVDMTLLibrary *)newOfflineLibraryWithFunctions:(NSDictionary<NSString *, NSData *> *)functions
@@ -627,57 +770,7 @@ static uint64_t nvdTransferRate(io_service_t accelerator)
                                                                    reflection:(MTLAutoreleasedComputePipelineReflection *_Nullable)reflection
                                                                         error:(NSError *__autoreleasing _Nullable *)error
 {
-    (void)options;
-    if (reflection)
-        *reflection = nil;
-
-    id<MTLFunction> fn = descriptor.computeFunction;
-    if (!fn) {
-        if (error)
-            *error = nvdMakeError(1, @"MTLComputePipelineDescriptor.computeFunction is nil");
-        return nil;
-    }
-
-    nvd_shader_compile_req_t req;
-    memset(&req, 0, sizeof(req));
-    req.entry_name = fn.name.UTF8String ?: "main";
-
-    NSData *irData = nil;
-    if ([fn isKindOfClass:[NVDMTLFunction class]]) {
-        NVDMTLFunction *nvdFn = (NVDMTLFunction *)fn;
-        req.ir_kind = nvdFn.irKind;
-        irData = [nvdFn bitcodeData];
-    } else if ([fn respondsToSelector:@selector(bitcodeData)]) {
-        irData = [(id)fn bitcodeData];
-        req.ir_kind = irData ? NVD_SHADER_IR_AIR : NVD_SHADER_IR_STUB;
-    } else {
-        req.ir_kind = NVD_SHADER_IR_STUB;
-    }
-
-    if (irData && irData.length > 0) {
-        req.ir_bytes = irData.bytes;
-        req.ir_size = irData.length;
-    }
-
-    nvd_shader_info_t shaderInfo;
-    memset(&shaderInfo, 0, sizeof(shaderInfo));
-    char errBuf[256];
-    errBuf[0] = '\0';
-
-    nvd_shader_t *shader = _backend->ops->shader_compile(
-        _backend, &req, &shaderInfo, errBuf, sizeof(errBuf));
-    if (!shader) {
-        if (error) {
-            NSString *msg = errBuf[0] ? [NSString stringWithUTF8String:errBuf] : @"shader compilation failed";
-            *error = nvdMakeError(2, msg);
-        }
-        return nil;
-    }
-
-    return [[NVDMTLComputePipelineState alloc] initWithNVDDevice:self
-                                                   backendShader:shader
-                                                      shaderInfo:&shaderInfo
-                                                           label:descriptor.label];
+    return nvdCompileComputePipeline(self, descriptor, options, reflection, error);
 }
 
 - (void)newComputePipelineStateWithFunction:(id<MTLFunction>)computeFunction
@@ -687,6 +780,20 @@ static uint64_t nvdTransferRate(io_service_t accelerator)
     id<MTLComputePipelineState> pso = [self newComputePipelineStateWithFunction:computeFunction error:&err];
     if (completionHandler)
         completionHandler(pso, err);
+}
+
+- (void)newComputePipelineStateWithFunction:(id<MTLFunction>)computeFunction
+                                    options:(MTLPipelineOption)options
+                          completionHandler:(MTLNewComputePipelineStateWithReflectionCompletionHandler)completionHandler
+{
+    NSError *err = nil;
+    MTLComputePipelineReflection *refl = nil;
+    id<MTLComputePipelineState> pso = [self newComputePipelineStateWithFunction:computeFunction
+                                                                        options:options
+                                                                     reflection:&refl
+                                                                          error:&err];
+    if (completionHandler)
+        completionHandler(pso, refl, err);
 }
 
 - (void)newComputePipelineStateWithDescriptor:(MTLComputePipelineDescriptor *)descriptor

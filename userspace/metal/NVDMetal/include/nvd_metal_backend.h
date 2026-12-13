@@ -71,13 +71,20 @@ typedef enum nvd_shader_ir_kind {
     NVD_SHADER_IR_SPIRV = 2,
 } nvd_shader_ir_kind_t;
 
-typedef struct nvd_shader_compile_req {
-    nvd_shader_ir_kind_t ir_kind;
-    const char *entry_name;
-    const void *ir_bytes;
-    size_t ir_size;
-    uint32_t stage; /* 0=compute, 1=vertex, 2=fragment */
-} nvd_shader_compile_req_t;
+typedef struct nvd_shader_function_constant {
+    uint32_t index;
+    const uint8_t *data;
+    uint32_t byte_size;
+} nvd_shader_function_constant_t;
+
+typedef struct nvd_shader_linked_function {
+    const char *name;
+    const char *symbol; /* Optional bitcode symbol name (NULL => match name) */
+    const uint8_t *bitcode;
+    size_t bitcode_len;
+    const nvd_shader_function_constant_t *function_constants;
+    size_t function_constant_count;
+} nvd_shader_linked_function_t;
 
 typedef struct nvd_shader_info {
     uint32_t max_total_threads_per_threadgroup;
@@ -92,7 +99,34 @@ typedef struct nvd_shader_info {
     uint32_t vertex_attributes, float_attributes;
     uint32_t workgroup_size[3];
     uint32_t stage;
+    uint32_t scratch_bytes; /* Per-thread shader local memory (SLM) bytes */
 } nvd_shader_info_t;
+
+typedef struct nvd_shader_precompiled {
+    const uint8_t *sass_bytes;
+    size_t sass_size;
+    nvd_shader_info_t info;
+    uint32_t graphics_header[32];
+    uint32_t required_textures;
+    uint32_t required_samplers;
+    bool writes_texture;
+    bool has_graphics_header;
+} nvd_shader_precompiled_t;
+
+typedef struct nvd_shader_compile_req {
+    nvd_shader_ir_kind_t ir_kind;
+    const char *entry_name;
+    const void *ir_bytes;
+    size_t ir_size;
+    uint32_t stage; /* 0=compute, 1=vertex, 2=fragment */
+    const nvd_shader_function_constant_t *function_constants;
+    size_t function_constant_count;
+    const nvd_shader_linked_function_t *linked_functions;
+    size_t linked_function_count;
+    const uint32_t *threadgroup_mem_lengths;
+    size_t threadgroup_mem_count;
+    const nvd_shader_precompiled_t *precompiled; /* Optional binary-archive cache hit */
+} nvd_shader_compile_req_t;
 
 typedef enum nvd_cmd_type {
     NVD_CMD_NOP = 0,
@@ -295,6 +329,9 @@ typedef struct nvd_backend_ops {
     const void *(*shader_sass_bytes)(nvd_backend_t *backend,
                                      nvd_shader_t *shader,
                                      size_t *out_size);
+    bool (*shader_get_precompiled)(nvd_backend_t *backend,
+                                   nvd_shader_t *shader,
+                                   nvd_shader_precompiled_t *out_precompiled);
     void (*shader_destroy)(nvd_backend_t *backend, nvd_shader_t *shader);
 
     nvd_queue_t *(*queue_create)(nvd_backend_t *backend, uint32_t max_cmd_buffers);

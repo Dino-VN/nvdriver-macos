@@ -123,6 +123,11 @@ OBJC_SOURCES=(
     NVDMTLResources.m
     NVDMTLHeap.m
     NVDMTLPipeline.m
+    NVDMTLArgumentEncoder.m
+    NVDMTLIndirectCommandBuffer.m
+    NVDMTLIOCommandQueue.m
+    NVDMTLCounterSampleBuffer.m
+    NVDMTLResidencySet.m
 )
 
 OBJ_FILES=(
@@ -170,7 +175,7 @@ xcrun clang \
     -isysroot "$SDK" \
     "${OBJ_FILES[@]}" \
     "${COMPILER_LIBS[@]}" \
-    -lm -lz -lpthread \
+    -lm -lz -lpthread -lcompression \
     -framework Foundation \
     -framework Metal \
     -framework IOKit \
@@ -212,6 +217,14 @@ xcrun clang "${OBJC_FLAGS[@]}" \
     "$METAL_SRC_DIR/test/nvd_metal_triangle.m" \
     -framework Foundation -framework Metal -framework IOKit \
     -o "$NVD_BUILD/nvd-metal-triangle"
+
+if [[ -f "$METAL_SRC_DIR/test/nvd_metal3_test.m" ]]; then
+    xcrun clang "${OBJC_FLAGS[@]}" \
+        "$METAL_SRC_DIR/test/nvd_metal3_test.m" \
+        -lcompression \
+        -framework Foundation -framework Metal -framework IOKit \
+        -o "$NVD_BUILD/nvd-metal3-test"
+fi
 
 echo "==> Build complete:"
 echo "    Bundle: $BUNDLE_DIR"

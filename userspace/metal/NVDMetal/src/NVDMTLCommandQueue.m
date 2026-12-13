@@ -4,6 +4,7 @@
  */
 
 #import "NVDMTLPrivate.h"
+#import "NVDMTLMetal3.h"
 #import <IOSurface/IOSurface.h>
 #import <os/log.h>
 #include "nvd_rmapi_backend.h"
@@ -198,6 +199,7 @@
     NVDMTLDevice *_nvdDevice;
     NVDMTLSubmissionChannel *_channel;
     dispatch_queue_t _completionQueue;
+    NSMutableSet<id<MTLResidencySet>> *_residencySets;
 }
 
 @synthesize nvdDevice = _nvdDevice;
@@ -212,6 +214,7 @@
         return nil;
 
     _pending = [NSMutableArray array];
+    _residencySets = [NSMutableSet set];
     _nvdDevice = device;
     _channel = [device acquireSubmissionChannel];
     if (!_channel)
@@ -315,8 +318,58 @@
 
 - (nullable id<MTLCommandBuffer>)commandBufferWithDescriptor:(MTLCommandBufferDescriptor *)descriptor
 {
-    BOOL retained = descriptor ? descriptor.retainedReferences : YES;
-    return [[NVDMTLCommandBuffer alloc] initWithNVDQueue:self retainedReferences:retained];
+    return [[NVDMTLCommandBuffer alloc] initWithNVDQueue:self descriptor:descriptor];
+}
+
+- (void)addResidencySet:(id<MTLResidencySet>)residencySet
+{
+    if (!residencySet)
+        return;
+    @synchronized (_residencySets) {
+        [_residencySets addObject:residencySet];
+    }
+}
+
+- (void)addResidencySets:(const id<MTLResidencySet> _Nonnull[_Nonnull])residencySets
+                   count:(NSUInteger)count
+{
+    if (!residencySets || count == 0)
+        return;
+    @synchronized (_residencySets) {
+        for (NSUInteger i = 0; i < count; i++) {
+            if (residencySets[i])
+                [_residencySets addObject:residencySets[i]];
+        }
+    }
+}
+
+- (void)removeResidencySet:(id<MTLResidencySet>)residencySet
+{
+    if (!residencySet)
+        return;
+    @synchronized (_residencySets) {
+        [_residencySets removeObject:residencySet];
+    }
+}
+
+- (void)removeResidencySets:(const id<MTLResidencySet> _Nonnull[_Nonnull])residencySets
+                      count:(NSUInteger)count
+{
+    if (!residencySets || count == 0)
+        return;
+    @synchronized (_residencySets) {
+        for (NSUInteger i = 0; i < count; i++) {
+            if (residencySets[i])
+                [_residencySets removeObject:residencySets[i]];
+        }
+    }
+}
+
+- (NSArray<id<MTLResidencySet>> *)residencySetsSnapshot
+{
+    @synchronized (_residencySets) {
+        return [_residencySets allObjects];
+    }
 }
 
 @end
@@ -351,6 +404,7 @@
     NSMutableArray<NVDBoundary *> *_boundaries;
     size_t _cursor, _nextBoundary;
     dispatch_group_t _scheduled, _completed;
+    BOOL _scheduledLeft, _completedLeft;
     NVDMTLCommandQueue *_nvdQueue;
     BOOL _retained;
     NSMutableArray *_retainedObjects;
@@ -368,6 +422,15 @@
     NSMutableArray<NVDMTLTexture *> *_iosurfaceSources;
     BOOL _encodeFailed;
     NSString *_renderPassFailure;
+    MTLCommandBufferErrorOption _errorOptions;
+    id<MTLLogState> _logState;
+    NVDMTLLogContainer *_logs;
+    NSMutableArray<NVDMTLCommandBufferEncoderInfo *> *_encoderInfos;
+    NSMutableSet<id<MTLResidencySet>> *_residencySets;
+    CFTimeInterval _kernelStartTime;
+    CFTimeInterval _kernelEndTime;
+    CFTimeInterval _gpuStartTime;
+    CFTimeInterval _gpuEndTime;
 }
 
 @synthesize nvdQueue = _nvdQueue;
@@ -375,8 +438,17 @@
 - (nullable instancetype)initWithNVDQueue:(NVDMTLCommandQueue *)queue
                        retainedReferences:(BOOL)retainedReferences
 {
+    MTLCommandBufferDescriptor *desc = [[MTLCommandBufferDescriptor alloc] init];
+    desc.retainedReferences = retainedReferences;
+    return [self initWithNVDQueue:queue descriptor:desc];
+}
+
+- (nullable instancetype)initWithNVDQueue:(NVDMTLCommandQueue *)queue
+                               descriptor:(nullable MTLCommandBufferDescriptor *)descriptor
+{
     if (!queue)
         return nil;
+    BOOL retainedReferences = descriptor ? descriptor.retainedReferences : YES;
     self = [super initWithQueue:queue retainedReferences:retainedReferences];
     if (!self)
         return nil;
@@ -391,11 +463,26 @@
     _scheduledHandlers = [NSMutableArray array];
     _completedHandlers = [NSMutableArray array];
     _nvdStatus = MTLCommandBufferStatusNotEnqueued;
+    _errorOptions = descriptor ? descriptor.errorOptions : MTLCommandBufferErrorOptionNone;
+    if (@available(macOS 15.0, *)) {
+        _logState = descriptor ? descriptor.logState : nil;
+    }
+    _logs = [[NVDMTLLogContainer alloc] init];
+    _encoderInfos = [NSMutableArray array];
+    _residencySets = [NSMutableSet set];
     return self;
 }
 
 - (void)dealloc
 {
+    if (_scheduled && !_scheduledLeft) {
+        _scheduledLeft = YES;
+        dispatch_group_leave(_scheduled);
+    }
+    if (_completed && !_completedLeft) {
+        _completedLeft = YES;
+        dispatch_group_leave(_completed);
+    }
     free(_cmds);
     _cmds = NULL;
 }
@@ -423,6 +510,119 @@
 - (nullable NSError *)error
 {
     return _nvdError;
+}
+
+- (MTLCommandBufferErrorOption)errorOptions
+{
+    return _errorOptions;
+}
+
+- (id<MTLLogContainer>)logs
+{
+    return _logs;
+}
+
+- (CFTimeInterval)kernelStartTime { return _kernelStartTime; }
+- (CFTimeInterval)kernelEndTime { return _kernelEndTime; }
+- (CFTimeInterval)GPUStartTime { return _gpuStartTime; }
+- (CFTimeInterval)GPUEndTime { return _gpuEndTime; }
+
+- (void)useResidencySet:(id<MTLResidencySet>)residencySet
+{
+    if (!residencySet)
+        return;
+    @synchronized (_residencySets) {
+        [_residencySets addObject:residencySet];
+    }
+    [self retainResourceIfNeeded:residencySet];
+}
+
+- (void)useResidencySets:(const id<MTLResidencySet> _Nonnull[_Nonnull])residencySets
+                   count:(NSUInteger)count
+{
+    if (!residencySets || count == 0)
+        return;
+    @synchronized (_residencySets) {
+        for (NSUInteger i = 0; i < count; i++) {
+            if (residencySets[i]) {
+                [_residencySets addObject:residencySets[i]];
+                [self retainResourceIfNeeded:residencySets[i]];
+            }
+        }
+    }
+}
+
+- (void)recordEncoderInfo:(NVDMTLCommandBufferEncoderInfo *)info
+{
+    if (!info)
+        return;
+    @synchronized (_encoderInfos) {
+        [_encoderInfos addObject:info];
+    }
+}
+
+- (nullable NVDMTLCommandBuffer *)createDeferredSubCommandBuffer
+{
+    MTLCommandBufferDescriptor *desc = [[MTLCommandBufferDescriptor alloc] init];
+    desc.retainedReferences = _retained;
+    desc.errorOptions = _errorOptions;
+    return [[NVDMTLCommandBuffer alloc] initWithNVDQueue:_nvdQueue descriptor:desc];
+}
+
+- (void)mergeDeferredSubCommandBuffer:(NVDMTLCommandBuffer *)subBuffer
+{
+    if (!subBuffer)
+        return;
+    if (subBuffer->_encodeFailed) {
+        if (subBuffer->_renderPassFailure && !_renderPassFailure)
+            _renderPassFailure = [subBuffer->_renderPassFailure copy];
+        _encodeFailed = YES;
+    }
+    if (subBuffer->_retainedObjects.count) {
+        if (!_retainedObjects) _retainedObjects = [NSMutableArray array];
+        [_retainedObjects addObjectsFromArray:subBuffer->_retainedObjects];
+    }
+    size_t baseOffset = _cmdCount;
+    for (size_t i = 0; i < subBuffer->_cmdCount; i++) {
+        [self appendCommand:&subBuffer->_cmds[i]];
+    }
+    if (subBuffer->_iosurfaceTargets.count) {
+        if (!_iosurfaceTargets) _iosurfaceTargets = [NSMutableDictionary dictionary];
+        for (NSNumber *key in subBuffer->_iosurfaceTargets) {
+            NVDOutputSurface *src = subBuffer->_iosurfaceTargets[key];
+            NVDOutputSurface *existing = _iosurfaceTargets[key];
+            if (!existing) {
+                _iosurfaceTargets[key] = src;
+            } else {
+                existing.store = src.store;
+            }
+        }
+    }
+    if (subBuffer->_iosurfaceSources.count) {
+        if (!_iosurfaceSources) _iosurfaceSources = [NSMutableArray array];
+        for (NVDMTLTexture *tex in subBuffer->_iosurfaceSources) {
+            if ([_iosurfaceSources indexOfObjectIdenticalTo:tex] == NSNotFound)
+                [_iosurfaceSources addObject:tex];
+        }
+    }
+    for (NVDBoundary *b in subBuffer->_boundaries) {
+        if (!_boundaries) _boundaries = [NSMutableArray array];
+        b.end += baseOffset;
+        [_boundaries addObject:b];
+    }
+    @synchronized (_encoderInfos) {
+        [_encoderInfos addObjectsFromArray:subBuffer->_encoderInfos];
+    }
+}
+
+- (void)overrideColorStoreAction:(MTLStoreAction)storeAction atIndex:(NSUInteger)index
+{
+    (void)index;
+    BOOL shouldStore = (storeAction == MTLStoreActionStore ||
+                        storeAction == MTLStoreActionStoreAndMultisampleResolve);
+    for (NVDOutputSurface *surf in _iosurfaceTargets.allValues) {
+        surf.store = shouldStore;
+    }
 }
 
 // QuartzCore CA::OGL::MetalContext::start_command_buffer queries
@@ -647,31 +847,102 @@
     [self addPresentation:^{ [drawable presentAfterMinimumDuration:duration]; }];
 }
 
+- (void)samplePassAttachment:(nullable id<MTLCounterSampleBuffer>)sampleBuffer
+                       index:(NSUInteger)sampleIndex
+{
+    if (!sampleBuffer || sampleIndex == MTLCounterDontSample)
+        return;
+    if (![sampleBuffer isKindOfClass:[NVDMTLCounterSampleBuffer class]] ||
+        sampleBuffer.device != self.device ||
+        sampleIndex >= sampleBuffer.sampleCount) {
+        [self rejectEncoding];
+        return;
+    }
+    NVDMTLCounterSampleBuffer *csb = (NVDMTLCounterSampleBuffer *)sampleBuffer;
+    [self retainResourceIfNeeded:csb];
+    [self appendTransfer:^BOOL {
+        return [csb sampleTimestampAtIndex:sampleIndex];
+    }];
+}
+
 - (nullable id<MTLBlitCommandEncoder>)blitCommandEncoder
 {
-    return [[NVDMTLBlitCommandEncoder alloc] initWithNVDCommandBuffer:self];
+    NVDMTLBlitCommandEncoder *enc = [[NVDMTLBlitCommandEncoder alloc] initWithNVDCommandBuffer:self];
+    if (enc) {
+        nvdAssociateEncoderCommandBuffer(enc, self);
+        [self recordEncoderInfo:[[NVDMTLCommandBufferEncoderInfo alloc] initWithLabel:@"Blit"]];
+    }
+    return enc;
+}
+
+- (nullable id<MTLBlitCommandEncoder>)blitCommandEncoderWithDescriptor:(MTLBlitPassDescriptor *)blitPassDescriptor
+{
+    if (blitPassDescriptor) {
+        for (NSUInteger i = 0; i < 4; i++) {
+            MTLBlitPassSampleBufferAttachmentDescriptor *att = blitPassDescriptor.sampleBufferAttachments[i];
+            if (att && att.sampleBuffer) {
+                [self samplePassAttachment:att.sampleBuffer index:att.startOfEncoderSampleIndex];
+                [self samplePassAttachment:att.sampleBuffer index:att.endOfEncoderSampleIndex];
+            }
+        }
+    }
+    return [self blitCommandEncoder];
 }
 
 - (nullable id<MTLComputeCommandEncoder>)computeCommandEncoder
 {
-    return [[NVDMTLComputeCommandEncoder alloc] initWithNVDCommandBuffer:self];
+    NVDMTLComputeCommandEncoder *enc = [[NVDMTLComputeCommandEncoder alloc] initWithNVDCommandBuffer:self];
+    if (enc) {
+        nvdAssociateEncoderCommandBuffer(enc, self);
+        [self recordEncoderInfo:[[NVDMTLCommandBufferEncoderInfo alloc] initWithLabel:@"Compute"]];
+    }
+    return enc;
 }
 
 - (nullable id<MTLRenderCommandEncoder>)renderCommandEncoderWithDescriptor:(MTLRenderPassDescriptor *)descriptor
 {
-    return [[NVDMTLRenderCommandEncoder alloc] initWithNVDCommandBuffer:self descriptor:descriptor];
+    if (descriptor) {
+        for (NSUInteger i = 0; i < 4; i++) {
+            MTLRenderPassSampleBufferAttachmentDescriptor *att = descriptor.sampleBufferAttachments[i];
+            if (att && att.sampleBuffer) {
+                [self samplePassAttachment:att.sampleBuffer index:att.startOfVertexSampleIndex];
+                [self samplePassAttachment:att.sampleBuffer index:att.endOfVertexSampleIndex];
+                [self samplePassAttachment:att.sampleBuffer index:att.startOfFragmentSampleIndex];
+                [self samplePassAttachment:att.sampleBuffer index:att.endOfFragmentSampleIndex];
+            }
+        }
+    }
+    NVDMTLRenderCommandEncoder *enc = [[NVDMTLRenderCommandEncoder alloc] initWithNVDCommandBuffer:self descriptor:descriptor];
+    if (enc) {
+        nvdAssociateEncoderCommandBuffer(enc, self);
+        [self recordEncoderInfo:[[NVDMTLCommandBufferEncoderInfo alloc] initWithLabel:@"Render"]];
+    }
+    return enc;
+}
+
+- (nullable id<MTLParallelRenderCommandEncoder>)parallelRenderCommandEncoderWithDescriptor:(MTLRenderPassDescriptor *)renderPassDescriptor
+{
+    return [[NVDMTLParallelRenderCommandEncoder alloc] initWithNVDCommandBuffer:self descriptor:renderPassDescriptor];
 }
 
 - (nullable id<MTLComputeCommandEncoder>)computeCommandEncoderWithDispatchType:(MTLDispatchType)dispatchType
 {
     (void)dispatchType;
-    return [[NVDMTLComputeCommandEncoder alloc] initWithNVDCommandBuffer:self];
+    return [self computeCommandEncoder];
 }
 
 - (nullable id<MTLComputeCommandEncoder>)computeCommandEncoderWithDescriptor:(MTLComputePassDescriptor *)computePassDescriptor
 {
-    (void)computePassDescriptor;
-    return [[NVDMTLComputeCommandEncoder alloc] initWithNVDCommandBuffer:self];
+    if (computePassDescriptor) {
+        for (NSUInteger i = 0; i < 4; i++) {
+            MTLComputePassSampleBufferAttachmentDescriptor *att = computePassDescriptor.sampleBufferAttachments[i];
+            if (att && att.sampleBuffer) {
+                [self samplePassAttachment:att.sampleBuffer index:att.startOfEncoderSampleIndex];
+                [self samplePassAttachment:att.sampleBuffer index:att.endOfEncoderSampleIndex];
+            }
+        }
+    }
+    return [self computeCommandEncoder];
 }
 
 - (void)enqueue
@@ -702,6 +973,7 @@
         _nvdStatus = MTLCommandBufferStatusEnqueued;
     }
     _nvdStatus = MTLCommandBufferStatusCommitted;
+    _kernelStartTime = nvdHostTimeSeconds();
     if (!_boundaries || _boundaries.lastObject.end < _cmdCount || _iosurfaceTargets || _iosurfaceSources)
         [self appendBoundary];
     [_nvdQueue submitBuffer:self];
@@ -727,10 +999,21 @@
 - (BOOL)executeUntilWait
 {
     if (_nvdStatus == MTLCommandBufferStatusCommitted) {
+        _kernelEndTime = nvdHostTimeSeconds();
+        if (_kernelEndTime < _kernelStartTime) _kernelEndTime = _kernelStartTime;
+        _gpuStartTime = nvdHostTimeSeconds();
+        if (_gpuStartTime < _kernelStartTime) _gpuStartTime = _kernelStartTime;
         _nvdStatus = MTLCommandBufferStatusScheduled;
-        dispatch_group_leave(_scheduled);
+        if (!_scheduledLeft) {
+            _scheduledLeft = YES;
+            dispatch_group_leave(_scheduled);
+        }
         [self dispatchHandlers:_scheduledHandlers];
     }
+
+    /* Keep queue + command-buffer residency sets alive across execution. */
+    NSArray<id<MTLResidencySet>> *queueResidency = [_nvdQueue residencySetsSnapshot];
+    (void)queueResidency;
 
     int rc = _encodeFailed ? NVD_RMAPI_ERROR_INVALID_COMMAND : 0;
     BOOL loadFailed = NO, storeFailed = NO, unlockFailed = NO;
@@ -792,7 +1075,13 @@
             [step.event signal:step.value];
         }
     }
+    _gpuEndTime = nvdHostTimeSeconds();
+    if (_gpuEndTime < _gpuStartTime) _gpuEndTime = _gpuStartTime;
     if (rc == 0 && !unlockFailed && !storeFailed) {
+        @synchronized (_encoderInfos) {
+            for (NVDMTLCommandBufferEncoderInfo *info in _encoderInfos)
+                info.errorState = MTLCommandEncoderErrorStateCompleted;
+        }
         // This backend submits synchronously. The drawable can consume the
         // IOSurface once the fence and staging-to-surface store have finished.
         for (dispatch_block_t presentation in _presentations)
@@ -805,12 +1094,32 @@
         if (loadFailed) description = @"Could not load existing pixels from IOSurface";
         if (unlockFailed && rc == 0) description = @"Could not release IOSurface read lock";
         if (storeFailed) description = @"Could not store rendered pixels to IOSurface";
+        NSMutableDictionary *userInfo = [NSMutableDictionary dictionaryWithDictionary:@{
+            NSLocalizedDescriptionKey : description,
+            @"NVDBackendStatus" : @(rc)
+        }];
+        if (_errorOptions & MTLCommandBufferErrorOptionEncoderExecutionStatus) {
+            NSArray<NVDMTLCommandBufferEncoderInfo *> *infos = nil;
+            @synchronized (_encoderInfos) {
+                if (_encoderInfos.count == 0) {
+                    NVDMTLCommandBufferEncoderInfo *fallback =
+                        [[NVDMTLCommandBufferEncoderInfo alloc] initWithLabel:self.label ?: @"CommandBuffer"];
+                    fallback.errorState = MTLCommandEncoderErrorStateFaulted;
+                    infos = @[fallback];
+                } else {
+                    for (NSUInteger i = 0; i < _encoderInfos.count; i++) {
+                        _encoderInfos[i].errorState = (i + 1 == _encoderInfos.count)
+                            ? MTLCommandEncoderErrorStateFaulted
+                            : MTLCommandEncoderErrorStateAffected;
+                    }
+                    infos = [_encoderInfos copy];
+                }
+            }
+            userInfo[MTLCommandBufferEncoderInfoErrorKey] = infos;
+        }
         _nvdError = [NSError errorWithDomain:MTLCommandBufferErrorDomain
                                         code:timedOut ? MTLCommandBufferErrorTimeout : MTLCommandBufferErrorInternal
-                                    userInfo:@{
-                                        NSLocalizedDescriptionKey : description,
-                                        @"NVDBackendStatus" : @(rc)
-                                    }];
+                                    userInfo:userInfo];
         _nvdStatus = MTLCommandBufferStatusError;
     }
 
@@ -819,7 +1128,10 @@
     _presentations = nil;
     _boundaries = nil;
     [self dispatchHandlers:_completedHandlers];
-    dispatch_group_leave(_completed);
+    if (!_completedLeft) {
+        _completedLeft = YES;
+        dispatch_group_leave(_completed);
+    }
     return YES;
 }
 

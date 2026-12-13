@@ -728,7 +728,7 @@ static int test_resource_spi(id<MTLDevice> device)
         CHECK(![tex isCompressed] && tex.compressionType == MTLTextureCompressionTypeLossless &&
               ![tex compressionFootprint] && !tex.isSparse && tex.sparseTextureTier == MTLTextureSparseTierNone &&
               ![tex sparseSurfaceDefaultValue] && !tex.tailSizeInBytes && tex.firstMipmapInTail == tex.mipmapLevelCount &&
-              ![tex rotation] && !tex.gpuResourceID._impl && !tex.shareable && ![tex newSharedTextureHandle] &&
+              ![tex rotation] && tex.gpuResourceID._impl != 0 && !tex.shareable && ![tex newSharedTextureHandle] &&
               !tex.remoteStorageTexture && ![tex newRemoteTextureViewForDevice:device], "texture metadata or sharing");
         [tex didModifyData];
     }

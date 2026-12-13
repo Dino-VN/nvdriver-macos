@@ -76,11 +76,11 @@ static BOOL desktopProfile(id<MTLDevice> device)
     for (unsigned n = 0; n <= 16; n++)
         if ([device supportsTextureSampleCount:n] != (n == 1 || n == 2 || n == 4 || n == 8)) return NO;
     MTLSize limits = device.maxThreadsPerThreadgroup;
-    return ![device supportsFamily:MTLGPUFamilyApple1] && ![device supportsFamily:MTLGPUFamilyMetal3] &&
+    return ![device supportsFamily:MTLGPUFamilyApple1] && [device supportsFamily:MTLGPUFamilyMetal3] &&
         ![device supportsFeatureSet:MTLFeatureSet_macOS_ReadWriteTextureTier2] &&
         ![device supportsFeatureSet:(MTLFeatureSet)NSUIntegerMax] &&
         device.readWriteTextureSupport == MTLReadWriteTextureTierNone &&
-        device.argumentBuffersSupport == MTLArgumentBuffersTier1 && !device.rasterOrderGroupsSupported &&
+        device.argumentBuffersSupport == MTLArgumentBuffersTier2 && !device.rasterOrderGroupsSupported &&
         !device.depth24Stencil8PixelFormatSupported && !device.supportsBCTextureCompression &&
         !device.supportsRaytracing && !device.supportsRaytracingFromRender &&
         device.maxBufferLength >= 256 * 1024 * 1024 && limits.width == 1024 && limits.height == 1024 && limits.depth == 64;

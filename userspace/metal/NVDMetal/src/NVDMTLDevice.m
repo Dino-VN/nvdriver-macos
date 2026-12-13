@@ -5,6 +5,7 @@
  */
 
 #import "NVDMTLPrivate.h"
+#import "NVDMTLMetal3.h"
 #import <objc/runtime.h>
 #include "nvd_mock_backend.h"
 #include "nvd_pcie_rate.h"
@@ -316,6 +317,7 @@ static uint64_t nvdTransferRate(io_service_t accelerator)
     case MTLGPUFamilyCommon3:
     case MTLGPUFamilyMac1:
     case MTLGPUFamilyMac2:
+    case MTLGPUFamilyMetal3:
         return YES;
     default:
         return NO;
@@ -348,10 +350,11 @@ static uint64_t nvdTransferRate(io_service_t accelerator)
     return [self supportsTextureSampleCount:sampleCount];
 }
 
-// Only direct bindings and color attachments are implemented. MTLDevice.h
-// has no "none" tier for argument buffers. Do not opt into Tier 2.
+// Argument buffers Tier 2 (NVDMTLArgumentEncoder.m) and counter sampling at
+// stage/draw/dispatch/blit boundaries (NVDMTLCounterSampleBuffer.m).
+// Hardware-conditional features (raytracing, mesh/object shaders) stay NO.
 - (MTLReadWriteTextureTier)readWriteTextureSupport { return MTLReadWriteTextureTierNone; }
-- (MTLArgumentBuffersTier)argumentBuffersSupport { return MTLArgumentBuffersTier1; }
+- (MTLArgumentBuffersTier)argumentBuffersSupport { return MTLArgumentBuffersTier2; }
 - (BOOL)areRasterOrderGroupsSupported { return NO; }
 - (BOOL)isDepth24Stencil8PixelFormatSupported { return NO; }
 - (BOOL)supportsBCTextureCompression { return NO; }
@@ -373,7 +376,19 @@ static uint64_t nvdTransferRate(io_service_t accelerator)
 - (BOOL)supports32BitMSAA { return YES; }
 - (BOOL)supportsQueryTextureLOD { return YES; }
 - (BOOL)supportsPrimitiveMotionBlur { return NO; }
-- (BOOL)supportsCounterSampling:(MTLCounterSamplingPoint)samplingPoint { (void)samplingPoint; return NO; }
+- (BOOL)supportsCounterSampling:(MTLCounterSamplingPoint)samplingPoint
+{
+    switch (samplingPoint) {
+    case MTLCounterSamplingPointAtStageBoundary:
+    case MTLCounterSamplingPointAtDrawBoundary:
+    case MTLCounterSamplingPointAtDispatchBoundary:
+    case MTLCounterSamplingPointAtBlitBoundary:
+        return YES;
+    case MTLCounterSamplingPointAtTileDispatchBoundary:
+    default:
+        return NO;
+    }
+}
 
 #pragma mark - Command Queues
 
@@ -465,7 +480,13 @@ static uint64_t nvdTransferRate(io_service_t accelerator)
 
 - (nullable id<MTLSamplerState>)newSamplerStateWithDescriptor:(MTLSamplerDescriptor *)descriptor
 {
-    return [[NVDMTLSamplerState alloc] initWithDevice:self descriptor:descriptor];
+    id<MTLSamplerState> sampler = [[NVDMTLSamplerState alloc] initWithDevice:self descriptor:descriptor];
+    if (!sampler && descriptor && descriptor.supportArgumentBuffers) {
+        MTLSamplerDescriptor *fallback = [descriptor copy];
+        fallback.supportArgumentBuffers = NO;
+        sampler = [[NVDMTLSamplerState alloc] initWithDevice:self descriptor:fallback];
+    }
+    return sampler;
 }
 
 - (nullable id<MTLBuffer>)newBufferWithLength:(NSUInteger)length
@@ -553,6 +574,102 @@ static uint64_t nvdTransferRate(io_service_t accelerator)
 {
     (void)bytes; (void)length; (void)descriptor; (void)offset; (void)pitch;
     return nil;
+}
+
+#pragma mark - Metal 3 / Metal 3.2 Factories
+
+- (nullable id)newIndirectArgumentBufferLayoutWithStructType:(MTLStructType *)structType
+{
+    return [[NVDMTLIndirectArgumentBufferLayout alloc] initWithStructType:structType device:self];
+}
+
+- (nullable id<MTLArgumentEncoder>)newArgumentEncoderWithLayout:(id)layout
+{
+    if (![layout isKindOfClass:[NVDMTLIndirectArgumentBufferLayout class]])
+        return nil;
+    return [[NVDMTLArgumentEncoder alloc] initWithDevice:self
+                                              structType:((NVDMTLIndirectArgumentBufferLayout *)layout).structType];
+}
+
+- (nullable id<MTLArgumentEncoder>)newIndirectArgumentEncoderWithLayout:(id)layout
+{
+    return [self newArgumentEncoderWithLayout:layout];
+}
+
+- (nullable id<MTLArgumentEncoder>)newArgumentEncoderWithArguments:(NSArray<MTLArgumentDescriptor *> *)arguments
+{
+    return [[NVDMTLArgumentEncoder alloc] initWithDevice:self arguments:arguments];
+}
+
+- (id<MTLArgumentEncoder>)newArgumentEncoderWithBufferBinding:(id<MTLBufferBinding>)bufferBinding
+{
+    return [[NVDMTLArgumentEncoder alloc] initWithDevice:self bufferBinding:bufferBinding];
+}
+
+- (nullable id<MTLIndirectCommandBuffer>)newIndirectCommandBufferWithDescriptor:(MTLIndirectCommandBufferDescriptor *)descriptor
+                                                                maxCommandCount:(NSUInteger)maxCount
+                                                                        options:(MTLResourceOptions)options
+{
+    return [[NVDMTLIndirectCommandBuffer alloc] initWithDevice:self
+                                                    descriptor:descriptor
+                                               maxCommandCount:maxCount
+                                                       options:options];
+}
+
+- (nullable id<MTLIOCommandQueue>)newIOCommandQueueWithDescriptor:(MTLIOCommandQueueDescriptor *)descriptor
+                                                            error:(NSError *__autoreleasing _Nullable *)error
+{
+    return [[NVDMTLIOCommandQueue alloc] initWithDevice:self descriptor:descriptor error:error];
+}
+
+- (nullable id<MTLIOFileHandle>)newIOFileHandleWithURL:(NSURL *)url
+                                                 error:(NSError *__autoreleasing _Nullable *)error
+{
+    return [[NVDMTLIOFileHandle alloc] initWithURL:url error:error];
+}
+
+- (nullable id<MTLIOFileHandle>)newIOFileHandleWithURL:(NSURL *)url
+                                     compressionMethod:(MTLIOCompressionMethod)compressionMethod
+                                                 error:(NSError *__autoreleasing _Nullable *)error
+{
+    return [[NVDMTLIOFileHandle alloc] initWithURL:url compressionMethod:compressionMethod error:error];
+}
+
+- (nullable id<MTLIOFileHandle>)newIOHandleWithURL:(NSURL *)url
+                                             error:(NSError *__autoreleasing _Nullable *)error
+{
+    return [self newIOFileHandleWithURL:url error:error];
+}
+
+- (nullable id<MTLIOFileHandle>)newIOHandleWithURL:(NSURL *)url
+                                 compressionMethod:(MTLIOCompressionMethod)compressionMethod
+                                             error:(NSError *__autoreleasing _Nullable *)error
+{
+    return [self newIOFileHandleWithURL:url compressionMethod:compressionMethod error:error];
+}
+
+- (nullable NSArray<id<MTLCounterSet>> *)counterSets
+{
+    return @[ [NVDMTLCounterSet timestampCounterSet] ];
+}
+
+- (nullable id<MTLCounterSampleBuffer>)newCounterSampleBufferWithDescriptor:(MTLCounterSampleBufferDescriptor *)descriptor
+                                                                      error:(NSError *__autoreleasing _Nullable *)error
+{
+    return [[NVDMTLCounterSampleBuffer alloc] initWithDevice:self descriptor:descriptor error:error];
+}
+
+- (void)sampleTimestamps:(MTLTimestamp *)cpuTimestamp gpuTimestamp:(MTLTimestamp *)gpuTimestamp
+{
+    uint64_t ts = nvdMonotonicTimestampNS();
+    if (cpuTimestamp) *cpuTimestamp = ts;
+    if (gpuTimestamp) *gpuTimestamp = ts;
+}
+
+- (nullable id<MTLResidencySet>)newResidencySetWithDescriptor:(MTLResidencySetDescriptor *)desc
+                                                        error:(NSError *__autoreleasing _Nullable *)error
+{
+    return [[NVDMTLResidencySet alloc] initWithDevice:self descriptor:desc error:error];
 }
 
 #pragma mark - Binary archives

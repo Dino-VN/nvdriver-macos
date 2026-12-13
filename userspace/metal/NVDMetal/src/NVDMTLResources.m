@@ -5,6 +5,8 @@
 
 #import "NVDMTLPrivate.h"
 #import <IOSurface/IOSurface.h>
+#import <os/log.h>
+#include "nvd_rmapi_backend.h"
 
 #include <math.h>
 #include <string.h>
@@ -134,6 +136,46 @@ nvdBytesPerPixel(MTLPixelFormat fmt)
     case MTLPixelFormatBGR10A2Unorm: case MTLPixelFormatRG11B10Float: case MTLPixelFormatRGB9E5Float:
         return 4;
     default: return 0;
+    }
+}
+
+// CoreVideo/CVPixelBuffer.h and Metal/MTLPixelFormat.h. The 10-bit
+// surface layouts require conversion unless the packing matches l10r.
+static BOOL surfaceFormatMatches(OSType format, MTLPixelFormat pixel)
+{
+    switch (format) {
+    case 'BGRA': return pixel == MTLPixelFormatBGRA8Unorm || pixel == MTLPixelFormatBGRA8Unorm_sRGB;
+    case 'RGBA': return pixel == MTLPixelFormatRGBA8Unorm || pixel == MTLPixelFormatRGBA8Unorm_sRGB;
+    case 'RGhA': return pixel == MTLPixelFormatRGBA16Float;
+    case 'L008': return pixel == MTLPixelFormatR8Unorm || pixel == MTLPixelFormatA8Unorm;
+    case 'l10r': case 'w30r': case 'R10k':
+        return pixel == MTLPixelFormatBGR10A2Unorm || pixel == MTLPixelFormatRGB10A2Unorm;
+    default: return NO;
+    }
+}
+
+// Convert only the pixel packing. Preserve the encoded RGB code values,
+// including extended-range w30r, and supply opaque alpha for XRGB surfaces.
+static void copySurfaceRow(void *dst, const void *src, NSUInteger bytes, OSType format,
+                           MTLPixelFormat pixel, BOOL toSurface)
+{
+    if (format != 'R10k' && format != 'w30r' &&
+        !(format == 'l10r' && pixel == MTLPixelFormatRGB10A2Unorm)) {
+        memmove(dst, src, bytes);
+        return;
+    }
+    for (NSUInteger i = 0; i < bytes; i += 4) {
+        uint32_t v;
+        memcpy(&v, (const uint8_t *)src + i, 4);
+        if (!toSurface && format == 'R10k') v = CFSwapInt32BigToHost(v) >> 2;
+        if (pixel == MTLPixelFormatRGB10A2Unorm)
+            v = (v & 0xc00ffc00u) | ((v & 1023u) << 20) | ((v >> 20) & 1023u);
+        if (format != 'l10r') {
+            if (!toSurface) v |= 0xc0000000u;
+            else if (format == 'R10k') v = CFSwapInt32HostToBig(v << 2);
+            else v &= 0x3fffffffu;
+        }
+        memcpy((uint8_t *)dst + i, &v, 4);
     }
 }
 
@@ -332,6 +374,8 @@ nvdBytesPerPixel(MTLPixelFormat fmt)
     NSUInteger _bufferOffset, _bufferBytesPerRow;
     BOOL _deviceAllocated;
     IOSurfaceRef _surface;
+    NSUInteger _surfacePlane;
+    OSType _surfaceFormat;
     NSUInteger _surfaceRowPitch;
 }
 
@@ -363,12 +407,12 @@ nvdBytesPerPixel(MTLPixelFormat fmt)
                               descriptor:(MTLTextureDescriptor *)d
                                   offset:(NSUInteger)offset bytesPerRow:(NSUInteger)pitch
 {
-    if (!buffer || !d || (!buffer.contents && !(buffer.heap && buffer.storageMode == MTLStorageModePrivate &&
+    uint32_t bpe = d ? nvd_linear_texel_bytes(d.pixelFormat) : 0;
+    if (!buffer || !d || !bpe || (!buffer.contents && !(buffer.heap && buffer.storageMode == MTLStorageModePrivate &&
                                                buffer.gpuAddress)) || d.textureType != MTLTextureType2D ||
-        (d.pixelFormat != MTLPixelFormatRGBA8Unorm && d.pixelFormat != MTLPixelFormatBGRA8Unorm) ||
         !d.width || !d.height || d.width > 16384 || d.height > 16384 ||
         d.depth != 1 || d.arrayLength != 1 || d.mipmapLevelCount != 1 || d.sampleCount != 1 ||
-        (offset & 127) || (pitch & 127) || pitch < d.width * 4 || pitch >= (1U << 28) ||
+        (offset & 127) || (pitch & 127) || pitch < d.width * bpe || pitch >= (1U << 28) ||
         offset > buffer.length || pitch > (buffer.length - offset) / d.height)
         return nil;
     self = [super init];
@@ -394,65 +438,106 @@ nvdBytesPerPixel(MTLPixelFormat fmt)
                                  iosurface:(IOSurfaceRef)surface
                                      plane:(NSUInteger)plane
 {
-    // IOSurfaceRef.h defines the packed, non-planar layout accessors.
-    // QuartzCore CAMetalLayer on 25G342 requests Managed/Unknown for its
-    // BGRA8 drawable. Keep the staging allocation CPU-visible for IOSurface copies.
-    if (!device || !d || !surface || plane || IOSurfaceGetPlaneCount(surface) ||
-        d.textureType != MTLTextureType2D ||
-        (d.storageMode != MTLStorageModeShared && d.storageMode != MTLStorageModeManaged) ||
-        (d.usage & ~(MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead | MTLTextureUsagePixelFormatView)) ||
-        d.depth != 1 || d.arrayLength != 1 ||
-        d.mipmapLevelCount != 1 || d.sampleCount != 1 || !d.width || !d.height ||
-        d.width > 16384 || d.height > 16384 || d.width != IOSurfaceGetWidth(surface) ||
-        d.height != IOSurfaceGetHeight(surface) || IOSurfaceGetBytesPerElement(surface) != 4 ||
-        IOSurfaceGetElementWidth(surface) != 1 || IOSurfaceGetElementHeight(surface) != 1)
-        return nil;
-    OSType format = IOSurfaceGetPixelFormat(surface);
-    if (!((d.pixelFormat == MTLPixelFormatBGRA8Unorm && format == 'BGRA') ||
-          (d.pixelFormat == MTLPixelFormatRGBA8Unorm && format == 'RGBA')))
-        return nil;
-    NSUInteger rowBytes = d.width * 4;
-    NSUInteger surfacePitch = IOSurfaceGetBytesPerRow(surface);
-    if (surfacePitch < rowBytes || surfacePitch > IOSurfaceGetAllocSize(surface) / d.height)
-        return nil;
-    // Import only read-only sampler inputs. Unknown usage may be a drawable.
-    // Stage all render targets to publish only after successful completion.
-    NSUInteger pitch = surfacePitch;
+    // IOSurfaceRef.h specifies that *OfPlane(0) also handles packed surfaces.
+    NSUInteger count = surface ? IOSurfaceGetPlaneCount(surface) : 0;
+    BOOL validPlane = surface && (count ? plane < count : plane == 0);
+    OSType format = surface ? IOSurfaceGetPixelFormat(surface) : 0;
+    NSUInteger alloc = surface ? IOSurfaceGetAllocSize(surface) : 0;
+    NSUInteger bpe = validPlane ? IOSurfaceGetBytesPerElementOfPlane(surface, plane) : 0;
+    NSUInteger stride = validPlane ? IOSurfaceGetBytesPerRowOfPlane(surface, plane) : 0;
+    const char *failure = NULL;
+    const char *detail = "";
     NVDMTLBuffer *buffer = nil;
-    if (d.usage == MTLTextureUsageShaderRead && !(pitch & 127) && pitch < (1U << 22)) {
+    if (!device || !d || !surface) failure = "missing input";
+    else if (!validPlane) failure = "plane out of range";
+    else if (d.textureType != MTLTextureType2D || d.depth != 1 || d.arrayLength != 1 ||
+             d.mipmapLevelCount != 1 || d.sampleCount != 1) failure = "texture shape";
+    else if (d.storageMode != MTLStorageModeShared && d.storageMode != MTLStorageModeManaged &&
+             d.storageMode != MTLStorageModePrivate) failure = "storage mode";
+    else if (!d.width || !d.height || d.width > 16384 || d.height > 16384 ||
+             d.width != IOSurfaceGetWidthOfPlane(surface, plane) ||
+             d.height != IOSurfaceGetHeightOfPlane(surface, plane)) failure = "dimensions";
+    else if (!surfaceFormatMatches(format, d.pixelFormat)) failure = "pixel format";
+    else if (bpe != nvd_linear_texel_bytes(d.pixelFormat) ||
+             IOSurfaceGetElementWidthOfPlane(surface, plane) != 1 ||
+             IOSurfaceGetElementHeightOfPlane(surface, plane) != 1) failure = "element layout";
+    else if (stride < d.width * bpe) failure = "short row";
+    else {
+        uintptr_t base = (uintptr_t)IOSurfaceGetBaseAddress(surface);
+        uintptr_t start = (uintptr_t)IOSurfaceGetBaseAddressOfPlane(surface, plane);
+        NSUInteger row = d.width * bpe;
+        // Exclude trailing padding after the last row. Account for the plane
+        // offset before checking the span without overflowing pitch * height.
+        if (!base || start < base || start - base > alloc) failure = "plane address";
+        else if (alloc - (start - base) < row ||
+                 d.height - 1 > (alloc - (start - base) - row) / stride) failure = "allocation span";
+    }
+    if (failure) goto reject;
+
+    // Only exact, read-only, directly representable inputs can bypass staging.
+    // Unknown or internal usage may describe a drawable. Publish after the fence.
+    NSUInteger pitch = stride;
+    if (!count && d.usage == MTLTextureUsageShaderRead && !(pitch & 127) &&
+        pitch < (1U << 22) && pitch <= alloc / d.height &&
+        format != 'R10k' && format != 'w30r' && format != 'l10r') {
         buffer = [[NVDMTLBuffer alloc] initWithNVDDevice:device importingSurface:surface];
         uint32_t descriptor[8];
         if (buffer && !nvd_nil_linear_texture_descriptor(buffer.gpuAddress, (uint32_t)d.width,
-                (uint32_t)d.height, (uint32_t)pitch, format == 'BGRA', descriptor))
+                (uint32_t)d.height, (uint32_t)pitch, d.pixelFormat, descriptor))
             buffer = nil;
     }
     if (!buffer) {
-        pitch = (rowBytes + 127) & ~(NSUInteger)127;
+        pitch = (d.width * bpe + 127) & ~(NSUInteger)127;
         buffer = (NVDMTLBuffer *)[device newBufferWithLength:pitch * d.height
             options:MTLResourceStorageModeShared];
+        if (!buffer) {
+            failure = "staging buffer allocation";
+            detail = nvd_rmapi_backend_last_error();
+            goto reject;
+        }
     }
+    if (!buffer.contents) { failure = "CPU mapping"; goto reject; }
     self = [self initWithBuffer:buffer descriptor:d offset:0 bytesPerRow:pitch];
-    if (self) {
-        _surface = (IOSurfaceRef)CFRetain(surface);
-        _surfaceRowPitch = surfacePitch;
-        _storageMode = d.storageMode;
-    }
+    if (!self) { failure = "linear texture initialization"; goto reject; }
+    _surface = (IOSurfaceRef)CFRetain(surface);
+    _surfacePlane = plane;
+    _surfaceFormat = format;
+    _surfaceRowPitch = stride;
+    _storageMode = d.storageMode;
+    _cpuCacheMode = d.cpuCacheMode;
     return self;
+
+reject:
+    {
+        static os_log_t log;
+        static dispatch_once_t once;
+        dispatch_once(&once, ^{ log = os_log_create("org.nvdriver.NVDMetal", "IOSurface"); });
+        os_log_error(log, "Rejected %{public}s %{public}s width=%lu height=%lu pixelFormat=%lu "
+                     "iosurfaceFormat=0x%08x storageMode=%lu usage=0x%lx plane=%lu planeCount=%lu "
+                     "bpe=%lu pitch=%lu allocSize=%lu", failure, detail, d.width, d.height,
+                     d.pixelFormat, format, d.storageMode, d.usage, plane, count, bpe, stride, alloc);
+        return nil;
+    }
 }
 
 - (id<MTLBuffer>)buffer { return (_surface || _deviceAllocated) ? nil : _linearBuffer; }
 - (NSUInteger)bufferBytesPerRow { return (_surface || _deviceAllocated) ? 0 : _bufferBytesPerRow; }
 - (NSUInteger)linearRowPitch { return _bufferBytesPerRow; }
 - (IOSurfaceRef)iosurface { return _surface; }
-- (NSUInteger)iosurfacePlane { return 0; }
+- (NSUInteger)iosurfacePlane { return _surfacePlane; }
+- (void *)iosurfaceBaseAddress
+{
+    return _surface ? IOSurfaceGetBaseAddressOfPlane(_surface, _surfacePlane) : NULL;
+}
 
 // The command buffer has locked and checked every output before this copy.
 - (void)storeToLockedIOSurface
 {
-    uint8_t *dest = IOSurfaceGetBaseAddress(_surface);
+    uint8_t *dest = self.iosurfaceBaseAddress;
     const uint8_t *src = _linearBuffer.contents;
     for (NSUInteger y = 0; y < _height; y++)
-        memcpy(dest + y * _surfaceRowPitch, src + y * _bufferBytesPerRow, _width * 4);
+        copySurfaceRow(dest + y * _surfaceRowPitch, src + y * _bufferBytesPerRow,
+                       _width * self.texelBytes, _surfaceFormat, _pixelFormat, YES);
 }
 
 - (BOOL)loadFromIOSurface
@@ -467,13 +552,14 @@ nvdBytesPerPixel(MTLPixelFormat fmt)
 // Called once per wrapper under a shared read lock for the surface ID.
 - (BOOL)prepareLockedIOSurfaceSource
 {
-    const uint8_t *base = IOSurfaceGetBaseAddress(_surface);
+    const uint8_t *base = self.iosurfaceBaseAddress;
     uint8_t *dest = _linearBuffer.contents;
     if (!base || !dest) return NO;
     if (_linearBuffer.importedSurface)
         return dest == base && IOSurfaceGetAllocSize(_surface) == _linearBuffer.length;
     for (NSUInteger y = 0; y < _height; y++)
-        memcpy(dest + y * _bufferBytesPerRow, base + y * _surfaceRowPitch, _width * 4);
+        copySurfaceRow(dest + y * _bufferBytesPerRow, base + y * _surfaceRowPitch,
+                       _width * self.texelBytes, _surfaceFormat, _pixelFormat, NO);
     [_linearBuffer didModifyRange:NSMakeRange(0, _bufferBytesPerRow * _height)];
     return YES;
 }
@@ -481,23 +567,24 @@ nvdBytesPerPixel(MTLPixelFormat fmt)
 - (BOOL)transferLinear:(MTLRegion)region level:(NSUInteger)level slice:(NSUInteger)slice
                  bytes:(void *)bytes pitch:(NSUInteger)pitch upload:(BOOL)upload
 {
-    if (!bytes || level || slice || region.origin.z || region.size.depth != 1 ||
+    NSUInteger bytesPerPixel = self.texelBytes;
+    if (!bytes || !bytesPerPixel || level || slice || region.origin.z || region.size.depth != 1 ||
         region.origin.x > _width || region.size.width > _width - region.origin.x ||
         region.origin.y > _height || region.size.height > _height - region.origin.y ||
-        region.size.width > pitch / 4 || (region.size.height && pitch > NSUIntegerMax / region.size.height))
+        region.size.width > pitch / bytesPerPixel || (region.size.height && pitch > NSUIntegerMax / region.size.height))
         return NO;
     IOSurfaceLockOptions lock = upload ? 0 : kIOSurfaceLockReadOnly;
     if (_surface && IOSurfaceLock(_surface, lock, NULL) != KERN_SUCCESS)
         return NO;
-    uint8_t *base = _surface ? IOSurfaceGetBaseAddress(_surface) : _linearBuffer.contents;
+    uint8_t *base = _surface ? self.iosurfaceBaseAddress : _linearBuffer.contents;
     if (base && !_surface) base += _bufferOffset;
     NSUInteger targetPitch = _surface ? _surfaceRowPitch : _bufferBytesPerRow;
     if (base) {
         for (NSUInteger y = 0; y < region.size.height; y++) {
-            void *target = base + (region.origin.y + y) * targetPitch + region.origin.x * 4;
+            void *target = base + (region.origin.y + y) * targetPitch + region.origin.x * bytesPerPixel;
             void *source = (uint8_t *)bytes + y * pitch;
-            if (upload) memmove(target, source, region.size.width * 4);
-            else memmove(source, target, region.size.width * 4);
+            copySurfaceRow(upload ? target : source, upload ? source : target,
+                           region.size.width * bytesPerPixel, _surfaceFormat, _pixelFormat, upload);
         }
     }
     if (_surface && IOSurfaceUnlock(_surface, lock, NULL) != KERN_SUCCESS)
@@ -520,16 +607,13 @@ nvdBytesPerPixel(MTLPixelFormat fmt)
     // color formats. Preserve the descriptor's public storage-mode metadata.
     // The C597 sampler consumes nvd_nil_linear_texture_descriptor. A CPU
     // shadow of a block-linear allocation cannot supply its texture data.
-    BOOL sampled = device.backend->ops->linear_color_sampling &&
-        ((descriptor.usage & ~MTLTextureUsagePixelFormatView) == MTLTextureUsageShaderRead || descriptor.usage == MTLTextureUsageUnknown);
-    if (((descriptor.usage & MTLTextureUsageRenderTarget) || sampled) &&
-        descriptor.textureType == MTLTextureType2D &&
-        (descriptor.pixelFormat == MTLPixelFormatRGBA8Unorm || descriptor.pixelFormat == MTLPixelFormatBGRA8Unorm) &&
-        descriptor.width && descriptor.width <= 16384 && descriptor.height && descriptor.height <= 16384 &&
+    uint32_t linearBytes = nvd_linear_texel_bytes(descriptor.pixelFormat);
+    if (((descriptor.usage & MTLTextureUsageRenderTarget) || device.backend->ops->linear_color_sampling) &&
+        descriptor.textureType == MTLTextureType2D && linearBytes &&
         descriptor.depth == 1 && descriptor.arrayLength == 1 &&
         descriptor.mipmapLevelCount == 1 && descriptor.sampleCount == 1 &&
         descriptor.storageMode != MTLStorageModeMemoryless) {
-        NSUInteger pitch = (descriptor.width * 4 + 127) & ~(NSUInteger)127;
+        NSUInteger pitch = (descriptor.width * linearBytes + 127) & ~(NSUInteger)127;
         NVDMTLBuffer *buffer = (NVDMTLBuffer *)[device newBufferWithLength:pitch * descriptor.height
             options:MTLResourceStorageModeShared];
         self = [self initWithBuffer:buffer descriptor:descriptor offset:0 bytesPerRow:pitch];
@@ -737,6 +821,8 @@ static MTLPixelFormat viewFormatGroup(MTLPixelFormat format)
     view->_bufferBytesPerRow = _bufferBytesPerRow;
     view->_deviceAllocated = _deviceAllocated;
     if (_surface) view->_surface = (IOSurfaceRef)CFRetain(_surface);
+    view->_surfacePlane = _surfacePlane;
+    view->_surfaceFormat = _surfaceFormat;
     view->_surfaceRowPitch = _surfaceRowPitch;
     view->_textureType = type;
     view->_pixelFormat = format;

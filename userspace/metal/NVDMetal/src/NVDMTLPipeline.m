@@ -341,8 +341,8 @@ static NSString *vertexLayout(MTLVertexDescriptor *descriptor, const nvd_shader_
             d.vertexFunction.device == device, d.fragmentFunction.device == device];
     else if (d.rasterSampleCount != 1 || d.depthAttachmentPixelFormat != MTLPixelFormatInvalid ||
         d.stencilAttachmentPixelFormat != MTLPixelFormatInvalid || color.writeMask != MTLColorWriteMaskAll ||
-        (color.pixelFormat != MTLPixelFormatRGBA8Unorm && color.pixelFormat != MTLPixelFormatBGRA8Unorm))
-        failure = @"Graphics requires one single-sample RGBA8/BGRA8 target with all color channels enabled and no depth or stencil";
+        !nvd_nil_color_target(color.pixelFormat))
+        failure = @"Graphics requires one supported single-sample color target with all color channels enabled and no depth or stencil";
     else if (color.blendingEnabled &&
         (color.rgbBlendOperation != MTLBlendOperationAdd || color.alphaBlendOperation != MTLBlendOperationAdd ||
          color.sourceRGBBlendFactor != MTLBlendFactorOne || color.sourceAlphaBlendFactor != MTLBlendFactorOne ||

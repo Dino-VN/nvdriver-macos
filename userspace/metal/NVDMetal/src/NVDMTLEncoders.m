@@ -21,12 +21,21 @@ typedef struct {
     uint32_t textureMask, samplerMask;
 } NVDSampleState;
 
+// MTLTexture.h: restrict operations only when public access flags are
+// specified. Preserve private usage bits on the texture for framework queries.
+static BOOL allowsTextureAccess(MTLTextureUsage usage, MTLTextureUsage required)
+{
+    MTLTextureUsage access = usage & (MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite |
+                                       MTLTextureUsageRenderTarget | MTLTextureUsageShaderAtomic);
+    return !access || (access & required);
+}
+
 static void bindSampleTexture(NVDSampleState *state, NVDMTLCommandBuffer *command,
                               id<MTLTexture> texture, NSUInteger index)
 {
     if (index >= NVD_MAX_TEXTURE_BINDINGS || (texture &&
         (![texture isKindOfClass:NVDMTLTexture.class] || texture.device != command.device ||
-         (texture.usage && !(texture.usage & MTLTextureUsageShaderRead))))) {
+         !allowsTextureAccess(texture.usage, MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite)))) {
         [command rejectEncoding];
         return;
     }
@@ -65,16 +74,13 @@ static BOOL snapshotSamples(NVDSampleState *state, NVDMTLCommandBuffer *command,
         if (!t.linearBuffer || (t.iosurface && ![command useIOSurfaceSampleTexture:t]))
             return NO;
         MTLPixelFormat f = t.pixelFormat;
-        BOOL srgb = f == MTLPixelFormatRGBA8Unorm_sRGB || f == MTLPixelFormatBGRA8Unorm_sRGB;
-        if (t.textureType != MTLTextureType2D ||
-            (!srgb && f != MTLPixelFormatBGRA8Unorm && f != MTLPixelFormatRGBA8Unorm)) return NO;
+        if (t.textureType != MTLTextureType2D || !nvd_linear_texel_bytes(f)) return NO;
         MTLTextureSwizzleChannels swizzle = t.swizzle;
         out->textures[i] = (nvd_texture_binding_t){
             .buffer = t.linearBuffer.backendBuffer, .offset = t.bufferOffset,
             .width = (uint32_t)t.width, .height = (uint32_t)t.height,
             .row_pitch = (uint32_t)t.linearRowPitch,
-            .bgra = f == MTLPixelFormatBGRA8Unorm || f == MTLPixelFormatBGRA8Unorm_sRGB,
-            .srgb = srgb, .swizzle = {swizzle.red, swizzle.green, swizzle.blue, swizzle.alpha},
+            .pixel_format = (uint32_t)f, .swizzle = {swizzle.red, swizzle.green, swizzle.blue, swizzle.alpha},
         };
     }
     for (uint32_t mask = state->samplerMask; mask; mask &= mask - 1) {
@@ -701,7 +707,7 @@ enum { VertexTextures = 128 };
     if (![a.texture isKindOfClass:[NVDMTLTexture class]]) { [super endEncoding]; return nil; }
     NVDMTLTexture *texture = (NVDMTLTexture *)a.texture;
     if (!texture.linearBuffer || texture.textureType != MTLTextureType2D ||
-        (texture.pixelFormat != MTLPixelFormatBGRA8Unorm && texture.pixelFormat != MTLPixelFormatRGBA8Unorm) ||
+        !nvd_nil_color_target(texture.pixelFormat) ||
         texture.device != commandBuffer.device || a.level || a.slice || a.depthPlane ||
         a.resolveTexture || d.depthAttachment.texture || d.stencilAttachment.texture ||
         (a.loadAction != MTLLoadActionClear && a.loadAction != MTLLoadActionLoad &&
@@ -710,7 +716,7 @@ enum { VertexTextures = 128 };
         { [super endEncoding]; return nil; }
     for (unsigned i = 1; i < 8; i++) if (d.colorAttachments[i].texture) { [super endEncoding]; return nil; }
     // CAMetalLayer on 25G342 uses the default usage for BGRA8 IOSurface drawables.
-    if (texture.usage != MTLTextureUsageUnknown && !(texture.usage & MTLTextureUsageRenderTarget)) {
+    if (!allowsTextureAccess(texture.usage, MTLTextureUsageRenderTarget)) {
         [super endEncoding];
         return nil;
     }
@@ -734,7 +740,7 @@ enum { VertexTextures = 128 };
     cmd.u.clear_color.width = (uint32_t)texture.width;
     cmd.u.clear_color.height = (uint32_t)texture.height;
     cmd.u.clear_color.row_pitch = (uint32_t)texture.linearRowPitch;
-    cmd.u.clear_color.bgra = texture.pixelFormat == MTLPixelFormatBGRA8Unorm;
+    cmd.u.clear_color.pixel_format = (uint32_t)texture.pixelFormat;
     cmd.u.clear_color.color[0] = a.clearColor.red;
     cmd.u.clear_color.color[1] = a.clearColor.green;
     cmd.u.clear_color.color[2] = a.clearColor.blue;
@@ -1079,7 +1085,7 @@ enum { VertexTextures = 128 };
     cmd.u.draw.target = (nvd_cmd_clear_color_t){ .buffer = _renderTarget.linearBuffer.backendBuffer,
         .offset = _renderTarget.bufferOffset, .width = (uint32_t)_renderTarget.width,
         .height = (uint32_t)_renderTarget.height, .row_pitch = (uint32_t)_renderTarget.linearRowPitch,
-        .bgra = _renderTarget.pixelFormat == MTLPixelFormatBGRA8Unorm };
+        .pixel_format = (uint32_t)_renderTarget.pixelFormat };
     cmd.u.draw.triangle_strip = type == MTLPrimitiveTypeTriangleStrip;
     cmd.u.draw.state = _state;
     cmd.u.draw.vertex = _renderPipeline.vertexShader;

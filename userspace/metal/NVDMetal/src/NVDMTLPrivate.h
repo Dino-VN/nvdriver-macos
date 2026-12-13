@@ -241,6 +241,7 @@ NS_ASSUME_NONNULL_BEGIN
 - (BOOL)validRegion:(MTLRegion)region level:(NSUInteger)level slice:(NSUInteger)slice;
 - (BOOL)transfer:(MTLRegion)region level:(NSUInteger)level slice:(NSUInteger)slice
            bytes:(void *)bytes row:(NSUInteger)row image:(NSUInteger)image upload:(BOOL)upload;
+- (nullable void *)iosurfaceBaseAddress;
 - (void)storeToLockedIOSurface;
 - (BOOL)loadFromIOSurface;
 - (BOOL)prepareLockedIOSurfaceSource;

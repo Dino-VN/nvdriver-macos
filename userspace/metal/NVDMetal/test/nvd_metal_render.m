@@ -13,6 +13,8 @@
 
 @protocol NVDRenderProbeDevice <MTLDevice>
 + (instancetype)newOfflineRmapiDevice;
+- (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)descriptor iosurface:(IOSurfaceRef)surface
+                                    plane:(NSUInteger)plane slice:(NSUInteger)slice;
 - (instancetype)initWithBackend:(nvd_backend_t *)backend ownsBackend:(BOOL)owns;
 - (instancetype)initWithAcceleratorPort:(io_service_t)port;
 - (nvd_backend_t *)backend;
@@ -243,7 +245,7 @@ static int checkIOSurface(id<MTLDevice> device, id<MTLCommandQueue> queue, BOOL 
     // Two independently changing window surfaces, clipped to alternating
     // strips of the drawable. Inputs change after encoding on every frame.
     d.usage = MTLTextureUsageShaderWrite;
-    REQUIRE(![device newTextureWithDescriptor:d iosurface:surface plane:0], "FAIL: unsupported IOSurface usage\n");
+    REQUIRE([device newTextureWithDescriptor:d iosurface:surface plane:0], "FAIL: ShaderWrite IOSurface usage\n");
     d.usage = MTLTextureUsageShaderRead;
     id<MTLTexture> alias = [device newTextureWithDescriptor:d iosurface:surface plane:0];
     // Deliberately use a source pitch distinct from both the drawable's
@@ -470,6 +472,172 @@ static int checkIOSurface(id<MTLDevice> device, id<MTLCommandQueue> queue, BOOL 
     return 0;
 }
 
+static int checkClear(id<MTLCommandQueue> queue, id<MTLTexture> texture, MTLClearColor color)
+{
+    MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
+    pass.colorAttachments[0].texture = texture;
+    pass.colorAttachments[0].loadAction = MTLLoadActionClear;
+    pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+    pass.colorAttachments[0].clearColor = color;
+    id<MTLCommandBuffer> command = [queue commandBuffer];
+    id<MTLRenderCommandEncoder> encoder = [command renderCommandEncoderWithDescriptor:pass];
+    REQUIRE(encoder, "FAIL: clear encoder for format %lu usage %#lx\n", texture.pixelFormat, texture.usage);
+    [encoder endEncoding];
+    [command commit];
+    [command waitUntilCompleted];
+    REQUIRE(command.status == MTLCommandBufferStatusCompleted, "FAIL: clear %s\n",
+            command.error.localizedDescription.UTF8String);
+    return 0;
+}
+
+static int checkIOSurfaceDescriptorMatrix(id<NVDRenderProbeDevice> device, id<MTLCommandQueue> queue, void *bundle)
+{
+    NSDictionary *properties = @{
+        (__bridge NSString *)kIOSurfaceWidth: @54,
+        (__bridge NSString *)kIOSurfaceHeight: @54,
+        (__bridge NSString *)kIOSurfaceBytesPerElement: @4,
+        (__bridge NSString *)kIOSurfaceBytesPerRow: @256,
+        (__bridge NSString *)kIOSurfaceAllocSize: @16384,
+        (__bridge NSString *)kIOSurfacePixelFormat: @((uint32_t)'BGRA'),
+    };
+    id owner = CFBridgingRelease(IOSurfaceCreate((__bridge CFDictionaryRef)properties));
+    IOSurfaceRef surface = (__bridge IOSurfaceRef)owner;
+    REQUIRE(surface && IOSurfaceGetBytesPerRow(surface) == 256 && IOSurfaceGetAllocSize(surface) >= 16384,
+            "FAIL: 54x54 IOSurface layout\n");
+    REQUIRE(!IOSurfaceLock(surface, 0, NULL), "FAIL: matrix lock\n");
+    memset(IOSurfaceGetBaseAddress(surface), 0xa5, 16384);
+    REQUIRE(!IOSurfaceUnlock(surface, 0, NULL), "FAIL: matrix unlock\n");
+    MTLTextureDescriptor *d = [MTLTextureDescriptor
+        texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm width:54 height:54 mipmapped:NO];
+    const MTLTextureUsage usages[] = {0, 0x5, MTLTextureUsageShaderWrite, 0x10000,
+        MTLTextureUsageRenderTarget | MTLTextureUsagePixelFormatView | 0x20000, 0x10007};
+    for (NSNumber *mode in @[@(MTLStorageModePrivate), @(MTLStorageModeManaged), @(MTLStorageModeShared)])
+    for (NSNumber *format in @[@(MTLPixelFormatBGRA8Unorm), @(MTLPixelFormatBGRA8Unorm_sRGB)])
+    for (NSUInteger i = 0; i < sizeof(usages) / sizeof(usages[0]); i++) @autoreleasepool {
+        d.storageMode = mode.unsignedIntegerValue;
+        d.pixelFormat = format.unsignedIntegerValue;
+        d.usage = usages[i];
+        id<NVDStagedTexture> t = (id)[device newTextureWithDescriptor:d iosurface:surface plane:0];
+        REQUIRE(t && t.storageMode == d.storageMode && t.usage == usages[i] && t.pixelFormat == d.pixelFormat &&
+                t.width == 54 && t.height == 54 && t.iosurfacePlane == 0 && t.iosurface == surface &&
+                !t.buffer && t.linearBuffer.storageMode == MTLStorageModeShared && t.linearRowPitch == 256 &&
+                t.linearBuffer.contents && t.linearBuffer.contents != IOSurfaceGetBaseAddress(surface),
+                "FAIL: BGRA mode=%lu usage=%#lx format=%lu\n", d.storageMode, d.usage, d.pixelFormat);
+        if (d.usage == MTLTextureUsageShaderWrite) continue;
+        if (checkClear(queue, t, MTLClearColorMake(0.5, 0, 0, 1))) return 1;
+        REQUIRE(!IOSurfaceLock(surface, kIOSurfaceLockReadOnly, NULL), "FAIL: read lock\n");
+        const uint8_t *base = IOSurfaceGetBaseAddress(surface);
+        uint8_t expected[] = {0, 0, d.pixelFormat == MTLPixelFormatBGRA8Unorm ? 128 : 188, 255};
+        BOOL ok = YES;
+        for (NSUInteger k = 0; k < 16384; k++)
+            if (base[k] != (k / 256 < 54 && k % 256 < 216 ? expected[k % 4] : 0xa5)) { ok = NO; break; }
+        REQUIRE(!IOSurfaceUnlock(surface, kIOSurfaceLockReadOnly, NULL) && ok,
+                "FAIL: 54x54 color or padding format=%lu\n", d.pixelFormat);
+    }
+    REQUIRE([device newTextureWithDescriptor:d iosurface:surface plane:0 slice:0] &&
+            ![device newTextureWithDescriptor:d iosurface:surface plane:0 slice:1], "FAIL: slice forwarding\n");
+    d.width = 53;
+    REQUIRE(![device newTextureWithDescriptor:d iosurface:surface plane:0], "FAIL: mismatched width\n");
+    d.width = 54;
+    nvd_backend_t *(*reject)(uint32_t) = dlsym(bundle, "nvd_rmapi_backend_create_mock_rejecting_class");
+    const char *(*error)(void) = dlsym(bundle, "nvd_rmapi_backend_last_error");
+    REQUIRE(reject && error, "FAIL: mock fault injection unavailable\n");
+    // nvd_rmapi_backend.c NVD_RM_CLASS_MEMORY_SYSTEM. The next allocation must recover.
+    id<NVDRenderProbeDevice> failing = [[NSClassFromString(@"NVDMTLDevice") alloc]
+        initWithBackend:reject(0x003e) ownsBackend:YES];
+    REQUIRE(failing && ![failing newTextureWithDescriptor:d iosurface:surface plane:0] &&
+            strstr(error(), "system memory allocation") && strstr(error(), "0x00000056"),
+            "FAIL: shared allocation rejection %s\n", error());
+    REQUIRE([failing newTextureWithDescriptor:d iosurface:surface plane:0], "FAIL: allocation retry\n");
+    puts("PASS: 36 staged 54x54 BGRA/sRGB descriptors, private/managed/shared, 0x5, ShaderWrite, SPI, padding, slice and RM failure/retry");
+    return 0;
+}
+
+static int checkSurfaceFormats(id<MTLDevice> device, id<MTLCommandQueue> queue, void *bundle)
+{
+    bool (*descriptor)(uint64_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t *) =
+        dlsym(bundle, "nvd_nil_linear_texture_descriptor");
+    // Expected bytes for opaque red per CoreVideo/CVPixelBuffer.h.
+    const struct { OSType code; MTLPixelFormat pixel; NSUInteger bytes; uint64_t red; } cases[] = {
+        {'RGBA', MTLPixelFormatRGBA8Unorm_sRGB, 4, 0xff0000ff},
+        {'RGhA', MTLPixelFormatRGBA16Float, 8, 0x3c00000000003c00ULL},
+        {'L008', MTLPixelFormatR8Unorm, 1, 255}, {'L008', MTLPixelFormatA8Unorm, 1, 255},
+        {'l10r', MTLPixelFormatBGR10A2Unorm, 4, 0xfff00000},
+        {'l10r', MTLPixelFormatRGB10A2Unorm, 4, 0xfff00000},
+        {'R10k', MTLPixelFormatRGB10A2Unorm, 4, 0xc0ff},
+        {'w30r', MTLPixelFormatBGR10A2Unorm, 4, 0x3ff00000},
+    };
+    for (unsigned i = 0; i < sizeof(cases)/sizeof(cases[0]); i++) @autoreleasepool {
+        NSUInteger bytes = cases[i].bytes;
+        NSDictionary *props = @{(__bridge NSString *)kIOSurfaceWidth:@37, (__bridge NSString *)kIOSurfaceHeight:@3,
+            (__bridge NSString *)kIOSurfaceBytesPerElement:@(bytes), (__bridge NSString *)kIOSurfaceBytesPerRow:@320,
+            (__bridge NSString *)kIOSurfacePixelFormat:@(cases[i].code)};
+        id owner = CFBridgingRelease(IOSurfaceCreate((__bridge CFDictionaryRef)props));
+        IOSurfaceRef s = (__bridge IOSurfaceRef)owner;
+        MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:cases[i].pixel
+            width:37 height:3 mipmapped:NO];
+        d.usage = 0x10007;
+        id<NVDStagedTexture> t = (id)[device newTextureWithDescriptor:d iosurface:s plane:0];
+        uint32_t tic[8];
+        REQUIRE(t && descriptor && descriptor(t.linearBuffer.gpuAddress, 37, 3, (uint32_t)t.linearRowPitch,
+                (uint32_t)d.pixelFormat, tic), "FAIL: format %u allocation or TIC\n", i);
+        if (checkClear(queue, t, MTLClearColorMake(1, 0, 0, 1))) return 1;
+        REQUIRE(!IOSurfaceLock(s, kIOSurfaceLockReadOnly, NULL), "FAIL: format lock\n");
+        const uint8_t *last = (uint8_t *)IOSurfaceGetBaseAddress(s) + 2 * IOSurfaceGetBytesPerRow(s) + 36 * bytes;
+        BOOL ok = !memcmp(last, &cases[i].red, bytes);
+        REQUIRE(!IOSurfaceUnlock(s, kIOSurfaceLockReadOnly, NULL) && ok, "FAIL: format %u clear\n", i);
+        id<MTLBuffer> out = [device newBufferWithLength:16 options:MTLResourceStorageModeShared];
+        memset(out.contents, 0xa5, 16);
+        id<MTLCommandBuffer> cmd = [queue commandBuffer];
+        id<MTLBlitCommandEncoder> blit = [cmd blitCommandEncoder];
+        [blit copyFromTexture:t sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(36, 2, 0)
+            sourceSize:MTLSizeMake(1, 1, 1) toBuffer:out destinationOffset:0 destinationBytesPerRow:bytes
+            destinationBytesPerImage:0];
+        [blit endEncoding]; [cmd commit]; [cmd waitUntilCompleted];
+        REQUIRE(cmd.status == MTLCommandBufferStatusCompleted && !memcmp(out.contents, t.linearBuffer.contents, bytes)
+                && ((uint8_t *)out.contents)[bytes] == 0xa5, "FAIL: format %u blit or guard\n", i);
+    }
+    puts("PASS: sRGB RGBA, half float, R8/A8 and packed 10-bit IOSurface clear, TIC and guarded blit");
+    return 0;
+}
+
+static int checkSurfacePlanes(id<MTLDevice> device, id<MTLCommandQueue> queue)
+{
+    for (NSUInteger count = 1; count <= 2; count++) @autoreleasepool {
+        NSMutableArray *planes = [NSMutableArray array];
+        for (NSUInteger i = 0; i < count; i++)
+            [planes addObject:@{(__bridge NSString *)kIOSurfacePlaneWidth:@5,
+                (__bridge NSString *)kIOSurfacePlaneHeight:@3, (__bridge NSString *)kIOSurfacePlaneBytesPerElement:@4,
+                (__bridge NSString *)kIOSurfacePlaneBytesPerRow:@64, (__bridge NSString *)kIOSurfacePlaneOffset:@(4096*(i+1)),
+                (__bridge NSString *)kIOSurfacePlaneSize:@4096}];
+        NSDictionary *props = @{(__bridge NSString *)kIOSurfaceWidth:@5, (__bridge NSString *)kIOSurfaceHeight:@3,
+            (__bridge NSString *)kIOSurfacePixelFormat:@((uint32_t)'BGRA'), (__bridge NSString *)kIOSurfaceAllocSize:@12288,
+            (__bridge NSString *)kIOSurfacePlaneInfo:planes};
+        id owner = CFBridgingRelease(IOSurfaceCreate((__bridge CFDictionaryRef)props));
+        IOSurfaceRef s = (__bridge IOSurfaceRef)owner;
+        REQUIRE(s && IOSurfaceGetPlaneCount(s) == count && !IOSurfaceLock(s, 0, NULL), "FAIL: plane creation\n");
+        uint8_t *base = IOSurfaceGetBaseAddress(s);
+        memset(base, 0x5a, 12288);
+        REQUIRE(!IOSurfaceUnlock(s, 0, NULL), "FAIL: plane unlock\n");
+        MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+            width:5 height:3 mipmapped:NO];
+        d.usage = 0x5;
+        id<MTLTexture> t = [device newTextureWithDescriptor:d iosurface:s plane:count-1];
+        REQUIRE(t && t.iosurfacePlane == count-1 && ![device newTextureWithDescriptor:d iosurface:s plane:count],
+                "FAIL: plane metadata\n");
+        if (checkClear(queue, t, MTLClearColorMake(1, 1, 1, 1))) return 1;
+        REQUIRE(!IOSurfaceLock(s, kIOSurfaceLockReadOnly, NULL), "FAIL: plane lock\n");
+        BOOL ok = YES;
+        for (NSUInteger k = 0; k < 12288; k++) {
+            NSUInteger offset = k - count * 4096;
+            if (base[k] != (offset < 192 && offset % 64 < 20 ? 0xff : 0x5a)) { ok = NO; break; }
+        }
+        REQUIRE(!IOSurfaceUnlock(s, kIOSurfaceLockReadOnly, NULL) && ok, "FAIL: plane offset or padding\n");
+    }
+    puts("PASS: explicit one- and two-plane offsets, untouched neighbors and padding");
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     if (argc != 3 || (strcmp(argv[1], "--offline") && strcmp(argv[1], "--live") &&
@@ -602,6 +770,10 @@ int main(int argc, char **argv)
         printf("PASS: %s C597 RGBA/BGRA clear, pixel readback, guards and rejected draws; submissions=2 timeouts=0\n",
             live ? "LIVE GPU" : "OFFLINE encoding/mock");
         if (!live) printf("GPU rendering NOT tested; WindowServer acceleration NOT tested\n");
+        if (!strcmp(argv[1], "--offline-iosurface") &&
+            (checkIOSurfaceDescriptorMatrix(device, queue, bundle) || checkSurfaceFormats(device, queue, bundle) ||
+             checkSurfacePlanes(device, queue)))
+            return 1;
         if (live || !strcmp(argv[1], "--offline-iosurface"))
             return checkIOSurface(device, queue, live, bundle);
         return 0;

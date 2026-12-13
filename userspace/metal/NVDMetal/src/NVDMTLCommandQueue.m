@@ -588,7 +588,7 @@
             break;
         }
         [locked addObject:texture];
-        if (!IOSurfaceGetBaseAddress(texture.iosurface)) {
+        if (!texture.iosurfaceBaseAddress) {
             ok = NO;
             break;
         }

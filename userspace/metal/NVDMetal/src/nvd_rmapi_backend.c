@@ -603,7 +603,9 @@ rmapi_map_dma(nvd_rmapi_backend_t *b, nvd_rmapi_gpu_alloc_t *mem)
         .h_client = b->h_client, .h_device = b->h_device,
         .h_dma = b->h_vaspace, .h_memory = mem->h_mem, .length = mem->alloc_size,
     };
-    if (nvd_rm_map_memory_dma(b->rm, &req) != NVD_RM_OK || !req.dma_offset) {
+    uint32_t status = nvd_rm_map_memory_dma(b->rm, &req);
+    if (status != NVD_RM_OK || !req.dma_offset) {
+        creation_error("GPU DMA mapping", status);
         rmapi_gpu_free(b, mem);
         return false;
     }
@@ -624,8 +626,10 @@ rmapi_gpu_alloc(nvd_rmapi_backend_t *b,
                 nvd_rmapi_gpu_alloc_t *out)
 {
     memset(out, 0, sizeof(*out));
-    if (b->quarantined)
+    if (b->quarantined) {
+        snprintf(g_backend_error, sizeof(g_backend_error), "RM session quarantined");
         return false;
+    }
     uint64_t alloc_sz = align_up_u64(size_bytes ? size_bytes : 4096ULL, 4096ULL);
 
     nvd_nv_memory_alloc_params_t mp;
@@ -645,7 +649,7 @@ rmapi_gpu_alloc(nvd_rmapi_backend_t *b,
     req.class_id = sysmem ? NVD_RM_CLASS_MEMORY_SYSTEM : NVD_RM_CLASS_MEMORY_LOCAL_USER;
     req.params_size = (uint32_t)sizeof(mp);
 
-    if (nvd_rm_alloc(b->rm, &req, &mp) != NVD_RM_OK)
+    if (!alloc_checked(b, &req, &mp, sysmem ? "system memory allocation" : "VRAM allocation"))
         return false;
 
     out->h_mem = req.h_new;
@@ -661,7 +665,9 @@ rmapi_gpu_alloc(nvd_rmapi_backend_t *b,
         mreq.length = alloc_sz;
 
         uint64_t va = 0, mapped_sz = 0;
-        if (nvd_rm_map_memory(b->rm, &mreq, &va, &mapped_sz) != NVD_RM_OK || va == 0) {
+        uint32_t status = nvd_rm_map_memory(b->rm, &mreq, &va, &mapped_sz);
+        if (status != NVD_RM_OK || !va) {
+            creation_error("CPU mapping", status);
             nvd_rm_free_t freq = { b->h_client, b->h_device, out->h_mem, 0 };
             (void)nvd_rm_free(b->rm, &freq);
             memset(out, 0, sizeof(*out));
@@ -773,8 +779,11 @@ rmapi_buffer_alloc(nvd_backend_t *base,
 {
     nvd_rmapi_backend_t *b = (nvd_rmapi_backend_t *)base;
     nvd_buffer_t *buf = calloc(1, sizeof(*buf));
-    if (!buf)
+    g_backend_error[0] = 0;
+    if (!buf) {
+        snprintf(g_backend_error, sizeof(g_backend_error), "buffer metadata allocation failed");
         return NULL;
+    }
 
     bool sysmem = (storage_mode != NVD_STORAGE_PRIVATE);
     bool map_cpu = !b->live_mode || sysmem || (initial_bytes != NULL);
@@ -1443,7 +1452,8 @@ validate_samples(nvd_backend_t *base, const nvd_sample_bindings_t *samples,
         const nvd_texture_binding_t *t = &samples->textures[__builtin_ctz(mask)];
         uint64_t span = (uint64_t)t->row_pitch * t->height;
         if (!t->buffer || t->buffer->owner != base || !t->width || !t->height ||
-            t->width > 16384 || t->height > 16384 || t->row_pitch < t->width * 4 ||
+            t->width > 16384 || t->height > 16384 || !nvd_linear_texel_bytes(t->pixel_format) ||
+            t->row_pitch < t->width * nvd_linear_texel_bytes(t->pixel_format) ||
             t->row_pitch >= (1U << 22) || (t->row_pitch & 31) ||
             t->offset > t->buffer->length || span > t->buffer->length - t->offset)
             return false;
@@ -1479,7 +1489,8 @@ encode_sample_pools(nvd_queue_t *q, const nvd_sample_bindings_t *samples,
         const nvd_texture_binding_t *t = &samples->textures[slot];
         pools->tic_max = NVD_AIR_SAMPLE_POOL_INDEX + slot;
         if (!nvd_nil_linear_view_descriptor(t->buffer->mem.gpu_va + t->offset,
-                t->width, t->height, t->row_pitch, t->bgra, t->srgb, t->swizzle, tic + NVD_DESCRIPTOR_WORDS * pools->tic_max))
+                t->width, t->height, t->row_pitch, t->pixel_format, t->swizzle,
+                tic + NVD_DESCRIPTOR_WORDS * pools->tic_max))
             return false;
     }
     for (uint32_t mask = samples->sampler_mask; mask; mask &= mask - 1) {
@@ -1605,7 +1616,9 @@ rmapi_submit(nvd_backend_t *base,
             const nvd_cmd_clear_color_t *c = &cmd->u.clear_color;
             uint64_t span = (uint64_t)c->row_pitch * c->height;
             valid = c->buffer && !c->buffer->imported_source && c->width && c->height && c->width <= 16384 && c->height <= 16384 &&
-                c->row_pitch >= c->width * 4 && c->row_pitch < (1U << 28) && !(c->row_pitch & 127) &&
+                nvd_nil_color_target(c->pixel_format) &&
+                c->row_pitch >= c->width * nvd_linear_texel_bytes(c->pixel_format) &&
+                c->row_pitch < (1U << 28) && !(c->row_pitch & 127) &&
                 c->offset <= c->buffer->length && span <= c->buffer->length - c->offset &&
                 !((c->buffer->mem.gpu_va + c->offset) & 127);
             for (unsigned i = 0; i < 4; i++) valid = valid && isfinite(c->color[i]);
@@ -1620,7 +1633,9 @@ rmapi_submit(nvd_backend_t *base,
                 d->params.first <= UINT32_MAX - d->params.count &&
                 resolve_vertex_fetch(d, &(nvd_vertex_fetch_t){0}) &&
                 c->buffer && !c->buffer->imported_source && c->width && c->height && c->width <= 16384 && c->height <= 16384 &&
-                c->row_pitch >= c->width * 4 && c->row_pitch < (1U << 28) && !(c->row_pitch & 127) &&
+                nvd_nil_color_target(c->pixel_format) &&
+                c->row_pitch >= c->width * nvd_linear_texel_bytes(c->pixel_format) &&
+                c->row_pitch < (1U << 28) && !(c->row_pitch & 127) &&
                 c->offset <= c->buffer->length && span <= c->buffer->length - c->offset &&
                 !((c->buffer->mem.gpu_va + c->offset) & 127);
             valid = valid && d->state.scissor_count <= NVD_MAX_VIEWPORTS;
@@ -1863,7 +1878,7 @@ rmapi_submit(nvd_backend_t *base,
         case NVD_CMD_CLEAR_COLOR: {
             const nvd_cmd_clear_color_t *c = &cmd->u.clear_color;
             if (!nvd_pushbuf_emit_3d_clear(&pb, c->buffer->mem.gpu_va + c->offset,
-                    c->width, c->height, c->row_pitch, c->bgra, c->color)) {
+                    c->width, c->height, c->row_pitch, c->pixel_format, c->color)) {
                 pthread_mutex_unlock(&b->lock);
                 return NVD_RMAPI_ERROR_INVALID_COMMAND;
             }
@@ -1887,7 +1902,7 @@ rmapi_submit(nvd_backend_t *base,
             const nvd_cmd_clear_color_t *c = &d->target;
             nvd_vertex_fetch_t fetch = {.zero_page = q->ring.gpu_va + NVD_Q_OFF_ZERO_PAGE};
             if (!resolve_vertex_fetch(d, &fetch) || !nvd_pushbuf_emit_3d_draw(&pb, c->buffer->mem.gpu_va + c->offset,
-                    c->width, c->height, c->row_pitch, c->bgra,
+                    c->width, c->height, c->row_pitch, c->pixel_format,
                     d->vertex->code_mem.gpu_va, d->fragment->code_mem.gpu_va,
                     d->vertex->info.num_gprs, d->fragment->info.num_gprs,
                     cbva[0], cbva[1], &d->params, &fetch,
@@ -1946,12 +1961,13 @@ rmapi_submit(nvd_backend_t *base,
                     memset((uint8_t *)f->dst->mem.cpu_ptr + f->offset, f->value, (size_t)f->size);
             } else if (cmds[i].type == NVD_CMD_CLEAR_COLOR) {
                 const nvd_cmd_clear_color_t *c = &cmds[i].u.clear_color;
-                uint8_t rgba[4];
-                for (unsigned k = 0; k < 4; k++) rgba[k] = (uint8_t)lrintf(fminf(1, fmaxf(0, c->color[k])) * 255);
-                if (c->bgra) { uint8_t r = rgba[0]; rgba[0] = rgba[2]; rgba[2] = r; }
+                uint8_t pixel[8];
+                uint32_t bytes = nvd_linear_texel_bytes(c->pixel_format);
+                nvd_pack_clear_color(c->pixel_format, c->color, pixel);
                 for (unsigned y = 0; y < c->height; y++)
                     for (unsigned x = 0; x < c->width; x++)
-                        memcpy((uint8_t *)c->buffer->mem.cpu_ptr + c->offset + (uint64_t)y * c->row_pitch + x * 4, rgba, 4);
+                        memcpy((uint8_t *)c->buffer->mem.cpu_ptr + c->offset + (uint64_t)y * c->row_pitch +
+                               x * bytes, pixel, bytes);
             }
         }
         /* Offline RMAPI-mock mode: simulate immediate fence completion. */

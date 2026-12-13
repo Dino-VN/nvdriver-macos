@@ -179,14 +179,15 @@ nvd_pushbuf_init(nvd_pushbuf_t *pb, uint32_t *words, size_t capacity_dwords)
 
 static bool
 emit_3d_target(nvd_pushbuf_t *pb, uint64_t va, uint32_t width,
-                        uint32_t height, uint32_t pitch, bool bgra,
+                        uint32_t height, uint32_t pitch, uint32_t pixel_format,
                         const float color[4])
 {
     /* Mesa nvk_cmd_draw.c: linear render targets require 128-byte-aligned
      * base and pitch. In PITCH layout WIDTH is row pitch in bytes. */
-    if (!pb || !va || va >= (1ULL << 40) || (va & 127) ||
+    uint32_t format = nvd_nil_color_target(pixel_format);
+    if (!format || !pb || !va || va >= (1ULL << 40) || (va & 127) ||
         !width || !height || width > 16384 || height > 16384 ||
-        pitch < width * 4 || pitch >= (1U << 28) || (pitch & 127))
+        pitch < width * nvd_linear_texel_bytes(pixel_format) || pitch >= (1U << 28) || (pitch & 127))
         return false;
     if (va + (uint64_t)pitch * height > (1ULL << 40))
         return false;
@@ -204,9 +205,7 @@ emit_3d_target(nvd_pushbuf_t *pb, uint64_t va, uint32_t width,
         uint32_t rt[9] = {
             i ? 0 : va >> 32, i ? 0 : (uint32_t)va,
             i ? 64 : pitch, i ? 0 : height,
-            i ? NVC597_SET_COLOR_TARGET_FORMAT_V_DISABLED :
-                (bgra ? NVC597_SET_COLOR_TARGET_FORMAT_V_A8R8G8B8 :
-                        NVC597_SET_COLOR_TARGET_FORMAT_V_A8B8G8R8),
+            i ? NVC597_SET_COLOR_TARGET_FORMAT_V_DISABLED : format,
             NVDEF(NVC597, SET_COLOR_TARGET_MEMORY, LAYOUT, PITCH),
             1, 0, 0
         };
@@ -236,9 +235,9 @@ emit_3d_target(nvd_pushbuf_t *pb, uint64_t va, uint32_t width,
 
 bool
 nvd_pushbuf_emit_3d_clear(nvd_pushbuf_t *pb, uint64_t va, uint32_t width,
-                        uint32_t height, uint32_t pitch, bool bgra, const float color[4])
+                        uint32_t height, uint32_t pitch, uint32_t pixel_format, const float color[4])
 {
-    return color && emit_3d_target(pb, va, width, height, pitch, bgra, color);
+    return color && emit_3d_target(pb, va, width, height, pitch, pixel_format, color);
 }
 
 bool
@@ -433,7 +432,7 @@ emit_vertex_fetch(nvd_pushbuf_t *pb, const nvd_vertex_fetch_t *fetch, const nvd_
 
 bool
 nvd_pushbuf_emit_3d_draw(nvd_pushbuf_t *pb, uint64_t va, uint32_t width, uint32_t height,
-    uint32_t pitch, bool bgra, uint64_t vs, uint64_t fs, uint32_t vs_gprs, uint32_t fs_gprs,
+    uint32_t pitch, uint32_t pixel_format, uint64_t vs, uint64_t fs, uint32_t vs_gprs, uint32_t fs_gprs,
     uint64_t vs_cb, uint64_t fs_cb, const nvd_draw_params_t *draw, const nvd_vertex_fetch_t *fetch,
     bool triangle_strip, bool premultiplied_alpha, uint64_t checkpoint_va,
     const nvd_sample_pools_t *pools,
@@ -458,7 +457,7 @@ nvd_pushbuf_emit_3d_draw(nvd_pushbuf_t *pb, uint64_t va, uint32_t width, uint32_
         return false;
     if (checkpoint_va && ((checkpoint_va & 7) || checkpoint_va >= (1ULL << 40))) return false;
     if (!pb || pb->count > pb->capacity || pb->capacity - pb->count < 430) return false;
-    if (!emit_3d_target(pb, va, width, height, pitch, bgra, NULL)) return false;
+    if (!emit_3d_target(pb, va, width, height, pitch, pixel_format, NULL)) return false;
     if (checkpoint_va && !nvd_pushbuf_emit_gpfifo_sem_release(pb, checkpoint_va, 10, true, true)) return false;
     /* Mesa nvk_cmd_draw.c initial/dynamic state and nvk_shader.c::stage bind.
      * Triangle list/strip per clc597.h, no depth/stencil or multisampling. */

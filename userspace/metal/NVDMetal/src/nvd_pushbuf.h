@@ -194,7 +194,7 @@ bool nvd_mme_helper_self_test(void);
 /* Clear one 2D linear RGBA8/BGRA8 target. */
 bool nvd_pushbuf_emit_3d_clear(nvd_pushbuf_t *pb, uint64_t color_gpu_va,
                                uint32_t width, uint32_t height,
-                               uint32_t row_pitch, bool bgra,
+                               uint32_t row_pitch, uint32_t pixel_format,
                                const float clear_color[4]);
 /* Optional checkpoint VA uses host WFI releases: 10=target/clear complete,
  * 50=shader/raster state complete, 60=draw complete. Zero disables checkpoints. */
@@ -225,7 +225,7 @@ typedef struct nvd_vertex_fetch {
 bool nvd_pushbuf_emit_3d_barrier(nvd_pushbuf_t *pb);
 bool nvd_encode_sampler(const struct nvd_sampler_desc *sampler, uint32_t words[8]);
 bool nvd_pushbuf_emit_3d_draw(nvd_pushbuf_t *pb, uint64_t va, uint32_t width, uint32_t height,
-    uint32_t pitch, bool bgra, uint64_t vertex_header, uint64_t fragment_header,
+    uint32_t pitch, uint32_t pixel_format, uint64_t vertex_header, uint64_t fragment_header,
     uint32_t vertex_gprs, uint32_t fragment_gprs, uint64_t vertex_cb0, uint64_t fragment_cb0,
     const nvd_draw_params_t *draw, const nvd_vertex_fetch_t *fetch,
     bool triangle_strip, bool premultiplied_alpha, uint64_t checkpoint_va,

@@ -448,7 +448,7 @@ static uint64_t nvdTransferRate(io_service_t accelerator)
 
 - (NSUInteger)minimumLinearTextureAlignmentForPixelFormat:(MTLPixelFormat)format
 {
-    return (format == MTLPixelFormatRGBA8Unorm || format == MTLPixelFormatBGRA8Unorm) ? 128 : 0;
+    return nvd_linear_texel_bytes(format) ? 128 : 0;
 }
 
 - (nullable id<MTLSamplerState>)newSamplerStateWithDescriptor:(MTLSamplerDescriptor *)descriptor
@@ -501,6 +501,16 @@ static uint64_t nvdTransferRate(io_service_t accelerator)
                                              plane:(NSUInteger)plane
 {
     return [[NVDMTLTexture alloc] initWithNVDDevice:self descriptor:descriptor iosurface:surface plane:plane];
+}
+
+// Metal.framework 25G342 _MTLDevice, measured with method_getTypeEncoding:
+// @48@0:8@16^{__IOSurface=}24Q32Q40. Only single-slice textures are supported.
+- (nullable id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)descriptor
+                                         iosurface:(IOSurfaceRef)surface
+                                             plane:(NSUInteger)plane
+                                             slice:(NSUInteger)slice
+{
+    return slice == 0 ? [self newTextureWithDescriptor:descriptor iosurface:surface plane:plane] : nil;
 }
 
 // QuartzCore MetalContext::copy_image_to_texture asks for a tiled

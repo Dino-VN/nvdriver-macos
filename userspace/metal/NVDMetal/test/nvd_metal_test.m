@@ -265,8 +265,10 @@ static int test_heaps(id<MTLDevice> device)
         [t makeAliasable];
         [t makeAliasable];
         CHECK([t isAliasable] && !privateHeap.usedSize, "private texture release failed");
-        td.usage = MTLTextureUsageShaderWrite;
-        CHECK(![privateHeap newTextureWithDescriptor:td], "unsupported writable texture accepted");
+        td.usage = MTLTextureUsageShaderWrite | 0x10000;
+        td.pixelFormat = MTLPixelFormatBGRA8Unorm_sRGB;
+        id<MTLTexture> writable = [privateHeap newTextureWithDescriptor:td];
+        CHECK(writable && writable.usage == td.usage, "writable heap texture rejected or usage lost");
     }
     id<MTLBuffer> first = [privateHeap newBufferWithLength:256 options:gpuOnly];
     id<MTLBuffer> second = [privateHeap newBufferWithLength:256 options:gpuOnly];

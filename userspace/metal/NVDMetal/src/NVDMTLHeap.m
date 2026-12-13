@@ -34,7 +34,7 @@ static BOOL supportedOptions(MTLResourceOptions opts)
 
 static NSUInteger rowPitch(MTLTextureDescriptor *d)
 {
-    return roundUp(d.width * 4, 128);
+    return roundUp(d.width * nvd_linear_texel_bytes(d.pixelFormat), 128);
 }
 
 @implementation NVDMTLHeap {
@@ -60,8 +60,7 @@ static NSUInteger rowPitch(MTLTextureDescriptor *d)
     if (!d || d.textureType != MTLTextureType2D || !d.width || !d.height ||
         d.width > 16384 || d.height > 16384 || d.depth != 1 || d.arrayLength != 1 ||
         d.mipmapLevelCount != 1 || d.sampleCount != 1 ||
-        (d.pixelFormat != MTLPixelFormatRGBA8Unorm && d.pixelFormat != MTLPixelFormatBGRA8Unorm) ||
-        (d.usage & ~(MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget | MTLTextureUsagePixelFormatView)))
+        !nvd_linear_texel_bytes(d.pixelFormat))
         return (MTLSizeAndAlign){0};
     return [self bufferLayout:rowPitch(d) * d.height options:d.resourceOptions limit:limit];
 }

@@ -19,6 +19,7 @@
 
 /* Apple Metal MTLPixelFormat numeric values (MacOSX SDK MTLPixelFormat.h). */
 enum {
+    NVD_MTL_PF_A8Unorm           = 1,
     NVD_MTL_PF_R8Unorm           = 10,
     NVD_MTL_PF_R8Snorm           = 12,
     NVD_MTL_PF_R8Uint            = 13,
@@ -47,6 +48,8 @@ enum {
     NVD_MTL_PF_RGBA8Sint         = 74,
     NVD_MTL_PF_BGRA8Unorm        = 80,
     NVD_MTL_PF_BGRA8Unorm_sRGB   = 81,
+    NVD_MTL_PF_RGB10A2Unorm      = 90,
+    NVD_MTL_PF_BGR10A2Unorm      = 94,
     NVD_MTL_PF_RG32Uint          = 103,
     NVD_MTL_PF_RG32Sint          = 104,
     NVD_MTL_PF_RG32Float         = 105,
@@ -80,6 +83,9 @@ static enum pipe_format
 mtl_pixel_format_to_pipe(uint32_t mtl_fmt)
 {
     switch (mtl_fmt) {
+    case NVD_MTL_PF_A8Unorm:         return PIPE_FORMAT_A8_UNORM;
+    case NVD_MTL_PF_RGB10A2Unorm:    return PIPE_FORMAT_R10G10B10A2_UNORM;
+    case NVD_MTL_PF_BGR10A2Unorm:    return PIPE_FORMAT_B10G10R10A2_UNORM;
     case NVD_MTL_PF_R8Unorm:         return PIPE_FORMAT_R8_UNORM;
     case NVD_MTL_PF_R8Snorm:         return PIPE_FORMAT_R8_SNORM;
     case NVD_MTL_PF_R8Uint:          return PIPE_FORMAT_R8_UINT;
@@ -232,28 +238,57 @@ nvd_nil_compute_layout(const nvd_texture_desc_t *desc,
     return true;
 }
 
+uint32_t
+nvd_linear_texel_bytes(uint32_t pixel_format)
+{
+    switch (pixel_format) {
+    case NVD_MTL_PF_A8Unorm: case NVD_MTL_PF_R8Unorm:
+    case NVD_MTL_PF_RGBA8Unorm: case NVD_MTL_PF_RGBA8Unorm_sRGB:
+    case NVD_MTL_PF_BGRA8Unorm: case NVD_MTL_PF_BGRA8Unorm_sRGB:
+    case NVD_MTL_PF_RGB10A2Unorm: case NVD_MTL_PF_BGR10A2Unorm:
+    case NVD_MTL_PF_RGBA16Float:
+        return util_format_get_blocksize(mtl_pixel_format_to_pipe(pixel_format));
+    default: return 0;
+    }
+}
+
+/* Mesa nouveau/nil/nil_formats.csv and format.rs supply the C597 target
+ * format. Use the same pipe format for offline clear readback and TICs. */
+uint32_t
+nvd_nil_color_target(uint32_t pixel_format)
+{
+    enum pipe_format f = mtl_pixel_format_to_pipe(pixel_format);
+    return nvd_linear_texel_bytes(pixel_format) && nil_format_supports_color_targets(&turing_tu106, f)
+        ? nil_format_to_color_target(f) : 0;
+}
+
+void
+nvd_pack_clear_color(uint32_t pixel_format, const float color[4], uint8_t pixel[8])
+{
+    util_format_pack_rgba(mtl_pixel_format_to_pipe(pixel_format), pixel, color, 1);
+}
+
 bool
 nvd_nil_linear_texture_descriptor(uint64_t gpu_va, uint32_t width, uint32_t height,
-                                  uint32_t pitch, bool bgra, uint32_t words[8])
+                                  uint32_t pitch, uint32_t pixel_format, uint32_t words[8])
 {
-    return nvd_nil_linear_view_descriptor(gpu_va, width, height, pitch, bgra, false, NULL, words);
+    return nvd_nil_linear_view_descriptor(gpu_va, width, height, pitch, pixel_format, NULL, words);
 }
 
 bool
 nvd_nil_linear_view_descriptor(uint64_t gpu_va, uint32_t width, uint32_t height,
-                                  uint32_t pitch, bool bgra, bool srgb, const uint8_t swizzle[4],
+                                  uint32_t pitch, uint32_t pixel_format, const uint8_t swizzle[4],
                                   uint32_t words[8])
 {
     /* nil/image.rs::new_linear and nil/descriptor.rs::nvcb97_fill_image_view_desc. */
-    if (!words || !gpu_va || (gpu_va & 31) || gpu_va >= (1ULL << 40) ||
+    uint32_t bytes = nvd_linear_texel_bytes(pixel_format);
+    if (!bytes || !words || !gpu_va || (gpu_va & 31) || gpu_va >= (1ULL << 40) ||
         !width || !height || width > 16384 || height > 16384 ||
-        (pitch & 31) || pitch < width * 4 || pitch >= (1U << 22))
+        (pitch & 31) || pitch < width * bytes || pitch >= (1U << 22) ||
+        (uint64_t)pitch * height > (1ULL << 40) - gpu_va)
         return false;
 
-    struct nil_format format = nil_format(bgra ? PIPE_FORMAT_B8G8R8A8_UNORM :
-                                                 PIPE_FORMAT_R8G8B8A8_UNORM);
-    if (srgb)
-        format = nil_format(bgra ? PIPE_FORMAT_B8G8R8A8_SRGB : PIPE_FORMAT_R8G8B8A8_SRGB);
+    struct nil_format format = nil_format(mtl_pixel_format_to_pipe(pixel_format));
     struct nil_image_init_info info = {
         .dim = NIL_IMAGE_DIM_2D,
         .format = format,

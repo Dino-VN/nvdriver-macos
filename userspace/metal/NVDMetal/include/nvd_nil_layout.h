@@ -43,11 +43,16 @@ bool nvd_nil_compute_layout(const nvd_texture_desc_t *desc,
                             bool linear,
                             nvd_nil_layout_t *out_layout);
 
+/* Linear color subset. Pixel formats use the SDK MTLPixelFormat values. */
+uint32_t nvd_linear_texel_bytes(uint32_t pixel_format);
+uint32_t nvd_nil_color_target(uint32_t pixel_format);
+void nvd_pack_clear_color(uint32_t pixel_format, const float color[4], uint8_t pixel[8]);
+
 /* Encode a single-level normalized 2D texture view over linear GPU memory. */
 bool nvd_nil_linear_texture_descriptor(uint64_t gpu_va, uint32_t width, uint32_t height,
-                                       uint32_t pitch, bool bgra, uint32_t words[8]);
+                                       uint32_t pitch, uint32_t pixel_format, uint32_t words[8]);
 bool nvd_nil_linear_view_descriptor(uint64_t gpu_va, uint32_t width, uint32_t height,
-                                    uint32_t pitch, bool bgra, bool srgb, const uint8_t swizzle[4],
+                                    uint32_t pitch, uint32_t pixel_format, const uint8_t swizzle[4],
                                     uint32_t words[8]);
 
 #ifdef __cplusplus

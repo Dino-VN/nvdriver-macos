@@ -1,4 +1,6 @@
-# RenderBox NULL encoder regression
+# RenderBox encoder and depth/stencil regressions
+
+## NULL encoder
 
 On 25G342 the SecurityAgent report from 2026-12-13 10:36:08 matches
 RenderBox 7.4.25 UUID E86B1DB1-98C5-3EAD-9A40-01A8C92A8FC5.
@@ -29,6 +31,20 @@ no missing matches or mismatched protocol encodings.
 | Command buffer | 20 | Decline optional debug encoding. Report submission status for the event-aware queue. |
 | Device | 30 | Decline unsupported no-copy texture imports without consuming caller storage |
 
+## Depth/stencil state creation
+
+The reported 2026-12-13 11:07:24 SecurityAgent abort on 25G342 reached
+`RB::Device::depth_stencil_state`. NVDMetal returned nil for depth writes,
+non-Always comparisons or active stencil operations. It now copies the
+depth settings and both stencil faces at creation. The encoder tracks
+the binding independently of the stencil references. Color-only draws
+keep both tests and depth writes disabled.
+
+Pipeline creation accepts depth and stencil format declarations for the
+device's supported formats. Passes with actual depth or stencil textures
+still fail before submission. Sampler comparison filtering is a separate
+feature and remains unsupported.
+
 ## Offline verification
 
 Both `bash tools/build-metal.sh` and `bash tools/build-metal-test-app.sh` passed.
@@ -37,7 +53,10 @@ IOKit opens except for IOSurfaceRootUserClient in the IOSurface test.
 
 - `nvd-metal-test` checked cached IMPs and their ABIs, called the scissor
   IMP directly and verified that rejected batches suppress earlier clears.
-- `nvd-metal-triangle --offline` checked texture and sampler descriptor slots.
+  It also checked all eight depth comparisons, writes, two-sided stencil
+  snapshots, color clears and foreign-device rejection.
+- `nvd-metal-triangle --offline` checked pipeline formats, stencil references
+  across bind and reset, disabled tests and writes, and texture and sampler slots.
 - `nvd-metal-render --offline`, `nvd-metal-render --offline-iosurface`,
   `NVDMetalTest --offline`, `nvd-metal-compute --offline` and
   `nvd-metal-graphics-compiler` passed.

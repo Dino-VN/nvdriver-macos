@@ -138,10 +138,11 @@ NS_ASSUME_NONNULL_BEGIN
                      maxCommandBufferCount:(NSUInteger)maxCount;
 @end
 
-// The renderer currently accepts only states which leave depth and stencil
-// disabled. Such a state requires no hardware methods beyond the existing
-// color-only pipeline initialization.
 @interface NVDMTLDepthStencilState : NSObject <MTLDepthStencilState>
+@property (nonatomic, readonly) BOOL depthWriteEnabled;
+@property (nonatomic, readonly) MTLCompareFunction depthCompareFunction;
+@property (nonatomic, readonly, nullable) MTLStencilDescriptor *frontFaceStencil;
+@property (nonatomic, readonly, nullable) MTLStencilDescriptor *backFaceStencil;
 - (nullable instancetype)initWithDevice:(NVDMTLDevice *)device
                             descriptor:(MTLDepthStencilDescriptor *)descriptor;
 @end
@@ -179,6 +180,8 @@ NS_ASSUME_NONNULL_BEGIN
 @property (nonatomic, readonly) nvd_shader_t *vertexShader;
 @property (nonatomic, readonly) nvd_shader_t *fragmentShader;
 @property (nonatomic, readonly) MTLPixelFormat pixelFormat;
+@property (nonatomic, readonly) MTLPixelFormat depthAttachmentPixelFormat;
+@property (nonatomic, readonly) MTLPixelFormat stencilAttachmentPixelFormat;
 @property (nonatomic, readonly) BOOL premultipliedAlpha;
 @property (nonatomic, readonly) nvd_vertex_layout_t vertexLayout;
 - (nullable instancetype)initWithDevice:(NVDMTLDevice *)device descriptor:(MTLRenderPipelineDescriptor *)descriptor

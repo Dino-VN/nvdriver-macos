@@ -223,33 +223,32 @@
 
 @end
 
-static BOOL stencilLeavesColorOnlyPass(MTLStencilDescriptor *stencil)
-{
-    return !stencil || (stencil.stencilCompareFunction == MTLCompareFunctionAlways &&
-        stencil.stencilFailureOperation == MTLStencilOperationKeep &&
-        stencil.depthFailureOperation == MTLStencilOperationKeep &&
-        stencil.depthStencilPassOperation == MTLStencilOperationKeep);
-}
-
 @implementation NVDMTLDepthStencilState {
     NVDMTLDevice *_device;
     NSString *_label;
 }
+
 - (nullable instancetype)initWithDevice:(NVDMTLDevice *)device
                             descriptor:(MTLDepthStencilDescriptor *)descriptor
 {
+    if (!device || !descriptor)
+        return nil;
     self = [super init];
-    if (!self || !device || !descriptor || descriptor.depthWriteEnabled ||
-        descriptor.depthCompareFunction != MTLCompareFunctionAlways ||
-        !stencilLeavesColorOnlyPass(descriptor.frontFaceStencil) ||
-        !stencilLeavesColorOnlyPass(descriptor.backFaceStencil))
+    if (!self)
         return nil;
     _device = device;
     _label = [descriptor.label copy];
+    _depthWriteEnabled = descriptor.depthWriteEnabled;
+    _depthCompareFunction = descriptor.depthCompareFunction;
+    // MTLDepthStencil.h exposes mutable, independently configurable faces.
+    _frontFaceStencil = [descriptor.frontFaceStencil copy];
+    _backFaceStencil = [descriptor.backFaceStencil copy];
     return self;
 }
 - (id<MTLDevice>)device { return _device; }
 - (NSString *)label { return _label; }
+// Direct binding only, as for NVDMTLSamplerState.
+- (MTLResourceID)gpuResourceID { return (MTLResourceID){0}; }
 @end
 
 // Metal.framework/Headers/MTLVertexDescriptor.h. Normalized components
@@ -309,6 +308,16 @@ static NSString *vertexLayout(MTLVertexDescriptor *descriptor, const nvd_shader_
     return nil;
 }
 
+// MTLPixelFormat.h groups the depth and stencil aspects. NVDMTLDevice
+// advertises no Depth24Stencil8 support. Actual textures are checked at pass creation.
+static BOOL validDepthStencilFormats(MTLPixelFormat depth, MTLPixelFormat stencil)
+{
+    return (depth == MTLPixelFormatInvalid || depth == MTLPixelFormatDepth16Unorm ||
+            depth == MTLPixelFormatDepth32Float || depth == MTLPixelFormatDepth32Float_Stencil8) &&
+           (stencil == MTLPixelFormatInvalid || stencil == MTLPixelFormatStencil8 ||
+            stencil == MTLPixelFormatX32_Stencil8 || stencil == MTLPixelFormatDepth32Float_Stencil8);
+}
+
 @implementation NVDMTLRenderPipelineState {
     NVDMTLDevice *_device;
     NSString *_label;
@@ -339,10 +348,11 @@ static NSString *vertexLayout(MTLVertexDescriptor *descriptor, const nvd_shader_
             NSStringFromClass(d.vertexFunction.class), (unsigned long)d.vertexFunction.functionType,
             NSStringFromClass(d.fragmentFunction.class), (unsigned long)d.fragmentFunction.functionType,
             d.vertexFunction.device == device, d.fragmentFunction.device == device];
-    else if (d.rasterSampleCount != 1 || d.depthAttachmentPixelFormat != MTLPixelFormatInvalid ||
-        d.stencilAttachmentPixelFormat != MTLPixelFormatInvalid || color.writeMask != MTLColorWriteMaskAll ||
+    else if (d.rasterSampleCount != 1 || color.writeMask != MTLColorWriteMaskAll ||
         !nvd_nil_color_target(color.pixelFormat))
-        failure = @"Graphics requires one supported single-sample color target with all color channels enabled and no depth or stencil";
+        failure = @"Graphics requires one supported single-sample color target with all color channels enabled";
+    else if (!validDepthStencilFormats(d.depthAttachmentPixelFormat, d.stencilAttachmentPixelFormat))
+        failure = @"Invalid or unsupported depth or stencil pixel format";
     else if (color.blendingEnabled &&
         (color.rgbBlendOperation != MTLBlendOperationAdd || color.alphaBlendOperation != MTLBlendOperationAdd ||
          color.sourceRGBBlendFactor != MTLBlendFactorOne || color.sourceAlphaBlendFactor != MTLBlendFactorOne ||
@@ -353,6 +363,8 @@ static NSString *vertexLayout(MTLVertexDescriptor *descriptor, const nvd_shader_
         if (d.colorAttachments[i].pixelFormat != MTLPixelFormatInvalid) failure = @"Multiple render targets are unsupported";
     if (!failure) {
         _label = [d.label copy]; _pixelFormat = d.colorAttachments[0].pixelFormat;
+        _depthAttachmentPixelFormat = d.depthAttachmentPixelFormat;
+        _stencilAttachmentPixelFormat = d.stencilAttachmentPixelFormat;
         _premultipliedAlpha = color.blendingEnabled;
         for (unsigned stage = 1; stage <= 2; stage++) {
             id<MTLFunction> fn = stage == 1 ? d.vertexFunction : d.fragmentFunction;

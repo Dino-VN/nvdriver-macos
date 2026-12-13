@@ -687,6 +687,7 @@ enum { VertexTextures = 128 };
     BOOL _ended, _invalid;
     NVDMTLTexture *_renderTarget;
     NVDMTLRenderPipelineState *_renderPipeline;
+    NVDMTLDepthStencilState *_depthStencilState;
     nvd_buffer_binding_t _vertexBindings[NVD_MAX_BUFFER_BINDINGS];
     nvd_buffer_binding_t _fragmentBindings[NVD_MAX_BUFFER_BINDINGS];
     __weak NVDMTLTexture *_vertexTextures[VertexTextures];
@@ -901,8 +902,9 @@ enum { VertexTextures = 128 };
         [self rejectDraw];
         return;
     }
-    // Every NVDMTLDepthStencilState has disabled depth/stencil. The C597
-    // initialization in nvd_pushbuf.c already disables both hardware tests.
+    // Without attachment textures neither test nor writes affect a draw.
+    // Keep the binding independent of the dynamic stencil references.
+    _depthStencilState = (NVDMTLDepthStencilState *)state;
     [_renderCommand retainResourceIfNeeded:state];
 }
 

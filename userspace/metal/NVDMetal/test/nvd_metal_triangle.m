@@ -451,6 +451,15 @@ int main(int argc, char **argv) {
                  "{ return t.sample(s, float2(0.5f, 0.5f)); }" options:nil error:&error];
             pipelineDesc.fragmentFunction = [sampled newFunctionWithName:@"sample_pixel"];
             blend.blendingEnabled = NO;
+            MTLRenderPipelineDescriptor *withDepth = [pipelineDesc copy];
+            withDepth.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float_Stencil8;
+            withDepth.stencilAttachmentPixelFormat = MTLPixelFormatDepth32Float_Stencil8;
+            CHECK([device newRenderPipelineStateWithDescriptor:withDepth error:&error],
+                "FAIL: depth/stencil pipeline format declarations: %s\n", error.localizedDescription.UTF8String);
+            withDepth.stencilAttachmentPixelFormat = MTLPixelFormatRGBA8Unorm;
+            NSError *formatError = nil;
+            CHECK(![device newRenderPipelineStateWithDescriptor:withDepth error:&formatError] && formatError,
+                "FAIL: color format accepted for stencil\n");
             pipeline = [device newRenderPipelineStateWithDescriptor:pipelineDesc error:&error];
             textureDesc.usage = MTLTextureUsageShaderRead;
             id<MTLTexture> input = [device newTextureWithDescriptor:textureDesc];
@@ -483,6 +492,14 @@ int main(int argc, char **argv) {
             [encoder setDepthBias:1 slopeScale:2 clamp:3];
             [encoder setBlendColorRed:0.25 green:0.5 blue:0.75 alpha:1];
             [encoder setStencilFrontReferenceValue:0x123 backReferenceValue:0x456];
+            MTLDepthStencilDescriptor *ds = [MTLDepthStencilDescriptor new];
+            ds.depthCompareFunction = MTLCompareFunctionNever;
+            ds.depthWriteEnabled = YES;
+            ds.frontFaceStencil.stencilCompareFunction = MTLCompareFunctionNever;
+            ds.backFaceStencil.depthStencilPassOperation = MTLStencilOperationReplace;
+            id<MTLDepthStencilState> depthState = [device newDepthStencilStateWithDescriptor:ds];
+            CHECK(depthState, "FAIL: depth/stencil state creation\n");
+            [encoder setDepthStencilState:depthState];
             [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
             [encoder memoryBarrierWithScope:MTLBarrierScopeTextures afterStages:MTLRenderStageFragment
                                beforeStages:MTLRenderStageFragment];
@@ -493,6 +510,7 @@ int main(int argc, char **argv) {
             [encoder setTriangleFillMode:MTLTriangleFillModeFill];
             [encoder setDepthClipMode:MTLDepthClipModeClip];
             [encoder setStencilReferenceValue:7];
+            [encoder setDepthStencilState:nil];
             [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
             [encoder endEncoding]; [command commit];
             size_t total = records(device.backend, history, NVD_RMAPI_MAX_SUBMISSIONS);
@@ -500,6 +518,7 @@ int main(int argc, char **argv) {
                 total <= NVD_RMAPI_MAX_SUBMISSIONS, "FAIL: desktop submission %s\n", lastError());
             record = &history[total - 1];
             unsigned draws = 0, tables = 0;
+            unsigned disabledTests = 0;
             BOOL extraView = NO, extraRect = NO, barrier = NO, bias = NO, blendConstant = NO;
             uint32_t cull = 0, face = 0, fill = 0, clip = 0, front = 0, back = 0;
             for (size_t i = 0; i < record->pb_dword_count;) {
@@ -531,7 +550,12 @@ int main(int argc, char **argv) {
                 if (method == NVC597_SET_VIEWPORT_CLIP_CONTROL) clip = w[0];
                 if (method == NVC597_SET_STENCIL_FUNC_REF) front = w[0];
                 if (method == NVC597_SET_BACK_STENCIL_FUNC_REF) back = w[0];
+                if (method == NVC597_SET_DEPTH_TEST && !w[0]) disabledTests |= 1;
+                if (method == NVC597_SET_DEPTH_WRITE && !w[0]) disabledTests |= 2;
+                if (method == NVC597_SET_STENCIL_TEST && !w[0]) disabledTests |= 4;
                 if (method == NVC597_DRAW_VERTEX_ARRAY_BEGIN_END_B) {
+                    CHECK(disabledTests == 7, "FAIL: color-only draw %u enabled depth or stencil\n", draws);
+                    disabledTests = 0;
                     CHECK(cull == !draws && face == NVC597_OGL_SET_FRONT_FACE_V_CCW &&
                         fill == (draws ? NVC597_SET_FRONT_POLYGON_MODE_V_FILL : NVC597_SET_FRONT_POLYGON_MODE_V_LINE) &&
                         NVVAL_GET(clip, NVC597, SET_VIEWPORT_CLIP_CONTROL, GEOMETRY_CLIP) ==

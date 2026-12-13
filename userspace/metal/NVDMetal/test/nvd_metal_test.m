@@ -21,6 +21,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#import "NVDMTLPrivate.h"
 #include "nvd_mock_backend.h"
 #include "nvd_pcie_rate.h"
 #include "nvd_pushbuf.h"
@@ -661,17 +662,49 @@ static int test_compositor_spi(Class deviceClass, id<MTLDevice> foreignDevice)
           "disabled depth/stencil state metadata mismatch");
     descriptor.label = @"Changed descriptor";
     CHECK([disabled.label isEqualToString:@"Color pass"], "depth/stencil state did not snapshot its label");
-    descriptor.depthCompareFunction = MTLCompareFunctionLess;
-    CHECK(![device newDepthStencilStateWithDescriptor:descriptor], "unsupported depth compare accepted");
-    descriptor.depthCompareFunction = MTLCompareFunctionAlways;
+    for (MTLCompareFunction compare = MTLCompareFunctionNever; compare <= MTLCompareFunctionAlways; compare++) {
+        descriptor.depthCompareFunction = compare;
+        NVDMTLDepthStencilState *state = (id)[device newDepthStencilStateWithDescriptor:descriptor];
+        CHECK(state && state.depthCompareFunction == compare && !state.depthWriteEnabled,
+              "depth compare %lu was rejected or lost", (unsigned long)compare);
+    }
+    descriptor.depthCompareFunction = MTLCompareFunctionLessEqual;
     descriptor.depthWriteEnabled = YES;
-    CHECK(![device newDepthStencilStateWithDescriptor:descriptor], "unsupported depth writes accepted");
+    MTLStencilDescriptor *front = [MTLStencilDescriptor new];
+    front.stencilCompareFunction = MTLCompareFunctionEqual;
+    front.stencilFailureOperation = MTLStencilOperationZero;
+    front.depthFailureOperation = MTLStencilOperationIncrementClamp;
+    front.depthStencilPassOperation = MTLStencilOperationReplace;
+    front.readMask = 0x55;
+    front.writeMask = 0xaa;
+    descriptor.frontFaceStencil = front;
+    MTLStencilDescriptor *back = [MTLStencilDescriptor new];
+    back.stencilCompareFunction = MTLCompareFunctionNotEqual;
+    back.stencilFailureOperation = MTLStencilOperationInvert;
+    back.depthFailureOperation = MTLStencilOperationDecrementClamp;
+    back.depthStencilPassOperation = MTLStencilOperationDecrementWrap;
+    back.readMask = 0xf0;
+    back.writeMask = 0x0f;
+    descriptor.backFaceStencil = back;
+    NVDMTLDepthStencilState *enabled = (id)[device newDepthStencilStateWithDescriptor:descriptor];
+    CHECK(enabled && enabled.device == device, "depth writes with two-sided stencil rejected");
     descriptor.depthWriteEnabled = NO;
-    MTLStencilDescriptor *stencil = [MTLStencilDescriptor new];
-    stencil.depthStencilPassOperation = MTLStencilOperationReplace;
-    descriptor.frontFaceStencil = stencil;
-    CHECK(![device newDepthStencilStateWithDescriptor:descriptor], "unsupported stencil writes accepted");
-    descriptor.frontFaceStencil = nil;
+    descriptor.depthCompareFunction = MTLCompareFunctionNever;
+    descriptor.frontFaceStencil.readMask = 0;
+    descriptor.backFaceStencil.depthStencilPassOperation = MTLStencilOperationKeep;
+    CHECK(enabled.depthWriteEnabled && enabled.depthCompareFunction == MTLCompareFunctionLessEqual,
+          "depth settings changed after descriptor mutation");
+    MTLStencilDescriptor *f = enabled.frontFaceStencil, *b = enabled.backFaceStencil;
+    CHECK(f.stencilCompareFunction == front.stencilCompareFunction &&
+          f.stencilFailureOperation == front.stencilFailureOperation &&
+          f.depthFailureOperation == front.depthFailureOperation &&
+          f.depthStencilPassOperation == front.depthStencilPassOperation &&
+          f.readMask == 0x55 && f.writeMask == 0xaa, "front stencil snapshot mismatch");
+    CHECK(b.stencilCompareFunction == back.stencilCompareFunction &&
+          b.stencilFailureOperation == back.stencilFailureOperation &&
+          b.depthFailureOperation == back.depthFailureOperation &&
+          b.depthStencilPassOperation == MTLStencilOperationDecrementWrap &&
+          b.readMask == 0xf0 && b.writeMask == 0x0f, "back stencil snapshot mismatch");
 
     id<MTLBuffer> backing = [device newBufferWithLength:256 options:MTLResourceStorageModeShared];
     MTLTextureDescriptor *textureDescriptor = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
@@ -715,20 +748,23 @@ static int test_compositor_spi(Class deviceClass, id<MTLDevice> foreignDevice)
     id<MTLFence> passFence = [device newFence];
     [encoder waitForFence:passFence beforeStages:MTLRenderStageVertex];
     [encoder setDepthStencilState:disabled];
+    [encoder setStencilReferenceValue:3];
+    [encoder setDepthStencilState:enabled];
+    [encoder setStencilFrontReferenceValue:1 backReferenceValue:2];
     [encoder updateFence:passFence afterStages:MTLRenderStageFragment];
     [encoder setDepthStencilState:nil];
     [encoder endEncoding];
     [command commit];
-    CHECK(command.status == MTLCommandBufferStatusCompleted, "disabled depth/stencil rejected a color pass");
+    CHECK(command.status == MTLCommandBufferStatusCompleted, "depth/stencil binding rejected a color pass");
     for (unsigned y = 0; y < 2; y++) {
         const uint8_t *row = (const uint8_t *)backing.contents + y * 128;
         for (unsigned x = 0; x < 4; x++)
             CHECK(row[x*4] == 255 && row[x*4+1] == 0 && row[x*4+2] == 0 && row[x*4+3] == 255,
-                  "color pass with disabled depth/stencil produced a wrong mock clear");
+                  "depth/stencil state affected a color-only clear");
         for (unsigned x = 16; x < 128; x++) CHECK(row[x] == 0xa5, "color pass changed row padding");
     }
     id<MTLDepthStencilState> foreign = [foreignDevice newDepthStencilStateWithDescriptor:descriptor];
-    CHECK(foreign, "foreign disabled state creation failed");
+    CHECK(foreign, "foreign depth/stencil state creation failed");
     memset(backing.contents, 0xa5, backing.length);
     command = [queue commandBuffer];
     encoder = [command renderCommandEncoderWithDescriptor:pass];
@@ -738,7 +774,7 @@ static int test_compositor_spi(Class deviceClass, id<MTLDevice> foreignDevice)
     CHECK(command.status == MTLCommandBufferStatusError && ((const uint8_t *)backing.contents)[0] == 0xa5,
           "foreign depth/stencil state was accepted or partially cleared the target");
     if (test_renderbox(peer, pass, backing)) return EXIT_FAILURE;
-    printf("  compositor SPI: callback queue/order/reset, disabled depth/stencil color pass and unsupported/foreign state rejection passed\n");
+    printf("  compositor SPI: callback queue/order/reset, depth/stencil snapshots, color pass and foreign state rejection passed\n");
     return EXIT_SUCCESS;
 }
 

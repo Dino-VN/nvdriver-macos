@@ -7,8 +7,10 @@ use super::*;
 use nv_core::gpu::gsp_gmc::rm_layout::CHANNEL_ALLOC_580;
 use nvd_uapi::{NvChannelAllocParams, NvChannelGroupAllocParams};
 
-const MAX_GROUPS: usize = 4;
-const MAX_CHANNELS: usize = 32;
+// ga10x_objects.rs::{channel_alloc,work_submit_token}: reserve the first
+// ChID block for internal work and encode the user ID in the low 12 bits.
+// Firmware can reject an allocation before that encoding is exhausted.
+const USER_CHIDS: core::ops::Range<u32> = 8..4096;
 const GOLD_DEVICE: u32 = 0xcaf0_0000;
 const GOLD_SUB: u32 = 0xcaf0_0001;
 const GOLD_VAS: u32 = 0xbaba_0042;
@@ -174,14 +176,13 @@ impl State {
         {
             return Err(NvStatus::INVALID_OBJECT_HANDLE);
         }
-        if self.engine.groups.len() >= MAX_GROUPS
-            || self
-                .engine
-                .groups
-                .iter()
-                .any(|g| g.client == client && g.object == object)
+        if self
+            .engine
+            .groups
+            .iter()
+            .any(|g| g.client == client && g.object == object)
         {
-            return Err(NvStatus::INSUFFICIENT_RESOURCES);
+            return Err(NvStatus(nvd_uapi::NvStatus::INSERT_DUPLICATE_NAME.0));
         }
         self.engine
             .groups
@@ -272,33 +273,42 @@ impl State {
         if userd & 0x1ff != 0 {
             return Err(NvStatus(nvd_uapi::NvStatus::INVALID_ADDRESS.0));
         }
-        if self.engine.channels.len() >= MAX_CHANNELS {
+        // Keep channels sorted by ChID, including unconfirmed constructors.
+        // Find the first gap in one pass and reuse it only after confirmed FREE.
+        let at = self
+            .engine
+            .channels
+            .iter()
+            .zip(USER_CHIDS)
+            .take_while(|(channel, id)| channel.cid == *id)
+            .count();
+        let cid = USER_CHIDS.start + at as u32;
+        if cid >= USER_CHIDS.end {
             return Err(NvStatus::INSUFFICIENT_RESOURCES);
         }
         self.engine
             .channels
             .try_reserve(1)
             .map_err(|_| NvStatus::INSUFFICIENT_RESOURCES)?;
-        let cid = (8..4096)
-            .find(|cid| !self.engine.channels.iter().any(|c| c.cid == *cid))
-            .ok_or(NvStatus::INSUFFICIENT_RESOURCES)?;
         let inst = self.engine_buffer(io, client, PAGE, PAGE, false)?;
         for off in (0..512).step_by(4) {
             io.write32(userd + off, 0)?;
         }
         io.flush()?;
-        let at = self.engine.channels.len();
-        self.engine.channels.push(Channel {
-            client,
-            object,
-            group: parent,
-            cid,
-            userd: args.h_userd_memory[0],
-            ring: args.h_object_buffer,
-            instance: inst,
-            ready: false,
-            compute: false,
-        });
+        self.engine.channels.insert(
+            at,
+            Channel {
+                client,
+                object,
+                group: parent,
+                cid,
+                userd: args.h_userd_memory[0],
+                ring: args.h_object_buffer,
+                instance: inst,
+                ready: false,
+                compute: false,
+            },
+        );
         let l = CHANNEL_ALLOC_580;
         let mut wire = [0; NvChannelAllocParams::SIZE];
         wire[..l.user_end].copy_from_slice(&p[..l.user_end]);
@@ -396,7 +406,7 @@ impl State {
             let channel = self.engine.channels[at];
             if channel.client == client && (channel.group == object || channel.object == object) {
                 self.release_engine_vram(client, channel.instance)?;
-                self.engine.channels.swap_remove(at);
+                self.engine.channels.remove(at);
             }
         }
         let Some(at) = self
@@ -511,6 +521,20 @@ impl State {
             let align = u64::from(get32(&info, index * 8 + 4)).max(PAGE);
             self.engine.global[id] = self.engine_buffer(io, 0, size, align, id == 9)?;
         }
+        #[cfg(not(test))]
+        crate::ffi::log(format_args!(
+            "GR private bytes per TSG main={} PM={} patch={}, shared VRAM={} FECS DMA={}",
+            self.engine.context[0],
+            self.engine.context[1],
+            self.engine.context[2],
+            self.engine
+                .global
+                .iter()
+                .filter(|b| !b.system)
+                .map(|b| b.bytes)
+                .sum::<u64>(),
+            self.engine.global[9].bytes,
+        ));
         self.engine.info_ready = true;
         Ok(())
     }
@@ -841,7 +865,11 @@ mod tests {
             Ok(*self.words.get(&at).unwrap_or(&0))
         }
         fn write32(&mut self, at: u64, value: u32) -> Result<(), NvStatus> {
-            self.words.insert(at, value);
+            if value == 0 {
+                self.words.remove(&at);
+            } else {
+                self.words.insert(at, value);
+            }
             Ok(())
         }
         fn flush(&mut self) -> Result<(), NvStatus> {
@@ -858,6 +886,11 @@ mod tests {
         }
     }
     impl Rpc for Io {
+        fn zero_vram(&mut self, base: u64, bytes: u64) -> Result<(), NvStatus> {
+            // Unwritten mock words read as zero. Keep large GR allocations sparse.
+            self.words.retain(|&at, _| at < base || at >= base + bytes);
+            Ok(())
+        }
         fn alloc(&mut self, c: u32, _: u32, o: u32, k: u32, p: &mut [u8]) -> Result<(), NvStatus> {
             self.allocs.push((c, o, k, p.to_vec()));
             Ok(())
@@ -940,19 +973,19 @@ mod tests {
         };
         state.reserve(&mut info, 64 << 20).unwrap();
         let mut io = Io::default();
-        let c = state.open(&mut io).unwrap();
-        state
-            .allocate(&mut io, c, c, 2, 0x80, &mut [0; 56])
-            .unwrap();
-        state
-            .allocate(&mut io, c, 2, 3, 0x2080, &mut [0; 4])
-            .unwrap();
+        let (c, args) = open_client(&mut state, &mut io);
+        (state, io, c, args)
+    }
+    fn open_client(state: &mut State, io: &mut Io) -> (u32, Vec<u8>) {
+        let c = state.open(io).unwrap();
+        state.allocate(io, c, c, 2, 0x80, &mut [0; 56]).unwrap();
+        state.allocate(io, c, 2, 3, 0x2080, &mut [0; 4]).unwrap();
         let mut vas = encode(NvVaspaceAllocParams {
             va_size: 1 << 40,
             big_page_size: 65536,
             ..Default::default()
         });
-        state.allocate(&mut io, c, 2, 4, 0x90f1, &mut vas).unwrap();
+        state.allocate(io, c, 2, 4, 0x90f1, &mut vas).unwrap();
         let mut userd = encode(NvMemoryAllocParams {
             owner: c,
             size: PAGE,
@@ -960,18 +993,9 @@ mod tests {
             attr: mem_attr::PHYSICALITY_CONTIGUOUS | mem_attr::COHERENCY_WRITE_COMBINE,
             ..Default::default()
         });
-        state.allocate(&mut io, c, 2, 5, 0x40, &mut userd).unwrap();
+        state.allocate(io, c, 2, 5, 0x40, &mut userd).unwrap();
         let va = state
-            .map(
-                &mut io,
-                c,
-                4,
-                6,
-                0,
-                0,
-                PAGE * 2,
-                &[0x3000_0000, 0x3000_1000],
-            )
+            .map(io, c, 4, 6, 0, 0, PAGE * 2, &[0x3000_0000, 0x3000_1000])
             .unwrap();
         let mut args = NvChannelAllocParams {
             h_object_buffer: 6,
@@ -980,7 +1004,7 @@ mod tests {
             ..Default::default()
         };
         args.h_userd_memory[0] = 5;
-        (state, io, c, encode(args))
+        (c, encode(args))
     }
     fn group(state: &mut State, io: &mut Io, c: u32) {
         let mut p = encode(NvChannelGroupAllocParams {
@@ -989,6 +1013,81 @@ mod tests {
             ..Default::default()
         });
         state.allocate(io, c, 2, 7, 0xa06c, &mut p).unwrap();
+    }
+
+    #[test]
+    fn desktop_clients_hold_independent_scheduled_groups_and_reuse_ids() {
+        let mut s = State::default();
+        let mut io = Io::default();
+        let mut info = StaticInfo {
+            heap_base: 16 << 20,
+            heap_limit: (5 << 30) - 1,
+            fb_length: 6 << 30,
+            ..Default::default()
+        };
+        s.reserve(&mut info, 256 << 20).unwrap();
+        s.gr_info(&mut io).unwrap();
+        // Turing sizing fixture from ga10x_objects.rs::ctx_sizes_for_family.
+        s.engine.context = [0x18_0000, 0x1_0000, 0x5000];
+        let mut clients = Vec::new();
+        for index in 0..129 {
+            let (c, mut channel) = open_client(&mut s, &mut io);
+            clients.push(c);
+            group(&mut s, &mut io, c);
+            s.allocate(&mut io, c, 7, 8, 0xc46f, &mut channel).unwrap();
+            assert_eq!(get32(&channel, CHANNEL_ALLOC_580.cid), 8 + index);
+            s.allocate(&mut io, c, 8, 9, 0xc5c0, &mut []).unwrap();
+            s.channel_control(&mut io, c, 7, 0xa06c_0101, &mut [1, 0, 0])
+                .unwrap();
+        }
+        assert_eq!(s.spaces.len(), clients.len());
+        assert_eq!(s.engine.groups.len(), clients.len());
+        assert!(
+            s.engine
+                .groups
+                .iter()
+                .all(|g| g.scheduled && g.context.is_some())
+        );
+        assert_eq!(io.system.len(), 2 * clients.len() + 1);
+        s.free(&mut io, clients[12], 0, clients[12]).unwrap();
+        let (c, mut channel) = open_client(&mut s, &mut io);
+        clients[12] = c;
+        group(&mut s, &mut io, c);
+        s.allocate(&mut io, c, 7, 8, 0xc46f, &mut channel).unwrap();
+        assert_eq!(get32(&channel, CHANNEL_ALLOC_580.cid), 20);
+        for c in clients {
+            s.free(&mut io, c, 0, c).unwrap();
+        }
+        assert!(s.engine.groups.is_empty() && s.engine.channels.is_empty());
+        assert!(s.spaces.is_empty() && s.engine.owned.iter().all(|o| o.client == 0));
+        assert_eq!(io.system.len(), 1);
+    }
+
+    #[test]
+    fn exhausted_chids_reject_before_allocating_or_calling_gsp() {
+        let (mut s, mut io, c, channel) = setup();
+        group(&mut s, &mut io, c);
+        s.allocate(&mut io, c, 7, 8, 0xc46f, &mut channel.clone())
+            .unwrap();
+        // Model occupied IDs without constructing thousands of fake VRAM blocks.
+        let first = s.engine.channels[0];
+        s.engine
+            .channels
+            .extend(USER_CHIDS.skip(1).map(|cid| Channel {
+                cid,
+                object: cid,
+                ..first
+            }));
+        let before = (s.engine.owned.len(), io.allocs.len());
+        assert_eq!(
+            s.allocate(&mut io, c, 7, 4096, 0xc46f, &mut channel.clone()),
+            Err(NvStatus::INSUFFICIENT_RESOURCES)
+        );
+        assert_eq!((s.engine.owned.len(), io.allocs.len()), before);
+        s.engine.channels.pop();
+        let mut last = channel;
+        s.allocate(&mut io, c, 7, 4096, 0xc46f, &mut last).unwrap();
+        assert_eq!(get32(&last, CHANNEL_ALLOC_580.cid), 4095);
     }
 
     #[test]

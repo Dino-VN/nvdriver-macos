@@ -28,12 +28,12 @@ Sources: allowed `reference/nvdriver/src/nvidia/kernel/ga10x_objects.rs`
 `ga10x_mem.rs` (`alloc`, `fill`, `map4k_flags`), and upstream
 `core/nv-core/src/gpu/gsp_gmc.rs::rm_layout`. No `core/` edits.
 
-The initial path supports four groups and GR0 channels with no context-share,
+The original path supported four groups and GR0 channels with no context-share,
 CC tail or notifier. Internal buffers use a separate heap carved from the top
 of the CPU-RM VRAM heap before display starts; CPU-visible memory keeps the
 M5f low heap. Retaining group context allocations until root FREE bounds reuse;
 long-lived clients creating many queues can exhaust the reserved heap.
-The coherent DMA pool is bounded to 24 slots to avoid a large stack frame
+The original shared DMA pool was bounded to 24 slots to avoid a large stack frame
 during initialization. Static frame measurements are not a full runtime
 kernel-stack proof.
 
@@ -194,3 +194,46 @@ The new queue-lifetime behavior still requires live verification afterward:
 
 Full WindowServer GPU compositing is not working yet. Framebuffer resource,
 GPU mapping and display transaction integration remain pending.
+
+
+## Desktop queue capacity (2026-12-13, offline)
+
+Removed the four-TSG and 32-channel cutoffs. User ChIDs remain 8 through
+4095. The 12-bit token encoding in `ga10x_objects.rs::work_submit_token`
+does not guarantee firmware capacity. That reference uses a smaller 2048-ID
+allocator. GSP errors still propagate. Failed constructors retain ownership
+until confirmed teardown.
+
+The 24-slot DMA manager now serves boot only. Each engine buffer owns a
+zeroed contiguous XNU descriptor checked for page alignment, segment length
+and 40-bit reachability. Uncertain shutdown quarantines these descriptors.
+An enlarged inline manager overflowed the host test stack during development.
+
+Removed the 256-entry limits for connection objects, promoted roots, CPU/GPU
+mappings and events. Generated handles use the nv-core server ranges. The
+2 GiB per-connection system memory budget and 64 MiB per IOAccel import
+remain. No shared client count limit was found in NVDCore or NVDAccel2.
+
+The low heap uses half the smaller of the usable BAR1 aperture (less two
+probe pages) and the CPU-RM range after excluding GOP and the reported
+console. This gives 120 MiB minus one page for a 256 MiB BAR1 and a 16 MiB
+reservation, up from 16 MiB. Local allocations can use the available heap
+without the former 64 MiB cutoff. Half the remaining CPU-RM range goes to
+engine VRAM (formerly capped at 256 MiB), leaving the middle for display.
+
+For one NVDMetal queue per client, `nvd_rmapi_backend.c::rmapi_queue_create`
+uses a 1 MiB system ring and a 4 KiB VRAM USERD. Turing class 0xc46f adds
+4 KiB instance/RAMFC VRAM. Two page-rounded method buffers use at most
+512 KiB DMA per group. The Turing fixture in
+`ga10x_objects.rs::ctx_sizes_for_family` gives 1,620 KiB private GR VRAM
+per TSG. At 64 queues that totals 101.75 MiB VRAM and at most 96 MiB
+system memory before page tables, shared GR/FECS, golden setup, firmware
+and app allocations. Actual sizes come from GSP. The driver logs the GR
+sizes once. Live TU106 sizes and desktop stability remain unverified.
+
+- `cargo test --manifest-path kernel/nv-xnu/Cargo.toml` passed 55 tests,
+  including 129 scheduled mock clients, ChID exhaustion/reuse, 258 separate
+  DMA descriptors, failed shutdown, a 4K console and 300 CPU mappings.
+- `bash tools/build-kext.sh --early-firmware --verify` passed (443/443 symbols).
+- `bash tools/build-kext.sh --verify` passed (441/441 symbols).
+- `git diff --check -- kernel/` passed.

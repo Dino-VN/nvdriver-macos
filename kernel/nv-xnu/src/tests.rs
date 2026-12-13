@@ -131,6 +131,7 @@ struct Allocation {
     bytes: Vec<u8>,
     quarantined: bool,
     scatter: bool,
+    boot_owned: bool,
 }
 
 const DISPLAY_INSTANCE_WINDOW: u32 = 0x1700;
@@ -468,6 +469,7 @@ impl Machine {
                 bytes: vec![0; bytes as usize],
                 quarantined: false,
                 scatter,
+                boot_owned: false,
             },
         );
         iova
@@ -1090,6 +1092,7 @@ impl PciIo for MockIo {
 impl Backend for MockDma {
     fn allocate(&mut self, bytes: u64, alignment: u64) -> Result<Backing, BackendError> {
         let token = self.0.borrow_mut().allocate(bytes, false);
+        self.0.borrow_mut().dma.get_mut(&token).unwrap().boot_owned = true;
         Ok(Backing {
             token,
             cpu_token: token | 1 << 63,
@@ -1183,6 +1186,13 @@ impl BootDma for MockDma {
         ))
     }
 
+    fn allocate_contiguous(&self, bytes: u64) -> Result<MockScatter, NvStatus> {
+        Ok(MockScatter(
+            self.0.clone(),
+            self.0.borrow_mut().allocate(bytes, false),
+        ))
+    }
+
     fn read_shared(&self, backing: &Backing, offset: u64, out: &mut [u8]) -> Result<(), NvStatus> {
         out.copy_from_slice(
             self.0
@@ -1211,7 +1221,13 @@ impl BootDma for MockDma {
     fn fence(&self) {}
 
     fn quarantine(&self) {
-        for allocation in self.0.borrow_mut().dma.values_mut().filter(|v| !v.scatter) {
+        for allocation in self
+            .0
+            .borrow_mut()
+            .dma
+            .values_mut()
+            .filter(|v| v.boot_owned)
+        {
             allocation.quarantined = true;
         }
     }
@@ -1227,7 +1243,16 @@ impl ScatterMemory for MockScatter {
     }
 
     fn segment(&self, offset: u64) -> Result<PageRun, NvStatus> {
-        Ok(PageRun::new(self.1 + 2 * offset, GSP_PAGE))
+        let hw = self.0.borrow();
+        let allocation = &hw.dma[&self.1];
+        if allocation.scatter {
+            Ok(PageRun::new(self.1 + 2 * offset, GSP_PAGE))
+        } else {
+            Ok(PageRun::new(
+                self.1 + offset,
+                allocation.bytes.len() as u64 - offset,
+            ))
+        }
     }
 
     fn quarantine(&self) {
@@ -1245,10 +1270,7 @@ impl DisplayDma for MockDma {
 
     fn allocate_display(&self, bytes: u64, alignment: u64) -> Result<MockScatter, NvStatus> {
         assert_eq!(alignment, GSP_PAGE);
-        Ok(MockScatter(
-            self.0.clone(),
-            self.0.borrow_mut().allocate(bytes, false),
-        ))
+        self.allocate_contiguous(bytes)
     }
 }
 
@@ -1926,6 +1948,29 @@ fn stage2_window_timeout_leaves_gsp_telemetry_available() {
 }
 
 #[test]
+fn gpu_heap_excludes_an_offset_4k_boot_console() {
+    let (mut gsp, shared) = mock_display(false);
+    let console = BootConsole {
+        bar1_offset: 2 << 20,
+        width: 3840,
+        height: 2160,
+        row_bytes: 16384,
+    };
+    shared
+        .borrow_mut()
+        .display
+        .as_mut()
+        .unwrap()
+        .boot_console_info = Some(console);
+    let end = console.bar1_offset + u64::from(console.row_bytes) * u64::from(console.height);
+    gsp.prepare_gpu_heap().unwrap();
+    assert_eq!(
+        gsp.static_info.heap_base,
+        end + (((256 << 20) - end - 2 * GSP_PAGE) / 2)
+    );
+}
+
+#[test]
 fn gpu_heap_is_reserved_before_display_without_breaking_bar1_identity_probe() {
     let (mut gsp, shared) = mock_display(false);
     assert!(!gsp.metal_memory_ready());
@@ -2005,13 +2050,35 @@ fn tu106_runs_full_boot_and_clean_teardown() {
 }
 
 #[test]
+fn engine_dma_grows_independently_of_boot_slots_and_is_released() {
+    use crate::gpu_rm::Rpc;
+    let (mut session, shared) = mock_display(false);
+    let boot = shared.borrow().dma.len();
+    let buffers: Vec<_> = (0..258)
+        .map(|_| session.system_alloc(2 * GSP_PAGE).unwrap())
+        .collect();
+    assert_eq!(shared.borrow().dma.len(), boot + buffers.len());
+    for address in buffers {
+        assert!(!shared.borrow().dma[&address].scatter);
+        session.system_free(address).unwrap();
+        assert!(session.system_free(address).is_err());
+    }
+    assert_eq!(shared.borrow().dma.len(), boot);
+    session.system_alloc(GSP_PAGE).unwrap();
+    session.stop().unwrap();
+    assert!(shared.borrow().dma.is_empty());
+}
+
+#[test]
 fn unload_failure_quarantines_coherent_and_scatter_dma() {
+    use crate::gpu_rm::Rpc;
     for fail_booter in [true, false] {
         let (io, dma, hw) = mock(PCI_MEMORY);
-        let session = bring_up(io, dma, 9, true, &firmware_fixture())
+        let mut session = bring_up(io, dma, 9, true, &firmware_fixture())
             .unwrap()
             .session
             .unwrap();
+        let engine = session.system_alloc(GSP_PAGE).unwrap();
         hw.borrow_mut().fail_unload = fail_booter;
         hw.borrow_mut().fail_unload_rpc = !fail_booter;
         let failure = session.stop().unwrap_err();
@@ -2026,6 +2093,7 @@ fn unload_failure_quarantines_coherent_and_scatter_dma() {
         assert_ne!(hw.register(SYSMEM_FLUSH), 0);
         assert!(hw.dma.values().any(|allocation| allocation.scatter));
         assert!(hw.dma.values().any(|allocation| !allocation.scatter));
+        assert!(hw.dma[&engine].quarantined);
         assert!(hw.dma.values().all(|allocation| allocation.quarantined));
     }
 }
@@ -2911,6 +2979,46 @@ fn rm_rejects_bad_struct_lengths_and_ool_ranges() {
         uapi::NvStatus::INVALID_PARAM_STRUCT.0
     );
     assert!(params.iter().all(|&byte| byte == 0x55));
+}
+
+#[test]
+fn rm_generated_handles_and_cpu_mappings_grow_past_256() {
+    let mut rm = RmHarness::new();
+    let root = 0x200;
+    let (device, _) = rm.hierarchy(root);
+    for i in 0..300 {
+        let mut params = [0; uapi::NvMemoryAllocParams::SIZE];
+        uapi::NvMemoryAllocParams {
+            size: GSP_PAGE,
+            ..Default::default()
+        }
+        .to_bytes(&mut params)
+        .unwrap();
+        let alloc = uapi::RmAlloc {
+            h_root: root,
+            h_parent: device,
+            class: uapi::CLASS_MEMORY_SYSTEM,
+            params_size: params.len() as u32,
+            ..Default::default()
+        };
+        let (reply, _) = rm.call(Sel::RmAlloc, alloc, &mut params, None);
+        assert_eq!(reply.status, 0);
+        assert_eq!(
+            reply.h_new,
+            nv_core::rmapi::server::RESOURCE_HANDLE_BASE + i
+        );
+        let map = uapi::RmMapMemory {
+            h_client: root,
+            h_device: device,
+            h_memory: reply.h_new,
+            length: GSP_PAGE,
+            ..Default::default()
+        };
+        assert_eq!(rm.call(Sel::RmMapMemory, map, &mut [], None).0.status, 0);
+    }
+    assert_eq!(rm.maps.get(), 300);
+    assert_eq!(rm.free(root, 0, root), 0);
+    assert_eq!(rm.maps.get(), 0);
 }
 
 #[test]

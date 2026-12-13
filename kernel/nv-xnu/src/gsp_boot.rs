@@ -27,7 +27,7 @@ use crate::tu106::{GSP, SEC2, Tu106};
 
 const FAMILY: GspFirmwareChipFamily = GspFirmwareChipFamily::Tu10x;
 const RELEASE: GspFwRelease = GspFwRelease::V580_178_04;
-const GOP_END: u64 = 16 << 20;
+pub(crate) const GOP_END: u64 = 16 << 20;
 
 // reference/nvdriver/src/nvidia/kernel/ga10x_gsp.rs: init, setup_sysmem_flush, unload.
 pub(crate) const SYSMEM_FLUSH: u32 = 0x10_0c10;
@@ -75,7 +75,7 @@ pub(crate) struct Session<I: BootIo, B: BootDma> {
     pub gpu_bar1_mapped: u64,
     gpu: Tu106<I>,
     dma: DmaPool<B>,
-    engine_regions: Vec<(u64, Region)>,
+    engine_regions: Vec<(u64, B::Scatter)>,
     image: Vec<B::Scatter>,
     teardown: Option<Teardown>,
     stage: Stage,
@@ -288,14 +288,25 @@ impl<I: BootIo, B: BootDma> gpu_rm::Rpc for Session<I, B> {
         self.engine_regions
             .try_reserve(1)
             .map_err(|_| NvStatus::INSUFFICIENT_RESOURCES)?;
-        let region = self.dma.allocate(bytes)?;
-        self.engine_regions.push((region.address, region));
-        let zero = [0; 256];
-        for off in (0..bytes).step_by(256) {
-            self.dma
-                .write(region, off, &zero[..(bytes - off).min(256) as usize])?;
+        // Like display DMA, keep one prepared descriptor per buffer. Boot's
+        // fixed Manager stores its slots inline on the kernel stack during init.
+        if bytes == 0 || bytes % GSP_PAGE != 0 {
+            return Err(NvStatus::INVALID_ARGUMENT);
         }
-        Ok(region.address)
+        let memory = self.dma.backend().allocate_contiguous(bytes)?;
+        let run = memory.segment(0)?;
+        if run.bytes != bytes
+            || run.dma == 0
+            || run.dma % GSP_PAGE != 0
+            || run
+                .dma
+                .checked_add(bytes)
+                .is_none_or(|end| end > 1 << DMA_BITS)
+        {
+            return Err(NvStatus::INVALID_DATA);
+        }
+        self.engine_regions.push((run.dma, memory));
+        Ok(run.dma)
     }
     fn system_free(&mut self, address: u64) -> Result<(), NvStatus> {
         let at = self
@@ -303,7 +314,7 @@ impl<I: BootIo, B: BootDma> gpu_rm::Rpc for Session<I, B> {
             .iter()
             .position(|r| r.0 == address)
             .ok_or(NvStatus(nvd_uapi::NvStatus::INVALID_ADDRESS.0))?;
-        self.dma.free(self.engine_regions[at].1)?;
+        // Drop the descriptor only after the caller confirms RM teardown.
         self.engine_regions.swap_remove(at);
         Ok(())
     }
@@ -420,8 +431,23 @@ impl<I: BootIo, B: BootDma> Session<I, B> {
     }
 
     pub fn prepare_gpu_heap(&mut self) -> Result<(), NvStatus> {
+        if self.gpu_rm.ready() {
+            return Ok(());
+        }
+        // NVDXnuHal.cpp::platformConsoleInfo validates the EFI surface against
+        // BAR1. Keep large or offset boot consoles out of the enlarged heap.
+        let mut info = self.static_info;
+        if let Some(console) = self.gpu.io.boot_console_info() {
+            let end = console
+                .bar1_offset
+                .checked_add(u64::from(console.row_bytes) * u64::from(console.height))
+                .ok_or(NvStatus::INVALID_DATA)?;
+            info.heap_base = info.heap_base.max(end);
+        }
         self.gpu_rm
-            .reserve(&mut self.static_info, self.gpu.io.info().bar1_size)
+            .reserve(&mut info, self.gpu.io.info().bar1_size)?;
+        self.static_info = info;
+        Ok(())
     }
 
     pub(crate) fn with_gpu<T>(
@@ -962,6 +988,9 @@ impl<I: BootIo, B: BootDma> Session<I, B> {
         let quarantined = self.flush_exposed && status.is_err();
         if quarantined {
             self.dma.backend().quarantine();
+            for (_, memory) in &self.engine_regions {
+                memory.quarantine();
+            }
             for memory in &self.image {
                 memory.quarantine();
             }

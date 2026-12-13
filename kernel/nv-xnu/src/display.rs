@@ -1205,12 +1205,13 @@ impl<I: BootIo, B: DisplayDma> Backend<'_, I, B> {
                 return None;
             }
             info.bar1_offset
-        } else if bytes <= self.gsp.static_info.heap_base
+        } else if bytes <= crate::gsp_boot::GOP_END
             && bytes <= mapped
             && bytes <= self.display.vram_top
         {
             // EFI GOP on TU106 maps .Display_boot at BAR1 + 0x0 -> VRAM + 0x0,
-            // inside the GOP reservation below heap_base.
+            // Only the GOP reservation is known safe without console geometry.
+            // heap_base now includes the CPU-visible GPU heap.
             0
         } else {
             return None;

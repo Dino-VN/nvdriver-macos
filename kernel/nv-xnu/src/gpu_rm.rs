@@ -131,7 +131,7 @@ pub(crate) mod tests {
             ..Default::default()
         };
         state.reserve(&mut info, 64 << 20).unwrap();
-        assert_eq!(info.heap_base, 32 << 20);
+        assert_eq!(info.heap_base, (40 << 20) - PAGE);
         let mut io = Io::default();
         let root = state.open(&mut io).unwrap();
         let mut params = [0; NvVaspaceAllocParams::SIZE];
@@ -165,7 +165,7 @@ pub(crate) mod tests {
             .allocate(&mut io, root, 2, 4, 0x40, &mut params)
             .unwrap();
         let memory = NvMemoryAllocParams::from_bytes(&params).unwrap();
-        assert!(memory.offset >= 16 << 20 && memory.offset + memory.size <= 32 << 20);
+        assert!(memory.offset >= 16 << 20 && memory.offset + memory.size <= (40 << 20) - PAGE);
         assert!(state.vram_range(root + 1, 4, 0, PAGE).is_err());
         assert!(state.vram_range(root, 4, PAGE, PAGE).is_err());
         let va = state.map(&mut io, root, 3, 4, 0, 0, PAGE, &[]).unwrap();
@@ -269,7 +269,6 @@ impl State {
             .checked_sub(start)
             .ok_or(NvStatus::INSUFFICIENT_RESOURCES)?
             / 2)
-        .min(16 << 20)
         .min(visible / 2))
             & !(PAGE - 1);
         if bytes < 1 << 20 {
@@ -279,8 +278,9 @@ impl State {
         self.heap = Some(Heap::new(start, split)?);
         info.heap_base = split;
         // Private GR buffers need not be CPU-visible through BAR1. Reserve
-        // from the opposite end before display sees the remaining heap.
-        let engine_bytes = ((end - split) / 2).min(256 << 20) & !(PAGE - 1);
+        // half the remaining CPU-RM range at the opposite end. Leave the
+        // middle for display, including its BAR1 tables and scanout buffers.
+        let engine_bytes = ((end - split) / 2) & !(PAGE - 1);
         self.engine_heap = Some(Heap::new(end - engine_bytes, end)?);
         info.heap_limit = end - engine_bytes - 1;
         Ok(())
@@ -350,7 +350,6 @@ impl State {
                     || args.owner != client
                     || args.attr != attr
                     || args.size == 0
-                    || args.size > 64 << 20
                     || !matches!(args.alignment, 0 | 4096 | 65536)
                 {
                     return Err(NvStatus::NOT_SUPPORTED);

@@ -50,25 +50,24 @@ impl Heap {
             .start
             .checked_next_multiple_of(align)
             .ok_or(NvStatus::INVALID_ARGUMENT)?;
-        loop {
-            let end = base
-                .checked_add(bytes)
-                .filter(|end| *end <= self.end)
-                .ok_or(NvStatus::INSUFFICIENT_RESOURCES)?;
-            if let Some(span) = self
-                .used
-                .iter()
-                .find(|span| base < span.base + span.bytes && span.base < end)
-            {
-                base = (span.base + span.bytes)
-                    .checked_next_multiple_of(align)
-                    .ok_or(NvStatus::INSUFFICIENT_RESOURCES)?;
-                continue;
+        // Keep spans ordered so first-fit visits each allocation at most once.
+        // Desktop workloads can own thousands of page tables across VASpaces.
+        let mut at = 0;
+        for span in &self.used {
+            if base.checked_add(bytes).is_some_and(|end| end <= span.base) {
+                break;
             }
-            let span = Span { base, bytes };
-            self.used.push(span);
-            return Ok(span);
+            base = (span.base + span.bytes)
+                .checked_next_multiple_of(align)
+                .ok_or(NvStatus::INVALID_ARGUMENT)?;
+            at += 1;
         }
+        if base.checked_add(bytes).is_none_or(|end| end > self.end) {
+            return Err(NvStatus::INSUFFICIENT_RESOURCES);
+        }
+        let span = Span { base, bytes };
+        self.used.insert(at, span);
+        Ok(span)
     }
 
     pub fn release(&mut self, span: Span) -> Result<(), NvStatus> {
@@ -77,7 +76,7 @@ impl Heap {
             .iter()
             .position(|entry| *entry == span)
             .ok_or(NvStatus::INVALID_ARGUMENT)?;
-        self.used.swap_remove(at);
+        self.used.remove(at);
         Ok(())
     }
 }

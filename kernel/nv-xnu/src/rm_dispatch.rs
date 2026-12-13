@@ -4,15 +4,14 @@ use alloc::vec::Vec;
 use nv_core::gpu::ga10x_gsp::{GSP_PAGE, StaticInfo};
 use nv_core::gpu::hwmon_telemetry::is_permanent_unsupported_rm_status;
 use nv_core::hardware;
-use nv_core::rmapi::server::{CLIENT_HANDLE_BASE, RESOURCE_HANDLE_BASE};
+use nv_core::rmapi::server::{
+    CLIENT_HANDLE_BASE, CLIENT_INDEX_MASK, RESOURCE_HANDLE_BASE, RESOURCE_HANDLE_COUNT,
+};
 use nv_core::rmapi::{memory, node::MAX_PARAMS};
 use nvd_uapi::*;
 
 use crate::hal_pci::{PciInfo as PciHalInfo, Probe};
 
-const MAX_OBJECTS: usize = 256;
-const MAX_MAPPINGS: usize = 256;
-const MAX_EVENTS: usize = 256;
 const MAX_SYSTEM_BYTES: u64 = 2048 << 20;
 
 #[derive(Debug, PartialEq, Eq)]
@@ -302,10 +301,7 @@ pub(crate) struct Client<M: ClientMemory> {
     channel_pins: Vec<(Handle, Handle)>,
 }
 
-fn reserve_one<T>(table: &mut Vec<T>, limit: usize) -> Result<(), NvStatus> {
-    if table.len() >= limit {
-        return Err(NvStatus::INSUFFICIENT_RESOURCES);
-    }
+fn reserve_one<T>(table: &mut Vec<T>) -> Result<(), NvStatus> {
     table
         .try_reserve(1)
         .map_err(|_| NvStatus::INSUFFICIENT_RESOURCES)
@@ -373,7 +369,7 @@ impl<M: ClientMemory> Client<M> {
                 Err(NvStatus::INVALID_STATE)
             };
         }
-        reserve_one(&mut self.gpu_roots, MAX_OBJECTS)?;
+        reserve_one(&mut self.gpu_roots)?;
         let gpu = firmware.gpu_open()?;
         self.gpu_roots.push((root, gpu, false));
         for object in self
@@ -445,11 +441,17 @@ impl<M: ClientMemory> Client<M> {
         if self.find(handle).is_some() {
             return Err(NvStatus::INSERT_DUPLICATE_NAME);
         }
-        reserve_one(&mut self.objects, MAX_OBJECTS)
+        reserve_one(&mut self.objects)
     }
 
-    fn available_handle(&self, root: Option<u32>, base: u32) -> Result<u32, NvStatus> {
-        (base..=base + MAX_OBJECTS as u32)
+    fn available_handle(&self, root: Option<u32>) -> Result<u32, NvStatus> {
+        // Generated handle domains from nv-core/src/rmapi/server.rs.
+        let mut range = if root.is_some() {
+            RESOURCE_HANDLE_BASE..RESOURCE_HANDLE_BASE + RESOURCE_HANDLE_COUNT
+        } else {
+            CLIENT_HANDLE_BASE..CLIENT_HANDLE_BASE + CLIENT_INDEX_MASK + 1
+        };
+        range
             .find(|&handle| {
                 self.find(Handle::new(root.unwrap_or(handle), handle))
                     .is_none()
@@ -475,7 +477,7 @@ impl<M: ClientMemory> Client<M> {
         let root_alloc = matches!(req.class, 0 | 1 | CLASS_ROOT_CLIENT);
         let handle = if root_alloc {
             let root = match (req.h_root, req.h_new) {
-                (0, 0) => self.available_handle(None, CLIENT_HANDLE_BASE)?,
+                (0, 0) => self.available_handle(None)?,
                 (0, root) | (root, 0) => root,
                 (root, object) if root == object => root,
                 _ => return Err(NvStatus::INVALID_ARGUMENT),
@@ -484,7 +486,7 @@ impl<M: ClientMemory> Client<M> {
         } else {
             self.root(req.h_root)?;
             let object = if req.h_new == 0 {
-                self.available_handle(Some(req.h_root), RESOURCE_HANDLE_BASE)?
+                self.available_handle(Some(req.h_root))?
             } else {
                 req.h_new
             };
@@ -861,7 +863,7 @@ impl<M: ClientMemory> Client<M> {
         firmware: Option<&mut dyn FirmwareControl>,
     ) -> Result<RmMapMemoryScalars, NvStatus> {
         let handle = Handle::new(req.h_client, req.h_memory);
-        reserve_one(&mut self.mappings, MAX_MAPPINGS)?;
+        reserve_one(&mut self.mappings)?;
         let cookie = self
             .last_cookie
             .checked_add(1)
@@ -1092,7 +1094,7 @@ impl<M: ClientMemory> Client<M> {
         {
             return Err(NvStatus::INVALID_LIMIT);
         }
-        reserve_one(&mut self.gpu_mappings, MAX_MAPPINGS)?;
+        reserve_one(&mut self.gpu_mappings)?;
         let gpu = self
             .gpu_roots
             .iter()
@@ -1227,7 +1229,7 @@ impl<M: ClientMemory> Client<M> {
 
     fn alloc_event(&mut self, req: &mut AllocOsEvent) -> Result<(), NvStatus> {
         self.device(req.h_client, req.h_device)?;
-        reserve_one(&mut self.events, MAX_EVENTS)?;
+        reserve_one(&mut self.events)?;
         let id = self
             .last_event
             .checked_add(1)

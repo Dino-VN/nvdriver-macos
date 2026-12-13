@@ -6,8 +6,7 @@ use nv_core_abi::NvStatus;
 use crate::allocator::try_box;
 
 // Keep Manager::new's stack frame bounded on XNU's 16 KiB kernel stack.
-// Boot uses 11 slots; four groups, FECS and the temporary golden method buffer
-// fit in 24. Exhaustion returns an allocation error without publishing memory.
+// Boot uses 11 slots. Engine DMA is owned separately by Session::engine_regions.
 const COHERENT_SLOTS: usize = 24;
 pub(crate) const IMAGE_CHUNK_BYTES: u64 = 2 << 20;
 pub(crate) const DMA_BITS: u8 = 40;
@@ -22,6 +21,8 @@ pub(crate) trait BootDma: SystemMemoryBackend {
     type Scatter: ScatterMemory;
 
     fn allocate_scatter(&self, bytes: u64) -> Result<Self::Scatter, NvStatus>;
+    /// Return zeroed, prepared memory with a single contiguous device segment.
+    fn allocate_contiguous(&self, bytes: u64) -> Result<Self::Scatter, NvStatus>;
     fn read_shared(&self, backing: &Backing, offset: u64, out: &mut [u8]) -> Result<(), NvStatus>;
     fn write_shared(&self, backing: &Backing, offset: u64, source: &[u8]) -> Result<(), NvStatus>;
     fn load_word(&self, backing: &Backing, offset: u64) -> Result<u32, NvStatus>;
@@ -124,13 +125,6 @@ impl<B: BootDma> DmaPool<B> {
     pub fn release(&mut self) -> Result<(), NvStatus> {
         self.manager
             .release_all()
-            .map_err(|_| NvStatus::INVALID_STATE)
-    }
-
-    /// Caller has confirmed RM teardown of every object referencing the region.
-    pub fn free(&mut self, region: Region) -> Result<(), NvStatus> {
-        self.manager
-            .free(region.handle)
             .map_err(|_| NvStatus::INVALID_STATE)
     }
 }
@@ -297,6 +291,11 @@ mod xnu {
 
         fn allocate_scatter(&self, bytes: u64) -> Result<Self::Scatter, NvStatus> {
             self.device.allocate_dma(bytes, GSP_PAGE, true)
+        }
+
+        fn allocate_contiguous(&self, bytes: u64) -> Result<DmaMemory, NvStatus> {
+            // NVDXnuHal.cpp::nvd_xnu_dma_alloc checks the full segment and zeroes it.
+            self.device.allocate_dma(bytes, GSP_PAGE, false)
         }
 
         fn read_shared(

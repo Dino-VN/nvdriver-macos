@@ -12,6 +12,155 @@
 #include <stdatomic.h>
 #include <string.h>
 
+// MTLEvent.h defines a monotonic timeline. The same condition protects
+// registration and signaling, so reaching a threshold cannot lose a waiter.
+@interface NVDNotification : NSObject
+@property uint64_t threshold;
+@property (copy) void (^deliver)(uint64_t);
+@end
+@implementation NVDNotification
+@end
+
+@implementation NVDMTLEvent {
+    NSCondition *_condition;
+    uint64_t _value;
+    NSMutableArray<NVDNotification *> *_pending;
+}
+@synthesize device = _device, label = _label;
+
+- (instancetype)initWithDevice:(id<MTLDevice>)device
+{
+    if ((self = [super init])) {
+        _device = device;
+        _condition = [NSCondition new];
+        _pending = [NSMutableArray array];
+    }
+    return self;
+}
+
+- (uint64_t)currentValue
+{
+    [_condition lock];
+    uint64_t value = _value;
+    [_condition unlock];
+    return value;
+}
+
+- (BOOL)registerThreshold:(uint64_t)value delivery:(void (^)(uint64_t))delivery
+{
+    [_condition lock];
+    BOOL deferred = _value < value;
+    if (deferred) {
+        NVDNotification *notification = [NVDNotification new];
+        notification.threshold = value;
+        notification.deliver = delivery;
+        [_pending addObject:notification];
+    }
+    [_condition unlock];
+    return deferred;
+}
+
+- (BOOL)deferUntil:(uint64_t)value resume:(dispatch_block_t)resume
+{
+    return [self registerThreshold:value delivery:^(uint64_t reached) {
+        (void)reached;
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), resume);
+    }];
+}
+
+- (void)signal:(uint64_t)value
+{
+    [_condition lock];
+    if (value > _value) {
+        _value = value;
+        // Delivery only enqueues blocks. Never call client code on this lock.
+        NSIndexSet *ready = [_pending indexesOfObjectsPassingTest:
+            ^BOOL(NVDNotification *n, NSUInteger index, BOOL *stop) {
+                (void)index; (void)stop;
+                if (value < n.threshold) return NO;
+                n.deliver(value);
+                return YES;
+            }];
+        [_pending removeObjectsAtIndexes:ready];
+        [_condition broadcast];
+    }
+    [_condition unlock];
+}
+
+- (BOOL)waitForValue:(uint64_t)value timeout:(uint64_t)ms
+{
+    NSDate *end = [NSDate dateWithTimeIntervalSinceNow:ms / 1000.0];
+    [_condition lock];
+    while (_value < value && ms && [_condition waitUntilDate:end]) {}
+    BOOL reached = _value >= value;
+    [_condition unlock];
+    return reached;
+}
+@end
+
+// Process-local handles retain the timeline independently of the exporting
+// device. No access to MTLSharedEventHandle's private representation.
+@interface NVDSharedEventHandle : MTLSharedEventHandle
+@property (strong) NVDMTLSharedEvent *event;
+@end
+@implementation NVDSharedEventHandle
+- (NSString *)label { return _event.label; }
+- (instancetype)initWithCoder:(NSCoder *)coder
+{
+    (void)coder;
+    return nil;
+}
+- (void)encodeWithCoder:(NSCoder *)coder
+{
+    [coder failWithError:[NSError errorWithDomain:NSCocoaErrorDomain code:NSCoderInvalidValueError
+        userInfo:@{NSLocalizedDescriptionKey: @"NVDMetal shared events require the exporting process"}]];
+}
+@end
+
+@implementation NVDMTLSharedEvent
+- (uint64_t)signaledValue { return self.currentValue; }
+- (void)setSignaledValue:(uint64_t)value { [self signal:value]; }
+
+- (BOOL)waitUntilSignaledValue:(uint64_t)value timeoutMS:(uint64_t)milliseconds
+{
+    return [self waitForValue:value timeout:milliseconds];
+}
+
+- (void)notifyListener:(MTLSharedEventListener *)listener atValue:(uint64_t)value
+                 block:(MTLSharedEventNotificationBlock)block
+{
+    dispatch_queue_t queue = listener.dispatchQueue;
+    if (!queue || !block) return;
+    __weak NVDMTLSharedEvent *weakEvent = self;
+    void (^deliver)(uint64_t) = ^(uint64_t reached) {
+        NVDMTLSharedEvent *event = weakEvent;
+        dispatch_async(queue, ^{ block(event, reached); });
+    };
+    if (![self registerThreshold:value delivery:deliver]) deliver(self.currentValue);
+}
+
+- (MTLSharedEventHandle *)newSharedEventHandle
+{
+    NVDSharedEventHandle *handle = [NVDSharedEventHandle new];
+    handle.event = self;
+    return handle;
+}
+
++ (instancetype)fromHandle:(MTLSharedEventHandle *)handle
+{
+    return [handle isKindOfClass:NVDSharedEventHandle.class] ? ((NVDSharedEventHandle *)handle).event : nil;
+}
+@end
+
+@implementation NVDMTLFence
+@synthesize device = _device, label = _label;
+- (instancetype)initWithDevice:(id<MTLDevice>)device
+{
+    if ((self = [super init])) _device = device;
+    return self;
+}
+@end
+
 @implementation NVDMTLSubmissionChannel {
     nvd_backend_t *_backend;
 }
@@ -40,7 +189,12 @@
 
 #pragma mark - NVDMTLCommandQueue
 
+@interface NVDMTLCommandBuffer ()
+- (BOOL)executeUntilWait;
+@end
+
 @implementation NVDMTLCommandQueue {
+    NSMutableArray<NVDMTLCommandBuffer *> *_pending;
     NVDMTLDevice *_nvdDevice;
     NVDMTLSubmissionChannel *_channel;
     dispatch_queue_t _completionQueue;
@@ -57,11 +211,36 @@
     if (!self)
         return nil;
 
+    _pending = [NSMutableArray array];
     _nvdDevice = device;
     _channel = [device acquireSubmissionChannel];
     if (!_channel)
         return nil;
     return self;
+}
+
+// An unsatisfied event suspends only this logical queue. No backend,
+// IOSurface or queue lock survives the wait.
+- (void)drain
+{
+    for (;;) {
+        NVDMTLCommandBuffer *head;
+        @synchronized (_pending) { head = _pending.firstObject; }
+        if (![head executeUntilWait]) return;
+        @synchronized (_pending) {
+            [_pending removeObjectAtIndex:0];
+            if (!_pending.count) return;
+        }
+    }
+}
+
+- (void)submitBuffer:(NVDMTLCommandBuffer *)buffer
+{
+    @synchronized (_pending) {
+        [_pending addObject:buffer];
+        if (_pending.count > 1) return;
+    }
+    [self drain];
 }
 
 - (void)dealloc
@@ -153,7 +332,25 @@
 @implementation NVDOutputSurface
 @end
 
+// A boundary follows a contiguous range of backend commands. Snapshot the
+// surface set with that range so a signal sees published pixels and a wait
+// precedes import of the next range's sources.
+@interface NVDBoundary : NSObject
+@property size_t end;
+@property (strong) NVDMTLEvent *event;
+@property uint64_t value;
+@property BOOL wait;
+@property (copy) BOOL (^transfer)(void);
+@property (strong) NSMutableDictionary<NSNumber *, NVDOutputSurface *> *targets;
+@property (strong) NSMutableArray<NVDMTLTexture *> *sources;
+@end
+@implementation NVDBoundary
+@end
+
 @implementation NVDMTLCommandBuffer {
+    NSMutableArray<NVDBoundary *> *_boundaries;
+    size_t _cursor, _nextBoundary;
+    dispatch_group_t _scheduled, _completed;
     NVDMTLCommandQueue *_nvdQueue;
     BOOL _retained;
     NSMutableArray *_retainedObjects;
@@ -183,6 +380,10 @@
     if (!self)
         return nil;
 
+    _scheduled = dispatch_group_create();
+    _completed = dispatch_group_create();
+    dispatch_group_enter(_scheduled);
+    dispatch_group_enter(_completed);
     _nvdQueue = queue;
     _retained = retainedReferences;
     _retainedObjects = retainedReferences ? [NSMutableArray array] : nil;
@@ -269,6 +470,56 @@
         _cmdCapacity = newCap;
     }
     _cmds[_cmdCount++] = *cmd;
+}
+
+- (NVDBoundary *)appendBoundary
+{
+    if (!_boundaries) _boundaries = [NSMutableArray array];
+    NVDBoundary *boundary = [NVDBoundary new];
+    boundary.end = _cmdCount;
+    boundary.targets = _iosurfaceTargets;
+    boundary.sources = _iosurfaceSources;
+    _iosurfaceTargets = nil;
+    _iosurfaceSources = nil;
+    [_boundaries addObject:boundary];
+    return boundary;
+}
+
+- (void)appendTransfer:(BOOL (^)(void))transfer
+{
+    [self appendBoundary].transfer = transfer;
+}
+
+- (void)encodeEvent:(id<MTLEvent>)event value:(uint64_t)value wait:(BOOL)wait
+{
+    if (![event isKindOfClass:NVDMTLEvent.class] || (event.device && event.device != self.device)) {
+        [self rejectEncoding];
+        return;
+    }
+    NVDBoundary *boundary = [self appendBoundary];
+    boundary.event = (NVDMTLEvent *)event;
+    boundary.value = value;
+    boundary.wait = wait;
+}
+
+- (void)encodeSignalEvent:(id<MTLEvent>)event value:(uint64_t)value
+{ [self encodeEvent:event value:value wait:NO]; }
+- (void)encodeWaitForEvent:(id<MTLEvent>)event value:(uint64_t)value
+{ [self encodeEvent:event value:value wait:YES]; }
+
+// MTLFence is scoped to ordered encoder work. The single synchronous
+// channel can conservatively flush all stages on both sides of the fence.
+- (void)encodeFence:(id<MTLFence>)fence render:(BOOL)render
+{
+    if (![fence isKindOfClass:NVDMTLFence.class] || fence.device != self.device) {
+        [self rejectEncoding];
+        return;
+    }
+    [self retainResourceIfNeeded:fence];
+    nvd_cmd_t cmd = {.type = NVD_CMD_MEMORY_BARRIER};
+    cmd.u.barrier.scope = MTLBarrierScopeBuffers | MTLBarrierScopeTextures | MTLBarrierScopeRenderTargets;
+    cmd.u.barrier.render = render;
+    [self appendCommand:&cmd];
 }
 
 - (void)rejectEncoding
@@ -441,15 +692,25 @@
         _nvdStatus = MTLCommandBufferStatusEnqueued;
     }
     _nvdStatus = MTLCommandBufferStatusCommitted;
-    _nvdStatus = MTLCommandBufferStatusScheduled;
+    if (!_boundaries || _boundaries.lastObject.end < _cmdCount || _iosurfaceTargets || _iosurfaceSources)
+        [self appendBoundary];
+    [_nvdQueue submitBuffer:self];
+}
 
-    [self dispatchHandlers:_scheduledHandlers];
+- (BOOL)executeUntilWait
+{
+    if (_nvdStatus == MTLCommandBufferStatusCommitted) {
+        _nvdStatus = MTLCommandBufferStatusScheduled;
+        dispatch_group_leave(_scheduled);
+        [self dispatchHandlers:_scheduledHandlers];
+    }
 
-    int rc = NVD_RMAPI_ERROR_INVALID_COMMAND;
-    BOOL loadFailed = NO;
-    BOOL storeFailed = NO;
-    BOOL unlockFailed = NO;
-    if (!_encodeFailed) {
+    int rc = _encodeFailed ? NVD_RMAPI_ERROR_INVALID_COMMAND : 0;
+    BOOL loadFailed = NO, storeFailed = NO, unlockFailed = NO;
+    while (!rc && _nextBoundary < _boundaries.count) {
+        NVDBoundary *step = _boundaries[_nextBoundary++];
+        _iosurfaceTargets = step.targets;
+        _iosurfaceSources = step.sources;
         // Protect staging from refresh through fence and store across all
         // queues on this device. A single lock avoids opposite lock orders
         // when two batches exchange source and destination.
@@ -484,14 +745,24 @@
                     }
                 }
             }
-            if (!loadFailed)
-                rc = [_nvdQueue submitCommands:_cmds count:_cmdCount];
+            if (loadFailed) rc = NVD_RMAPI_ERROR_INVALID_COMMAND;
+            else if (step.end > _cursor || (!_cmdCount && !step.event && !step.transfer))
+                rc = [_nvdQueue submitCommands:_cmds ? _cmds + _cursor : NULL count:step.end - _cursor];
             for (NVDMTLTexture *source in locked.reverseObjectEnumerator) {
                 if (IOSurfaceUnlock(source.iosurface, kIOSurfaceLockReadOnly, NULL) != KERN_SUCCESS)
                     unlockFailed = YES;
             }
             if (rc == 0 && !unlockFailed && _iosurfaceTargets.count)
                 storeFailed = ![self storeIOSurfaceTargets];
+        }
+        if (rc || unlockFailed || storeFailed) break;
+        _cursor = step.end;
+        if (step.transfer && !step.transfer()) rc = NVD_RMAPI_ERROR_INVALID_COMMAND;
+        if (step.wait) {
+            NVDMTLCommandQueue *queue = _nvdQueue;
+            if ([step.event deferUntil:step.value resume:^{ [queue drain]; }]) return NO;
+        } else if (step.event) {
+            [step.event signal:step.value];
         }
     }
     if (rc == 0 && !unlockFailed && !storeFailed) {
@@ -519,17 +790,20 @@
     _iosurfaceSources = nil;
     _iosurfaceTargets = nil;
     _presentations = nil;
+    _boundaries = nil;
     [self dispatchHandlers:_completedHandlers];
+    dispatch_group_leave(_completed);
+    return YES;
 }
 
 - (void)waitUntilScheduled
 {
-    /* Synchronous submission in M5a mock backend; async wait arrives in M5b. */
+    dispatch_group_wait(_scheduled, DISPATCH_TIME_FOREVER);
 }
 
 - (void)waitUntilCompleted
 {
-    /* Synchronous submission in M5a mock backend; async wait arrives in M5b. */
+    dispatch_group_wait(_completed, DISPATCH_TIME_FOREVER);
 }
 
 @end

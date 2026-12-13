@@ -92,6 +92,8 @@ static uint32_t
 nvdBytesPerPixel(MTLPixelFormat fmt)
 {
     switch (fmt) {
+    case MTLPixelFormatStencil8:
+    case MTLPixelFormatA8Unorm:
     case MTLPixelFormatR8Unorm:
     case MTLPixelFormatR8Snorm:
     case MTLPixelFormatR8Uint:
@@ -102,8 +104,17 @@ nvdBytesPerPixel(MTLPixelFormat fmt)
     case MTLPixelFormatR16Uint:
     case MTLPixelFormatR16Sint:
     case MTLPixelFormatR16Float:
+    case MTLPixelFormatDepth16Unorm:
+    case MTLPixelFormatRG8Snorm:
+    case MTLPixelFormatRG8Uint:
+    case MTLPixelFormatRG8Sint:
     case MTLPixelFormatRG8Unorm:
         return 2;
+    case MTLPixelFormatDepth32Float_Stencil8:
+    case MTLPixelFormatRGBA16Sint:
+    case MTLPixelFormatRGBA16Snorm:
+    case MTLPixelFormatRG32Uint:
+    case MTLPixelFormatRG32Sint:
     case MTLPixelFormatRGBA16Float:
     case MTLPixelFormatRGBA16Unorm:
     case MTLPixelFormatRGBA16Uint:
@@ -113,8 +124,16 @@ nvdBytesPerPixel(MTLPixelFormat fmt)
     case MTLPixelFormatRGBA32Uint:
     case MTLPixelFormatRGBA32Sint:
         return 16;
-    default:
-        return 4; /* RGBA8Unorm / BGRA8Unorm / R32Float / R32Uint etc. */
+    case MTLPixelFormatRGBA8Unorm: case MTLPixelFormatRGBA8Unorm_sRGB:
+    case MTLPixelFormatBGRA8Unorm: case MTLPixelFormatBGRA8Unorm_sRGB:
+    case MTLPixelFormatRGBA8Snorm: case MTLPixelFormatRGBA8Uint: case MTLPixelFormatRGBA8Sint:
+    case MTLPixelFormatR32Float: case MTLPixelFormatR32Sint: case MTLPixelFormatR32Uint:
+    case MTLPixelFormatRG16Float: case MTLPixelFormatRG16Unorm: case MTLPixelFormatRG16Snorm:
+    case MTLPixelFormatRG16Uint: case MTLPixelFormatRG16Sint: case MTLPixelFormatDepth32Float:
+    case MTLPixelFormatRGB10A2Unorm: case MTLPixelFormatRGB10A2Uint:
+    case MTLPixelFormatBGR10A2Unorm: case MTLPixelFormatRG11B10Float: case MTLPixelFormatRGB9E5Float:
+        return 4;
+    default: return 0;
     }
 }
 
@@ -294,6 +313,9 @@ nvdBytesPerPixel(MTLPixelFormat fmt)
     NVDMTLDevice *_nvdDevice;
     nvd_texture_t *_backendTexture;
     nvd_nil_layout_t _nilLayout;
+    NVDMTLTexture *_parent;
+    NSUInteger _baseLevel, _baseSlice;
+    MTLTextureSwizzleChannels _swizzle;
     MTLTextureType _textureType;
     MTLPixelFormat _pixelFormat;
     NSUInteger _width;
@@ -355,6 +377,7 @@ nvdBytesPerPixel(MTLPixelFormat fmt)
     _nvdDevice = (NVDMTLDevice *)buffer.device;
     _bufferOffset = offset;
     _bufferBytesPerRow = pitch;
+    _swizzle = d.swizzle;
     _textureType = d.textureType; _pixelFormat = d.pixelFormat;
     _width = d.width; _height = d.height; _depth = 1;
     _mipmapLevelCount = 1; _sampleCount = 1; _arrayLength = 1;
@@ -485,7 +508,12 @@ nvdBytesPerPixel(MTLPixelFormat fmt)
 - (nullable instancetype)initWithNVDDevice:(NVDMTLDevice *)device
                                 descriptor:(MTLTextureDescriptor *)descriptor
 {
-    if (!device || !descriptor)
+    if (!device || !descriptor || !nvdBytesPerPixel(descriptor.pixelFormat) ||
+        !descriptor.width || !descriptor.height || !descriptor.depth || !descriptor.arrayLength ||
+        descriptor.width > 16384 || descriptor.height > 16384 || descriptor.depth > 2048 ||
+        descriptor.arrayLength > 2048 || !descriptor.mipmapLevelCount || descriptor.mipmapLevelCount > 15 ||
+        !descriptor.sampleCount || descriptor.sampleCount > 8 ||
+        (descriptor.sampleCount & (descriptor.sampleCount - 1)))
         return nil;
     // RenderBox and CoreImage create render targets through the device factory.
     // Use the existing GPU-backed linear path for the supported single-level
@@ -517,6 +545,7 @@ nvdBytesPerPixel(MTLPixelFormat fmt)
         return nil;
 
     _nvdDevice = device;
+    _swizzle = descriptor.swizzle;
     _textureType = descriptor.textureType;
     _pixelFormat = descriptor.pixelFormat;
     _width = descriptor.width;
@@ -561,7 +590,7 @@ nvdBytesPerPixel(MTLPixelFormat fmt)
 {
     if (_surface)
         CFRelease(_surface);
-    if (_backendTexture && _nvdDevice && _nvdDevice.backend) {
+    if (!_parent && _backendTexture && _nvdDevice && _nvdDevice.backend) {
         _nvdDevice.backend->ops->texture_free(_nvdDevice.backend, _backendTexture);
     }
     _backendTexture = NULL;
@@ -591,11 +620,154 @@ nvdBytesPerPixel(MTLPixelFormat fmt)
 
 - (NSUInteger)allocatedSize
 {
+    if (_parent) return _parent.allocatedSize;
     if (_deviceAllocated && self.heap) return _linearBuffer.allocatedSize;
     if (_nilLayout.valid)
         return (NSUInteger)_nilLayout.size_B;
     return (NSUInteger)(_width * _height * _depth * (_arrayLength ? _arrayLength : 1) *
                         nvdBytesPerPixel(_pixelFormat));
+}
+
+- (id<MTLTexture>)parentTexture { return _parent; }
+- (NSUInteger)parentRelativeLevel { return _baseLevel; }
+- (NSUInteger)parentRelativeSlice { return _baseSlice; }
+- (id<MTLResource>)rootResource { return _parent ? (_parent.rootResource ?: _parent) : self.buffer; }
+- (MTLTextureSwizzleChannels)swizzle { return _swizzle; }
+- (BOOL)isFramebufferOnly { return NO; }
+- (NSUInteger)texelBytes { return nvdBytesPerPixel(_pixelFormat); }
+- (NSUInteger)sliceCount
+{
+    return _arrayLength * ((_textureType == MTLTextureTypeCube || _textureType == MTLTextureTypeCubeArray) ? 6 : 1);
+}
+
+- (MTLSize)sizeAtLevel:(NSUInteger)level
+{
+    if (level >= _mipmapLevelCount) return MTLSizeMake(0, 0, 0);
+    return MTLSizeMake(MAX(1UL, _width >> level), MAX(1UL, _height >> level), MAX(1UL, _depth >> level));
+}
+
+- (BOOL)validRegion:(MTLRegion)r level:(NSUInteger)level slice:(NSUInteger)slice
+{
+    MTLSize size = [self sizeAtLevel:level];
+    return slice < self.sliceCount && r.size.width && r.size.height && r.size.depth &&
+        r.origin.x < size.width && r.size.width <= size.width - r.origin.x &&
+        r.origin.y < size.height && r.size.height <= size.height - r.origin.y &&
+        r.origin.z < size.depth && r.size.depth <= size.depth - r.origin.z;
+}
+
+// MTLTexture.h: slices of cube textures are faces. Keep offsets relative to
+// the immediate parent, including for a view of an existing view.
+static unsigned textureFamily(MTLTextureType type)
+{
+    switch (type) {
+        case MTLTextureType1D: case MTLTextureType1DArray: return 1;
+        case MTLTextureType2D: case MTLTextureType2DArray:
+        case MTLTextureTypeCube: case MTLTextureTypeCubeArray: return 2;
+        case MTLTextureType3D: return 3;
+        default: return 0;
+    }
+}
+
+static MTLPixelFormat viewFormatGroup(MTLPixelFormat format)
+{
+    switch (format) {
+        case MTLPixelFormatRGBA8Unorm_sRGB: case MTLPixelFormatBGRA8Unorm_sRGB:
+        case MTLPixelFormatBGRA8Unorm: case MTLPixelFormatRGBA8Snorm:
+        case MTLPixelFormatRGBA8Uint: case MTLPixelFormatRGBA8Sint: return MTLPixelFormatRGBA8Unorm;
+        case MTLPixelFormatR8Snorm: case MTLPixelFormatR8Sint: case MTLPixelFormatR8Uint: return MTLPixelFormatR8Unorm;
+        case MTLPixelFormatRG8Snorm: case MTLPixelFormatRG8Sint: case MTLPixelFormatRG8Uint: return MTLPixelFormatRG8Unorm;
+        case MTLPixelFormatR16Snorm: case MTLPixelFormatR16Sint: case MTLPixelFormatR16Uint:
+        case MTLPixelFormatR16Float: return MTLPixelFormatR16Unorm;
+        case MTLPixelFormatRG16Snorm: case MTLPixelFormatRG16Sint: case MTLPixelFormatRG16Uint:
+        case MTLPixelFormatRG16Float: return MTLPixelFormatRG16Unorm;
+        case MTLPixelFormatRGBA16Snorm: case MTLPixelFormatRGBA16Sint: case MTLPixelFormatRGBA16Uint:
+        case MTLPixelFormatRGBA16Float: return MTLPixelFormatRGBA16Unorm;
+        case MTLPixelFormatR32Sint: case MTLPixelFormatR32Uint: return MTLPixelFormatR32Float;
+        case MTLPixelFormatRG32Sint: case MTLPixelFormatRG32Uint: return MTLPixelFormatRG32Float;
+        case MTLPixelFormatRGBA32Sint: case MTLPixelFormatRGBA32Uint: return MTLPixelFormatRGBA32Float;
+        default: return format;
+    }
+}
+
+- (id<MTLTexture>)newTextureViewWithPixelFormat:(MTLPixelFormat)format
+{
+    return [self newTextureViewWithPixelFormat:format textureType:_textureType
+        levels:NSMakeRange(0, _mipmapLevelCount) slices:NSMakeRange(0, self.sliceCount)];
+}
+
+- (id<MTLTexture>)newTextureViewWithPixelFormat:(MTLPixelFormat)format textureType:(MTLTextureType)type
+                                        levels:(NSRange)levels slices:(NSRange)slices
+{
+    return [self newTextureViewWithPixelFormat:format textureType:type levels:levels slices:slices swizzle:_swizzle];
+}
+
+- (id<MTLTexture>)newTextureViewWithDescriptor:(MTLTextureViewDescriptor *)d
+{
+    return [self newTextureViewWithPixelFormat:d.pixelFormat textureType:d.textureType
+        levels:d.levelRange slices:d.sliceRange swizzle:d.swizzle];
+}
+
+- (id<MTLTexture>)newTextureViewWithPixelFormat:(MTLPixelFormat)format textureType:(MTLTextureType)type
+                                        levels:(NSRange)levels slices:(NSRange)slices
+                                       swizzle:(MTLTextureSwizzleChannels)swizzle
+{
+    if (!textureFamily(type) || textureFamily(type) != textureFamily(_textureType) ||
+        viewFormatGroup(format) != viewFormatGroup(_pixelFormat) ||
+        !levels.length || levels.location >= _mipmapLevelCount || levels.length > _mipmapLevelCount - levels.location ||
+        !slices.length || slices.location >= self.sliceCount || slices.length > self.sliceCount - slices.location ||
+        swizzle.red > MTLTextureSwizzleAlpha || swizzle.green > MTLTextureSwizzleAlpha ||
+        swizzle.blue > MTLTextureSwizzleAlpha || swizzle.alpha > MTLTextureSwizzleAlpha)
+        return nil;
+    MTLSize size = [self sizeAtLevel:levels.location];
+    BOOL cube = type == MTLTextureTypeCube || type == MTLTextureTypeCubeArray;
+    if (cube && (size.width != size.height || slices.length % 6)) return nil;
+    NSUInteger arrays = slices.length / (cube ? 6 : 1);
+    if (arrays != 1 && type != MTLTextureType1DArray && type != MTLTextureType2DArray &&
+        type != MTLTextureTypeCubeArray) return nil;
+    NVDMTLTexture *view = [NVDMTLTexture new];
+    if (!view) return nil;
+    view->_parent = self;
+    view->_baseLevel = levels.location;
+    view->_baseSlice = slices.location;
+    view->_nvdDevice = _nvdDevice;
+    view->_backendTexture = _backendTexture;
+    view->_nilLayout = _nilLayout;
+    view->_linearBuffer = _linearBuffer;
+    view->_bufferOffset = _bufferOffset;
+    view->_bufferBytesPerRow = _bufferBytesPerRow;
+    view->_deviceAllocated = _deviceAllocated;
+    if (_surface) view->_surface = (IOSurfaceRef)CFRetain(_surface);
+    view->_surfaceRowPitch = _surfaceRowPitch;
+    view->_textureType = type;
+    view->_pixelFormat = format;
+    view->_swizzle = swizzle;
+    view->_width = size.width;
+    view->_height = size.height;
+    view->_depth = size.depth;
+    view->_mipmapLevelCount = levels.length;
+    view->_sampleCount = _sampleCount;
+    view->_arrayLength = arrays;
+    view->_usage = _usage;
+    view->_storageMode = _storageMode;
+    view->_cpuCacheMode = _cpuCacheMode;
+    return view;
+}
+
+- (BOOL)transfer:(MTLRegion)r level:(NSUInteger)level slice:(NSUInteger)slice
+           bytes:(void *)bytes row:(NSUInteger)row image:(NSUInteger)image upload:(BOOL)upload
+{
+    if (![self validRegion:r level:level slice:slice] || !bytes || _sampleCount != 1) return NO;
+    if (_parent)
+        return [_parent transfer:r level:_baseLevel + level slice:_baseSlice + slice
+                           bytes:bytes row:row image:image upload:upload];
+    if (_linearBuffer)
+        return [self transferLinear:r level:level slice:slice bytes:bytes pitch:row upload:upload];
+    nvd_backend_t *b = _nvdDevice.backend;
+    if (upload)
+        return b->ops->texture_upload(b, _backendTexture, level, slice, r.origin.x, r.origin.y, r.origin.z,
+            r.size.width, r.size.height, r.size.depth, bytes, row, image) == 0;
+    return b->ops->texture_download(b, _backendTexture, level, slice, r.origin.x, r.origin.y, r.origin.z,
+        r.size.width, r.size.height, r.size.depth, bytes, row, image) == 0;
 }
 
 - (void)replaceRegion:(MTLRegion)region
@@ -605,24 +777,8 @@ nvdBytesPerPixel(MTLPixelFormat fmt)
           bytesPerRow:(NSUInteger)bytesPerRow
         bytesPerImage:(NSUInteger)bytesPerImage
 {
-    if (_linearBuffer) {
-        [self transferLinear:region level:level slice:slice bytes:(void *)pixelBytes pitch:bytesPerRow upload:YES];
-        return;
-    }
-    nvd_backend_t *backend = _nvdDevice.backend;
-    backend->ops->texture_upload(backend,
-                                 _backendTexture,
-                                 (uint32_t)level,
-                                 (uint32_t)slice,
-                                 (uint32_t)region.origin.x,
-                                 (uint32_t)region.origin.y,
-                                 (uint32_t)region.origin.z,
-                                 (uint32_t)region.size.width,
-                                 (uint32_t)region.size.height,
-                                 (uint32_t)region.size.depth,
-                                 pixelBytes,
-                                 bytesPerRow,
-                                 bytesPerImage);
+    [self transfer:region level:level slice:slice bytes:(void *)pixelBytes
+               row:bytesPerRow image:bytesPerImage upload:YES];
 }
 
 - (void)replaceRegion:(MTLRegion)region
@@ -645,24 +801,8 @@ nvdBytesPerPixel(MTLPixelFormat fmt)
      mipmapLevel:(NSUInteger)level
            slice:(NSUInteger)slice
 {
-    if (_linearBuffer) {
-        [self transferLinear:region level:level slice:slice bytes:pixelBytes pitch:bytesPerRow upload:NO];
-        return;
-    }
-    nvd_backend_t *backend = _nvdDevice.backend;
-    backend->ops->texture_download(backend,
-                                   _backendTexture,
-                                   (uint32_t)level,
-                                   (uint32_t)slice,
-                                   (uint32_t)region.origin.x,
-                                   (uint32_t)region.origin.y,
-                                   (uint32_t)region.origin.z,
-                                   (uint32_t)region.size.width,
-                                   (uint32_t)region.size.height,
-                                   (uint32_t)region.size.depth,
-                                   pixelBytes,
-                                   bytesPerRow,
-                                   bytesPerImage);
+    [self transfer:region level:level slice:slice bytes:pixelBytes
+               row:bytesPerRow image:bytesPerImage upload:NO];
 }
 
 - (void)getBytes:(void *)pixelBytes

@@ -10,6 +10,7 @@
 #include "nvd_air_compiler.h"
 #include "nvd_air.h"
 #include "nvd_nil_layout.h"
+#include "nvd_texture_shadow.h"
 #include "nvd_pushbuf.h"
 #include "nvd_turing_qmd.h"
 
@@ -932,11 +933,8 @@ rmapi_texture_alloc(nvd_backend_t *base, const nvd_texture_desc_t *desc)
         return NULL;
 
     tex->desc = *desc;
-    uint32_t bpp = desc->bytes_per_pixel ? desc->bytes_per_pixel : 4;
-    tex->desc.bytes_per_pixel = bpp;
-    uint32_t slices = desc->array_length ? desc->array_length : 1;
-    tex->host_shadow_size = (size_t)desc->width * desc->height * desc->depth * slices * bpp;
-    tex->host_shadow = calloc(1, tex->host_shadow_size ? tex->host_shadow_size : 1);
+    tex->host_shadow_size = nvd_shadow_size(desc);
+    if (tex->host_shadow_size) tex->host_shadow = calloc(1, tex->host_shadow_size);
     if (!tex->host_shadow) {
         free(tex);
         return NULL;
@@ -997,28 +995,9 @@ rmapi_texture_upload(nvd_backend_t *base,
                      uint64_t bytes_per_image)
 {
     (void)base;
-    (void)mip_level;
-    (void)bytes_per_image;
-    if (!tex || !src_bytes)
-        return -1;
-    if (x + w > tex->desc.width || y + h > tex->desc.height || z + d > tex->desc.depth)
-        return -1;
-
-    uint32_t bpp = tex->desc.bytes_per_pixel;
-    size_t dst_stride = (size_t)tex->desc.width * bpp;
-    size_t slice_stride = dst_stride * tex->desc.height * tex->desc.depth;
-    size_t copy_bytes = (size_t)w * bpp;
-    size_t src_stride = bytes_per_row ? (size_t)bytes_per_row : copy_bytes;
-
-    for (uint32_t row = 0; row < h; row++) {
-        size_t dst_off = slice * slice_stride + (size_t)(y + row) * dst_stride + (size_t)x * bpp;
-        if (dst_off + copy_bytes > tex->host_shadow_size)
-            return -1;
-        memcpy(tex->host_shadow + dst_off,
-               (const uint8_t *)src_bytes + (size_t)row * src_stride,
-               copy_bytes);
-    }
-    return 0;
+    if (!tex) return -1;
+    return nvd_shadow_transfer(&tex->desc, tex->host_shadow, tex->host_shadow_size, mip_level, slice,
+        x, y, z, w, h, d, (void *)src_bytes, bytes_per_row, bytes_per_image, true);
 }
 
 static int
@@ -1033,28 +1012,9 @@ rmapi_texture_download(nvd_backend_t *base,
                        uint64_t bytes_per_image)
 {
     (void)base;
-    (void)mip_level;
-    (void)bytes_per_image;
-    if (!tex || !dst_bytes)
-        return -1;
-    if (x + w > tex->desc.width || y + h > tex->desc.height || z + d > tex->desc.depth)
-        return -1;
-
-    uint32_t bpp = tex->desc.bytes_per_pixel;
-    size_t src_stride = (size_t)tex->desc.width * bpp;
-    size_t slice_stride = src_stride * tex->desc.height * tex->desc.depth;
-    size_t copy_bytes = (size_t)w * bpp;
-    size_t dst_stride = bytes_per_row ? (size_t)bytes_per_row : copy_bytes;
-
-    for (uint32_t row = 0; row < h; row++) {
-        size_t src_off = slice * slice_stride + (size_t)(y + row) * src_stride + (size_t)x * bpp;
-        if (src_off + copy_bytes > tex->host_shadow_size)
-            return -1;
-        memcpy((uint8_t *)dst_bytes + (size_t)row * dst_stride,
-               tex->host_shadow + src_off,
-               copy_bytes);
-    }
-    return 0;
+    if (!tex) return -1;
+    return nvd_shadow_transfer(&tex->desc, tex->host_shadow, tex->host_shadow_size, mip_level, slice,
+        x, y, z, w, h, d, dst_bytes, bytes_per_row, bytes_per_image, false);
 }
 
 _Static_assert(NVD_MAX_TEXTURE_BINDINGS == NVD_AIR_TEXTURE_SLOTS &&

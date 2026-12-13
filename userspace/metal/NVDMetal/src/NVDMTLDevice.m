@@ -413,6 +413,16 @@ static uint64_t nvdTransferRate(io_service_t accelerator)
     return [[NVDMTLCommandQueue alloc] initWithNVDDevice:self maxCommandBufferCount:count];
 }
 
+#pragma mark - Synchronization
+
+- (id<MTLEvent>)newEvent { return [[NVDMTLEvent alloc] initWithDevice:self]; }
+- (id<MTLSharedEvent>)newSharedEvent { return [[NVDMTLSharedEvent alloc] initWithDevice:nil]; }
+- (id<MTLSharedEvent>)newSharedEventWithHandle:(MTLSharedEventHandle *)handle
+{
+    return [NVDMTLSharedEvent fromHandle:handle];
+}
+- (id<MTLFence>)newFence { return [[NVDMTLFence alloc] initWithDevice:self]; }
+
 #pragma mark - Resources
 
 - (MTLSizeAndAlign)heapBufferSizeAndAlignWithLength:(NSUInteger)length options:(MTLResourceOptions)options

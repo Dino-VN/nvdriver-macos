@@ -20,6 +20,19 @@ The CLI reads the selected entry's stage. Dynamic memory for the
 `--threadgroup-bytes=2:1024`. The C API returns owned SASS and optional
 NAK text. Release them together with `nvd_air_compile_result_free`.
 
+## Vertex inputs
+
+AIR `air.vertex_input` locations select `VERT_ATTRIB_GENERIC0 + i`.
+The vertex compiler returns masks for required attributes and float/half
+inputs separately from the shader buffer mask. Metal validates those masks
+against the vertex descriptor and snapshots the stream layout at pipeline
+creation. Fetch uses 32-bit lanes and converts to narrower AIR types.
+
+The sandboxed `nvd-metal-triangle --offline` test checks C597 stream
+addresses, sizes, stride, attribute offsets and UInt16/UInt32 indexed draws.
+It also checks rejection of missing streams and invalid index ranges.
+These checks do not exercise live rasterization.
+
 ## Textures
 
 Direct `texture2d<float>` and sampler bindings use independent Metal slots
@@ -47,9 +60,11 @@ store. Software filtering specialization is unsupported.
 
 `--test-air` uses local compute and graphics captures. When the offline
 `air-tests/nvd-msl2air` tool and project NVDMetal bundle are available, it
-regenerates the two `tools/texture_smoke.metal` captures with IOKit opens
-denied. Otherwise place `texture_compute.air` and `texture_fragment.air` in
-`$NVD_BUILD/air`. The tests check separate slot pairs in NAK assembly.
+regenerates captures from `tools/texture_smoke.metal` and
+`tools/vertex_smoke.metal` with IOKit opens denied. Otherwise place
+`texture_compute.air`, `texture_fragment.air` and `vertex_fetch.air` in
+`$NVD_BUILD/air`. The tests check texture slot pairs and the NAK attribute
+loads for `float4` at location 3 and `half2` at location 7.
 `--test-nir` also compiles F7H in memory when the system MPSImage library
 contains that entry.
 

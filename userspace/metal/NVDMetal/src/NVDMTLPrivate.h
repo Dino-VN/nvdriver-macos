@@ -115,6 +115,20 @@ NS_ASSUME_NONNULL_BEGIN
 + (MTLSizeAndAlign)textureLayout:(MTLTextureDescriptor *)descriptor limit:(NSUInteger)limit;
 @end
 
+@interface NVDMTLEvent : NSObject <MTLEvent>
+- (instancetype)initWithDevice:(nullable id<MTLDevice>)device;
+- (void)signal:(uint64_t)value;
+- (BOOL)deferUntil:(uint64_t)value resume:(dispatch_block_t)resume;
+@end
+
+@interface NVDMTLSharedEvent : NVDMTLEvent <MTLSharedEvent>
++ (nullable instancetype)fromHandle:(MTLSharedEventHandle *)handle;
+@end
+
+@interface NVDMTLFence : NSObject <MTLFence>
+- (instancetype)initWithDevice:(id<MTLDevice>)device;
+@end
+
 @interface NVDMTLCommandQueue : _MTLCommandQueue <MTLCommandQueue>
 @property (nonatomic, readonly, strong) NVDMTLDevice *nvdDevice;
 - (int)submitCommands:(const nvd_cmd_t * _Nullable)commands count:(size_t)count;
@@ -137,6 +151,8 @@ NS_ASSUME_NONNULL_BEGIN
 - (nullable instancetype)initWithNVDQueue:(NVDMTLCommandQueue *)queue
                        retainedReferences:(BOOL)retainedReferences;
 - (void)rejectEncoding;
+- (void)appendTransfer:(BOOL (^)(void))transfer;
+- (void)encodeFence:(id<MTLFence>)fence render:(BOOL)render;
 - (void)appendCommand:(const nvd_cmd_t *)cmd;
 - (void)retainResourceIfNeeded:(id)object;
 - (nullable id<MTLBuffer>)copyInlineBytes:(const void *)bytes length:(NSUInteger)length;
@@ -219,6 +235,12 @@ NS_ASSUME_NONNULL_BEGIN
                                 descriptor:(MTLTextureDescriptor *)descriptor
                                  iosurface:(IOSurfaceRef)surface
                                      plane:(NSUInteger)plane;
+@property (nonatomic, readonly) NSUInteger sliceCount;
+@property (nonatomic, readonly) NSUInteger texelBytes;
+- (MTLSize)sizeAtLevel:(NSUInteger)level;
+- (BOOL)validRegion:(MTLRegion)region level:(NSUInteger)level slice:(NSUInteger)slice;
+- (BOOL)transfer:(MTLRegion)region level:(NSUInteger)level slice:(NSUInteger)slice
+           bytes:(void *)bytes row:(NSUInteger)row image:(NSUInteger)image upload:(BOOL)upload;
 - (void)storeToLockedIOSurface;
 - (BOOL)loadFromIOSurface;
 - (BOOL)prepareLockedIOSurfaceSource;

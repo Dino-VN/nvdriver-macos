@@ -107,6 +107,11 @@ static int checkVertexFetch(const nvd_rmapi_submission_record_t *record, id<MTLB
                       NVVAL_GET(attribute, NVC597, SET_VERTEX_ATTRIBUTE_A, OFFSET) == 4 &&
                       NVDEF_TEST(attribute, NVC597, SET_VERTEX_ATTRIBUTE_A, COMPONENT_BIT_WIDTHS, ==, R32_G32_B32_A32) &&
                       NVDEF_TEST(attribute, NVC597, SET_VERTEX_ATTRIBUTE_A, NUMERICAL_TYPE, ==, NUM_FLOAT) &&
+                      NVDEF_TEST(WORD(NVC597_SET_VERTEX_ATTRIBUTE_A(7)), NVC597, SET_VERTEX_ATTRIBUTE_A, SOURCE, ==, ACTIVE) &&
+                      NVVAL_GET(WORD(NVC597_SET_VERTEX_ATTRIBUTE_A(7)), NVC597, SET_VERTEX_ATTRIBUTE_A, STREAM) == 5 &&
+                      NVVAL_GET(WORD(NVC597_SET_VERTEX_ATTRIBUTE_A(7)), NVC597, SET_VERTEX_ATTRIBUTE_A, OFFSET) == 20 &&
+                      NVDEF_TEST(WORD(NVC597_SET_VERTEX_ATTRIBUTE_A(7)), NVC597, SET_VERTEX_ATTRIBUTE_A, COMPONENT_BIT_WIDTHS, ==, R8_G8_B8_A8) &&
+                      NVDEF_TEST(WORD(NVC597_SET_VERTEX_ATTRIBUTE_A(7)), NVC597, SET_VERTEX_ATTRIBUTE_A, NUMERICAL_TYPE, ==, NUM_UNORM) &&
                       NVDEF_TEST(WORD(NVC597_SET_VERTEX_ATTRIBUTE_A(0)), NVC597, SET_VERTEX_ATTRIBUTE_A, SOURCE, ==, INACTIVE),
                       "FAIL: stage_in attribute 3\n");
                 uint32_t format = WORD(NVC597_SET_VERTEX_STREAM_A_FORMAT(5));
@@ -632,8 +637,8 @@ int main(int argc, char **argv) {
 
             id<MTLLibrary> fetchLibrary = [device newLibraryWithSource:
                 @"#include <metal_stdlib>\nusing namespace metal;\n"
-                 "struct Input { float4 p [[attribute(3)]]; };\n"
-                 "vertex float4 fetch_position(Input v [[stage_in]]) { return v.p; }\n"
+                 "struct Input { float4 p [[attribute(3)]]; float4 c [[attribute(7)]]; };\n"
+                 "vertex float4 fetch_position(Input v [[stage_in]]) { return v.p + v.c * 0.000001f; }\n"
                 options:nil error:&error];
             CHECK(fetchLibrary, "FAIL: stage_in MSL %s\n", error.localizedDescription.UTF8String);
             MTLRenderPipelineDescriptor *desc = [MTLRenderPipelineDescriptor new];
@@ -647,6 +652,9 @@ int main(int argc, char **argv) {
             vd.attributes[3].bufferIndex = 5;
             vd.attributes[3].offset = 4;
             vd.attributes[3].format = MTLVertexFormatFloat4;
+            vd.attributes[7].bufferIndex = 5;
+            vd.attributes[7].offset = 20;
+            vd.attributes[7].format = MTLVertexFormatUChar4Normalized;
             vd.layouts[5].stride = 24;
             vd.layouts[5].stepFunction = MTLVertexStepFunctionPerVertex;
             id<MTLRenderPipelineState> fetchPSO = [device newRenderPipelineStateWithDescriptor:desc error:&error];

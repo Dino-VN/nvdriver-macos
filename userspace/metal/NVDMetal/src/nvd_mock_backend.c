@@ -6,6 +6,7 @@
 #include "nvd_mock_backend.h"
 #include "nvd_air_compiler.h"
 #include "nvd_nil_layout.h"
+#include "nvd_texture_shadow.h"
 
 #include <pthread.h>
 #include <stdio.h>
@@ -212,11 +213,8 @@ mock_texture_alloc(nvd_backend_t *base, const nvd_texture_desc_t *desc)
         return NULL;
 
     tex->desc = *desc;
-    uint32_t bpp = desc->bytes_per_pixel ? desc->bytes_per_pixel : 4;
-    tex->desc.bytes_per_pixel = bpp;
-    uint32_t slices = desc->array_length ? desc->array_length : 1;
-    tex->data_size = (size_t)desc->width * desc->height * desc->depth * slices * bpp;
-    tex->data = calloc(1, tex->data_size > 0 ? tex->data_size : 1);
+    tex->data_size = nvd_shadow_size(desc);
+    if (tex->data_size) tex->data = calloc(1, tex->data_size);
     if (!tex->data) {
         free(tex);
         return NULL;
@@ -268,28 +266,9 @@ mock_texture_upload(nvd_backend_t *base,
                     uint64_t bytes_per_image)
 {
     (void)base;
-    (void)mip_level;
-    (void)bytes_per_image;
-    if (!tex || !src_bytes)
-        return -1;
-    if (x + w > tex->desc.width || y + h > tex->desc.height || z + d > tex->desc.depth)
-        return -1;
-
-    uint32_t bpp = tex->desc.bytes_per_pixel;
-    size_t dst_stride = (size_t)tex->desc.width * bpp;
-    size_t slice_stride = dst_stride * tex->desc.height * tex->desc.depth;
-    size_t copy_bytes = (size_t)w * bpp;
-    size_t src_stride = bytes_per_row ? (size_t)bytes_per_row : copy_bytes;
-
-    for (uint32_t row = 0; row < h; row++) {
-        size_t dst_off = slice * slice_stride + (size_t)(y + row) * dst_stride + (size_t)x * bpp;
-        if (dst_off + copy_bytes > tex->data_size)
-            return -1;
-        memcpy(tex->data + dst_off,
-               (const uint8_t *)src_bytes + (size_t)row * src_stride,
-               copy_bytes);
-    }
-    return 0;
+    if (!tex) return -1;
+    return nvd_shadow_transfer(&tex->desc, tex->data, tex->data_size, mip_level, slice,
+        x, y, z, w, h, d, (void *)src_bytes, bytes_per_row, bytes_per_image, true);
 }
 
 static int
@@ -304,28 +283,9 @@ mock_texture_download(nvd_backend_t *base,
                       uint64_t bytes_per_image)
 {
     (void)base;
-    (void)mip_level;
-    (void)bytes_per_image;
-    if (!tex || !dst_bytes)
-        return -1;
-    if (x + w > tex->desc.width || y + h > tex->desc.height || z + d > tex->desc.depth)
-        return -1;
-
-    uint32_t bpp = tex->desc.bytes_per_pixel;
-    size_t src_stride = (size_t)tex->desc.width * bpp;
-    size_t slice_stride = src_stride * tex->desc.height * tex->desc.depth;
-    size_t copy_bytes = (size_t)w * bpp;
-    size_t dst_stride = bytes_per_row ? (size_t)bytes_per_row : copy_bytes;
-
-    for (uint32_t row = 0; row < h; row++) {
-        size_t src_off = slice * slice_stride + (size_t)(y + row) * src_stride + (size_t)x * bpp;
-        if (src_off + copy_bytes > tex->data_size)
-            return -1;
-        memcpy((uint8_t *)dst_bytes + (size_t)row * dst_stride,
-               tex->data + src_off,
-               copy_bytes);
-    }
-    return 0;
+    if (!tex) return -1;
+    return nvd_shadow_transfer(&tex->desc, tex->data, tex->data_size, mip_level, slice,
+        x, y, z, w, h, d, dst_bytes, bytes_per_row, bytes_per_image, false);
 }
 
 static nvd_shader_t *

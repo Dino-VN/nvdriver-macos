@@ -226,6 +226,13 @@ if [[ -f "$METAL_SRC_DIR/test/nvd_metal3_test.m" ]]; then
         -o "$NVD_BUILD/nvd-metal3-test"
 fi
 
+if [[ -f "$METAL_SRC_DIR/test/nvd_metal_pipelines_test.m" ]]; then
+    xcrun clang "${OBJC_FLAGS[@]}" \
+        "$METAL_SRC_DIR/test/nvd_metal_pipelines_test.m" \
+        -framework Foundation -framework Metal -framework IOKit -framework MetalPerformanceShaders \
+        -o "$NVD_BUILD/nvd-metal-pipelines-test"
+fi
+
 echo "==> Build complete:"
 echo "    Bundle: $BUNDLE_DIR"
 echo "    Test:   $TEST_BIN"

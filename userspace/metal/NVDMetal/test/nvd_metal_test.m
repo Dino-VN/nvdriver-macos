@@ -1127,19 +1127,45 @@ test_msl_to_sass_pipelines(id<MTLDevice, NVDTestDeviceIntrospect> device,
           "expected clean failure for corrupt AIR bitcode");
     printf("  corrupt AIR cleanly rejected: %s\n", badErr.localizedDescription.UTF8String);
 
-    /* Verify clean error reporting when real AIR uses an unsupported intrinsic (atomics). */
-    NSString *unsupportedMsl =
+    /* Verify MSL 3.2 global atomics now compile cleanly to SM 75 SASS. */
+    NSString *atomicMsl =
         @"#include <metal_stdlib>\n"
         @"using namespace metal;\n"
-        @"kernel void atomic_unsupported(device atomic_uint *out [[buffer(0)]],\n"
-        @"                               uint gid [[thread_position_in_grid]]) {\n"
+        @"kernel void atomic_supported(device atomic_uint *out [[buffer(0)]],\n"
+        @"                             uint gid [[thread_position_in_grid]]) {\n"
         @"    atomic_fetch_add_explicit(out, gid, memory_order_relaxed);\n"
+        @"}\n";
+    NSError *atomicLibErr = nil;
+    id<MTLLibrary> atomicLib = [device newLibraryWithSource:atomicMsl options:nil error:&atomicLibErr];
+    CHECK(atomicLib != nil && atomicLibErr == nil, "failed to compile atomic_supported to AIR");
+    id<MTLFunction> atomicFn = [atomicLib newFunctionWithName:@"atomic_supported"];
+    CHECK(atomicFn != nil, "atomic_supported function missing");
+    NSError *atomicPsoErr = nil;
+    id<MTLComputePipelineState> atomicPso =
+        [device newComputePipelineStateWithFunction:atomicFn error:&atomicPsoErr];
+    CHECK(atomicPso != nil && atomicPsoErr == nil,
+          "expected MSL 3.2 atomic_fetch_add_explicit to compile cleanly");
+    printf("  MSL 3.2 atomic_supported compiled cleanly\n");
+
+    /* Verify clean error reporting when real AIR uses an unsupported Apple-only intrinsic. */
+    NSString *unsupportedMsl =
+        @"#include <metal_stdlib>\n"
+        @"#include <metal_simdgroup_matrix>\n"
+        @"using namespace metal;\n"
+        @"kernel void simdgroup_mm_unsupported(device float *a [[buffer(0)]],\n"
+        @"                                     device float *b [[buffer(1)]],\n"
+        @"                                     device float *c [[buffer(2)]]) {\n"
+        @"    simdgroup_float8x8 ma, mb, mc;\n"
+        @"    simdgroup_load(ma, a, 8);\n"
+        @"    simdgroup_load(mb, b, 8);\n"
+        @"    simdgroup_multiply_accumulate(mc, ma, mb, mc);\n"
+        @"    simdgroup_store(mc, c, 8);\n"
         @"}\n";
     NSError *trigLibErr = nil;
     id<MTLLibrary> trigLib = [device newLibraryWithSource:unsupportedMsl options:nil error:&trigLibErr];
-    CHECK(trigLib != nil && trigLibErr == nil, "failed to compile atomic_unsupported to AIR");
-    id<MTLFunction> trigFn = [trigLib newFunctionWithName:@"atomic_unsupported"];
-    CHECK(trigFn != nil, "atomic_unsupported function missing");
+    CHECK(trigLib != nil && trigLibErr == nil, "failed to compile simdgroup_mm_unsupported to AIR");
+    id<MTLFunction> trigFn = [trigLib newFunctionWithName:@"simdgroup_mm_unsupported"];
+    CHECK(trigFn != nil, "simdgroup_mm_unsupported function missing");
     NSError *trigPsoErr = nil;
     id<MTLComputePipelineState> trigPso =
         [device newComputePipelineStateWithFunction:trigFn error:&trigPsoErr];

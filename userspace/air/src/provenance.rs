@@ -826,6 +826,7 @@ mod tests {
             args,
             blocks: vec![crate::ir::AirBlock { id: 0, instrs }],
             values,
+            mesh_info: None,
         }
     }
     fn arg(id: u32, kind: AirArgKind, space: u32, access: AirAccess) -> AirArg {

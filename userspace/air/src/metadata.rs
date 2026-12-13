@@ -60,7 +60,9 @@ impl Stage {
             Self::Compute => Some(0),
             Self::Vertex => Some(1),
             Self::Fragment => Some(2),
-            _ => None,
+            Self::Mesh => Some(3),
+            Self::Object => Some(4),
+            Self::Unknown => None,
         }
     }
 }
@@ -95,6 +97,10 @@ pub enum ArgSemantic {
     DispatchThreadsPerThreadgroup,
     ThreadsPerSimdgroup,
     SimdgroupsPerThreadgroup,
+    ThreadIndexInQuadgroup,
+    QuadgroupIndexInThreadgroup,
+    QuadgroupsPerThreadgroup,
+    ThreadsPerQuadgroup,
     FrontFacing,
     SampleId,
     SampleMask,
@@ -119,6 +125,17 @@ impl ArgSemantic {
             Self::ThreadgroupPositionInGrid => AirArgKind::ThreadgroupPositionInGrid,
             Self::ThreadIndexInThreadgroup => AirArgKind::ThreadIndexInThreadgroup,
             Self::ThreadsPerThreadgroup => AirArgKind::ThreadsPerThreadgroup,
+            Self::ThreadIndexInSimdgroup => AirArgKind::ThreadIndexInSimdgroup,
+            Self::SimdgroupsPerThreadgroup => AirArgKind::SimdgroupsPerThreadgroup,
+            Self::SimdgroupIndexInThreadgroup => AirArgKind::SimdgroupIndexInThreadgroup,
+            Self::ThreadsPerSimdgroup => AirArgKind::ThreadsPerSimdgroup,
+            Self::ThreadIndexInQuadgroup => AirArgKind::ThreadIndexInQuadgroup,
+            Self::QuadgroupsPerThreadgroup => AirArgKind::QuadgroupsPerThreadgroup,
+            Self::QuadgroupIndexInThreadgroup => AirArgKind::QuadgroupIndexInThreadgroup,
+            Self::ThreadsPerQuadgroup => AirArgKind::ThreadsPerQuadgroup,
+            Self::ObjectPayload => AirArgKind::ObjectPayload,
+            Self::MeshGridProperties => AirArgKind::MeshGridProperties,
+            Self::Mesh => AirArgKind::Mesh,
             _ => AirArgKind::Unknown,
         }
     }
@@ -660,6 +677,10 @@ impl Table<'_> {
                 }
                 "air.threads_per_simdgroup" => d.semantic = ThreadsPerSimdgroup,
                 "air.simdgroups_per_threadgroup" => d.semantic = SimdgroupsPerThreadgroup,
+                "air.thread_index_in_quadgroup" => d.semantic = ThreadIndexInQuadgroup,
+                "air.quadgroup_index_in_threadgroup" => d.semantic = QuadgroupIndexInThreadgroup,
+                "air.quadgroups_per_threadgroup" => d.semantic = QuadgroupsPerThreadgroup,
+                "air.threads_per_quadgroup" => d.semantic = ThreadsPerQuadgroup,
                 "air.front_facing" => d.semantic = FrontFacing,
                 "air.sample_id" => d.semantic = SampleId,
                 "air.sample_mask" | "air.sample_mask_in" => d.semantic = SampleMask,
@@ -1168,7 +1189,9 @@ mod tests {
         assert_eq!(Stage::Compute.ir_stage(), Some(0));
         assert_eq!(Stage::Vertex.ir_stage(), Some(1));
         assert_eq!(Stage::Fragment.ir_stage(), Some(2));
-        assert_eq!(Stage::Mesh.ir_stage(), None);
+        assert_eq!(Stage::Mesh.ir_stage(), Some(3));
+        assert_eq!(Stage::Object.ir_stage(), Some(4));
+        assert_eq!(Stage::Unknown.ir_stage(), None);
     }
 
     // Build the same zero-based node graph as parser.rs without requiring a

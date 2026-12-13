@@ -17,7 +17,7 @@ use crate::bitstream::{
 };
 use crate::ir::{
     AirAccess, AirArg, AirArgKind, AirBlock, AirConstant, AirGlobal, AirInstr, AirInstrKind,
-    AirKernel, AirModule, AirType, AirValue,
+    AirKernel, AirMeshMetadata, AirMeshTopology, AirModule, AirType, AirValue,
 };
 
 // MODULE_BLOCK record codes
@@ -44,6 +44,7 @@ const TYPE_CODE_STRUCT_ANON: u32 = 18;
 const TYPE_CODE_STRUCT_NAME: u32 = 19;
 const TYPE_CODE_STRUCT_NAMED: u32 = 20;
 const TYPE_CODE_FUNCTION: u32 = 21;
+const TYPE_CODE_BFLOAT: u32 = 23;
 const TYPE_CODE_OPAQUE_POINTER: u32 = 25;
 
 // CONSTANTS_BLOCK record codes
@@ -139,6 +140,7 @@ fn parse_types(block: &Block) -> Result<Vec<AirType>> {
             }
             TYPE_CODE_VOID => types.push(AirType::Void),
             TYPE_CODE_HALF => types.push(AirType::Half),
+            TYPE_CODE_BFLOAT => types.push(AirType::BFloat),
             TYPE_CODE_FLOAT => types.push(AirType::Float),
             TYPE_CODE_DOUBLE => types.push(AirType::Double),
             TYPE_CODE_LABEL | TYPE_CODE_METADATA => types.push(AirType::Label),
@@ -245,7 +247,7 @@ fn parse_constants(block: &Block, types: &[AirType], values: &mut Vec<AirValue>)
             CST_CODE_UNDEF | CST_CODE_POISON => AirConstant::Undef,
             CST_CODE_INTEGER | CST_CODE_WIDE_INTEGER => AirConstant::Int(decode_signed_vbr(first)),
             CST_CODE_FLOAT => match cur_ty {
-                AirType::Half => AirConstant::Float16Bits(first as u16),
+                AirType::Half | AirType::BFloat => AirConstant::Float16Bits(first as u16),
                 AirType::Float => AirConstant::Float32(f32::from_bits(first as u32)),
                 AirType::Double => AirConstant::Float64(f64::from_bits(first)),
                 _ => AirConstant::Unsupported(rec.code),
@@ -403,6 +405,33 @@ fn resolve_rel(next_id: u32, encoded: u64, use_rel: bool) -> u32 {
     } else {
         encoded as u32
     }
+}
+
+/// LLVM BitcodeReader.cpp::getValueTypePair: when the decoded value ID is a
+/// forward reference (`>= next_id`), the record encodes its explicit type ID
+/// immediately after the value ID.
+fn decode_val_type_pair(
+    ops: &[u64],
+    oi: &mut usize,
+    next_id: u32,
+    use_rel: bool,
+) -> Result<(u32, Option<u32>)> {
+    if *oi >= ops.len() {
+        return Err(err("missing value operand"));
+    }
+    let val_id = resolve_rel(next_id, ops[*oi], use_rel);
+    *oi += 1;
+    let explicit_ty = if val_id >= next_id {
+        if *oi >= ops.len() {
+            return Err(err("missing forward-reference type operand"));
+        }
+        let ty_id = ops[*oi] as u32;
+        *oi += 1;
+        Some(ty_id)
+    } else {
+        None
+    };
+    Ok((val_id, explicit_ty))
 }
 
 // LLVM BitCodeFormat, FUNC_CODE_INST_{INSERT,EXTRACT}VAL. Only the
@@ -710,23 +739,28 @@ fn parse_function_body(
                         }
                     }
                     FUNC_CODE_INST_LOAD => {
-                        if rec.ops.len() < 3 {
+                        let mut oi = 0usize;
+                        let (ptr, ptr_ty_id) =
+                            decode_val_type_pair(&rec.ops, &mut oi, next_id, use_rel)?;
+                        let rem = rec.ops.len().saturating_sub(oi);
+                        if rem < 2 {
                             return Err(err("LOAD record too short"));
                         }
-                        let ptr = resolve_rel(next_id, rec.ops[0], use_rel);
-                        let (res_ty, align_enc, vol) = if rec.ops.len() >= 4 {
-                            let ty = types
-                                .get(rec.ops[1] as usize)
-                                .cloned()
-                                .unwrap_or(AirType::Opaque);
-                            (ty, rec.ops[2], rec.ops[3] != 0)
+                        let res_ty = if rem > 2 {
+                            let ty_id = rec.ops[oi] as usize;
+                            oi += 1;
+                            types.get(ty_id).cloned().unwrap_or(AirType::Opaque)
                         } else {
-                            let ty = match values.get(ptr as usize).map(|v| &v.ty) {
+                            let ptr_ty = ptr_ty_id
+                                .and_then(|tid| types.get(tid as usize))
+                                .or_else(|| values.get(ptr as usize).map(|v| &v.ty));
+                            match ptr_ty {
                                 Some(AirType::Pointer { pointee, .. }) => (**pointee).clone(),
                                 _ => AirType::Opaque,
-                            };
-                            (ty, rec.ops[1], rec.ops[2] != 0)
+                            }
                         };
+                        let align_enc = rec.ops[oi];
+                        let vol = rec.ops[oi + 1] != 0;
                         let align = decode_alignment(align_enc)?;
                         values.push(AirValue::ssa(res_ty.clone()));
                         AirInstr {
@@ -740,14 +774,17 @@ fn parse_function_body(
                         }
                     }
                     FUNC_CODE_INST_STORE => {
-                        if rec.ops.len() < 4 {
+                        let mut oi = 0usize;
+                        let (ptr, _) =
+                            decode_val_type_pair(&rec.ops, &mut oi, next_id, use_rel)?;
+                        let (val, _) =
+                            decode_val_type_pair(&rec.ops, &mut oi, next_id, use_rel)?;
+                        if oi + 2 > rec.ops.len() {
                             return Err(err("STORE record too short"));
                         }
-                        let ptr = resolve_rel(next_id, rec.ops[0], use_rel);
-                        let val = resolve_rel(next_id, rec.ops[1], use_rel);
-                        let align_enc = rec.ops[2];
+                        let align_enc = rec.ops[oi];
                         let align = decode_alignment(align_enc)?;
-                        let volatile = rec.ops[3] != 0;
+                        let volatile = rec.ops[oi + 1] != 0;
                         AirInstr {
                             result_id: None,
                             result_ty: AirType::Void,
@@ -927,16 +964,21 @@ fn parse_function_body(
                         }
                     }
                     FUNC_CODE_INST_SHUFFLEVEC => {
-                        let [lhs, rhs, mask] = rec.ops.as_slice() else {
-                            return Err(err("unsupported SHUFFLEVEC record"));
-                        };
-                        let lhs = resolve_rel(next_id, *lhs, use_rel);
-                        let rhs = resolve_rel(next_id, *rhs, use_rel);
-                        let mask = resolve_rel(next_id, *mask, use_rel);
-                        let (Some(AirType::Vector { elem, .. }), Some(AirType::Vector { len, .. })) = (
-                            values.get(lhs as usize).map(|v| &v.ty),
-                            values.get(mask as usize).map(|v| &v.ty),
-                        ) else {
+                        let mut oi = 0usize;
+                        let (lhs, lhs_ty_id) =
+                            decode_val_type_pair(&rec.ops, &mut oi, next_id, use_rel)?;
+                        let (rhs, _) = decode_val_type_pair(&rec.ops, &mut oi, next_id, use_rel)?;
+                        let (mask, mask_ty_id) =
+                            decode_val_type_pair(&rec.ops, &mut oi, next_id, use_rel)?;
+                        let lhs_ty = lhs_ty_id
+                            .and_then(|tid| types.get(tid as usize))
+                            .or_else(|| values.get(lhs as usize).map(|v| &v.ty));
+                        let mask_ty = mask_ty_id
+                            .and_then(|tid| types.get(tid as usize))
+                            .or_else(|| values.get(mask as usize).map(|v| &v.ty));
+                        let (Some(AirType::Vector { elem, .. }), Some(AirType::Vector { len, .. })) =
+                            (lhs_ty, mask_ty)
+                        else {
                             return Err(err("SHUFFLEVEC requires vector operands and mask"));
                         };
                         let ty = AirType::Vector {
@@ -1374,9 +1416,15 @@ pub fn parse_air_module(data: &[u8]) -> Result<AirModule> {
     let use_rel = version >= 1;
     let mut kernels = Vec::new();
 
-    // AIR 2.8 entry schemas measured in docs/METAL-3D-DESIGN.md. Keep the
-    // stage explicit so graphics entries cannot be compiled as compute.
-    for (metadata_name, stage) in [("air.kernel", 0), ("air.vertex", 1), ("air.fragment", 2)] {
+    // AIR 2.8 entry schemas measured in docs/METAL-3D-DESIGN.md and MSL 3.0-3.2
+    // mesh/object probes. Keep the stage explicit so stages never collide.
+    for (metadata_name, stage) in [
+        ("air.kernel", 0),
+        ("air.vertex", 1),
+        ("air.fragment", 2),
+        ("air.mesh", 3),
+        ("air.object", 4),
+    ] {
         if let Some(kernel_md_ids) = named_md.get(metadata_name) {
             for &kmd_id in kernel_md_ids {
                 let Some(ktuple) = md_as_tuple(&md_nodes, Some(kmd_id)) else {
@@ -1404,6 +1452,11 @@ pub fn parse_air_module(data: &[u8]) -> Result<AirModule> {
 
                 let mut args = Vec::new();
                 let mut output_kind = 0;
+                let mut mesh_info = if matches!(stage, 3 | 4) {
+                    Some(AirMeshMetadata::default())
+                } else {
+                    None
+                };
                 if let Some(outputs) = ktuple.get(1).and_then(|&o| md_as_tuple(&md_nodes, o)) {
                     if outputs.len() == 1 {
                         if let Some(output) = md_as_tuple(&md_nodes, outputs[0]) {
@@ -1469,6 +1522,66 @@ pub fn parse_air_module(data: &[u8]) -> Result<AirModule> {
                                     }
                                     "air.thread_index_in_threadgroup" => {
                                         kind = AirArgKind::ThreadIndexInThreadgroup
+                                    }
+                                    "air.thread_index_in_simdgroup" => {
+                                        kind = AirArgKind::ThreadIndexInSimdgroup
+                                    }
+                                    "air.simdgroups_per_threadgroup" => {
+                                        kind = AirArgKind::SimdgroupsPerThreadgroup
+                                    }
+                                    "air.simdgroup_index_in_threadgroup" => {
+                                        kind = AirArgKind::SimdgroupIndexInThreadgroup
+                                    }
+                                    "air.threads_per_simdgroup" => {
+                                        kind = AirArgKind::ThreadsPerSimdgroup
+                                    }
+                                    "air.thread_index_in_quadgroup" => {
+                                        kind = AirArgKind::ThreadIndexInQuadgroup
+                                    }
+                                    "air.quadgroups_per_threadgroup" => {
+                                        kind = AirArgKind::QuadgroupsPerThreadgroup
+                                    }
+                                    "air.quadgroup_index_in_threadgroup" => {
+                                        kind = AirArgKind::QuadgroupIndexInThreadgroup
+                                    }
+                                    "air.threads_per_quadgroup" => {
+                                        kind = AirArgKind::ThreadsPerQuadgroup
+                                    }
+                                    "air.payload" => {
+                                        kind = AirArgKind::ObjectPayload;
+                                        if address_space == 0 {
+                                            address_space = 6;
+                                        }
+                                    }
+                                    "air.mesh_grid_properties" => {
+                                        kind = AirArgKind::MeshGridProperties
+                                    }
+                                    "air.mesh" => {
+                                        kind = AirArgKind::Mesh;
+                                        if let Some(mt) = md_as_tuple(
+                                            &md_nodes,
+                                            arg_tuple.get(i + 1).copied().flatten(),
+                                        ) {
+                                            if mt.len() >= 6
+                                                && md_as_str(&md_nodes, mt[0])
+                                                    == Some("air.mesh_type_info")
+                                            {
+                                                let mi = mesh_info
+                                                    .get_or_insert_with(AirMeshMetadata::default);
+                                                mi.max_vertices =
+                                                    md_as_u32(&md_nodes, &module_values, mt[3])
+                                                        .unwrap_or(mi.max_vertices);
+                                                mi.max_primitives =
+                                                    md_as_u32(&md_nodes, &module_values, mt[4])
+                                                        .unwrap_or(mi.max_primitives);
+                                                mi.topology = match md_as_str(&md_nodes, mt[5]) {
+                                                    Some("air.point") => AirMeshTopology::Point,
+                                                    Some("air.line") => AirMeshTopology::Line,
+                                                    _ => AirMeshTopology::Triangle,
+                                                };
+                                                i += 1;
+                                            }
+                                        }
                                     }
                                     "air.location_index" => {
                                         if let Some(v) = md_as_u32(
@@ -1541,6 +1654,15 @@ pub fn parse_air_module(data: &[u8]) -> Result<AirModule> {
                             .get(arg_index as usize)
                             .cloned()
                             .unwrap_or(AirType::Opaque);
+                        if kind == AirArgKind::ObjectPayload {
+                            let mi = mesh_info.get_or_insert_with(AirMeshMetadata::default);
+                            if type_size != 0 {
+                                mi.payload_size = type_size;
+                            }
+                            if type_align != 0 {
+                                mi.payload_align = type_align;
+                            }
+                        }
                         args.push(AirArg {
                             arg_index,
                             value_id: first_arg_val_id + arg_index,
@@ -1556,6 +1678,35 @@ pub fn parse_air_module(data: &[u8]) -> Result<AirModule> {
                         });
                     }
                 }
+                for &extra in ktuple.iter().skip(3) {
+                    if let Some(et) = md_as_tuple(&md_nodes, extra) {
+                        match et.first().and_then(|&o| md_as_str(&md_nodes, o)) {
+                            Some("air.max_vertex_count") => {
+                                if let Some(v) = md_as_u32(
+                                    &md_nodes,
+                                    &module_values,
+                                    et.get(1).copied().flatten(),
+                                ) {
+                                    mesh_info
+                                        .get_or_insert_with(AirMeshMetadata::default)
+                                        .max_vertices = v;
+                                }
+                            }
+                            Some("air.max_primitive_count") => {
+                                if let Some(v) = md_as_u32(
+                                    &md_nodes,
+                                    &module_values,
+                                    et.get(1).copied().flatten(),
+                                ) {
+                                    mesh_info
+                                        .get_or_insert_with(AirMeshMetadata::default)
+                                        .max_primitives = v;
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
 
                 kernels.push(AirKernel {
                     name: fd.name.clone(),
@@ -1565,6 +1716,7 @@ pub fn parse_air_module(data: &[u8]) -> Result<AirModule> {
                     args,
                     blocks,
                     values,
+                    mesh_info,
                 });
             }
         }
@@ -1727,5 +1879,23 @@ mod control_flow_tests {
         ] {
             assert!(parse(ops).is_err(), "{ops:?}");
         }
+    }
+
+    #[test]
+    fn forward_ref_store_and_bfloat_type_parse() {
+        let mut oi = 0usize;
+        let ops = [1u64, u32::MAX as u64 - 3, 1, 7, 0];
+        let (ptr, ptr_ty) = decode_val_type_pair(&ops, &mut oi, 10, true).unwrap();
+        assert_eq!((ptr, ptr_ty, oi), (9, None, 1));
+        let (val, val_ty) = decode_val_type_pair(&ops, &mut oi, 10, true).unwrap();
+        assert_eq!((val, val_ty, oi), (14, Some(1), 3));
+        assert_eq!(decode_alignment(ops[oi]).unwrap(), 64);
+
+        let type_block = Block {
+            id: TYPE_BLOCK_ID_NEW,
+            items: vec![record(TYPE_CODE_BFLOAT, &[])],
+        };
+        let tys = parse_types(&type_block).unwrap();
+        assert_eq!(tys, vec![AirType::BFloat]);
     }
 }

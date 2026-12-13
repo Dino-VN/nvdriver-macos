@@ -11,6 +11,7 @@ pub enum AirType {
     Void,
     Int(u32),
     Half,
+    BFloat,
     Float,
     Double,
     Pointer {
@@ -44,7 +45,7 @@ impl AirType {
         match self {
             AirType::Void | AirType::Label | AirType::Opaque | AirType::Function { .. } => 0,
             AirType::Int(bits) => (*bits).div_ceil(8),
-            AirType::Half => 2,
+            AirType::Half | AirType::BFloat => 2,
             AirType::Float => 4,
             AirType::Double => 8,
             AirType::Pointer { .. } => 8,
@@ -64,6 +65,7 @@ impl AirType {
         match self {
             AirType::Int(1 | 8 | 16 | 32 | 64)
             | AirType::Half
+            | AirType::BFloat
             | AirType::Float
             | AirType::Double
             | AirType::Pointer { .. } => {
@@ -97,8 +99,16 @@ impl AirType {
 
     pub fn is_float_or_float_vec(&self) -> bool {
         match self {
-            AirType::Half | AirType::Float | AirType::Double => true,
+            AirType::Half | AirType::BFloat | AirType::Float | AirType::Double => true,
             AirType::Vector { elem, .. } => elem.is_float_or_float_vec(),
+            _ => false,
+        }
+    }
+
+    pub fn is_bfloat_or_bfloat_vec(&self) -> bool {
+        match self {
+            AirType::BFloat => true,
+            AirType::Vector { elem, .. } => elem.is_bfloat_or_bfloat_vec(),
             _ => false,
         }
     }
@@ -108,6 +118,7 @@ impl AirType {
             AirType::Void => "void".to_string(),
             AirType::Int(w) => format!("i{}", w),
             AirType::Half => "half".to_string(),
+            AirType::BFloat => "bfloat".to_string(),
             AirType::Float => "float".to_string(),
             AirType::Double => "double".to_string(),
             AirType::Pointer {
@@ -227,6 +238,57 @@ pub enum AirArgKind {
     FragmentPosition,
     Texture,
     Sampler,
+    ThreadIndexInSimdgroup,
+    SimdgroupsPerThreadgroup,
+    SimdgroupIndexInThreadgroup,
+    ThreadsPerSimdgroup,
+    ThreadIndexInQuadgroup,
+    QuadgroupsPerThreadgroup,
+    QuadgroupIndexInThreadgroup,
+    ThreadsPerQuadgroup,
+    ObjectPayload,
+    MeshGridProperties,
+    Mesh,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u32)]
+pub enum AirStage {
+    Compute = 0,
+    Vertex = 1,
+    Fragment = 2,
+    Mesh = 3,
+    Object = 4,
+}
+
+impl AirStage {
+    pub fn from_u32(v: u32) -> Option<Self> {
+        match v {
+            0 => Some(Self::Compute),
+            1 => Some(Self::Vertex),
+            2 => Some(Self::Fragment),
+            3 => Some(Self::Mesh),
+            4 => Some(Self::Object),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AirMeshTopology {
+    Point,
+    Line,
+    #[default]
+    Triangle,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AirMeshMetadata {
+    pub max_vertices: u32,
+    pub max_primitives: u32,
+    pub topology: AirMeshTopology,
+    pub payload_size: u32,
+    pub payload_align: u32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -384,7 +446,7 @@ pub struct AirBlock {
 #[derive(Debug, Clone)]
 pub struct AirKernel {
     pub name: String,
-    /// 0 = compute, 1 = vertex, 2 = fragment (named AIR metadata).
+    /// 0 = compute, 1 = vertex, 2 = fragment, 3 = mesh, 4 = object (named AIR metadata).
     pub stage: u32,
     /// Single position (1) or color-0 (2) output; zero means unsupported shape.
     pub output_kind: u32,
@@ -394,6 +456,14 @@ pub struct AirKernel {
     /// Complete value table in scope for this function:
     /// module values (globals/functions/constants) followed by function args and SSA instructions.
     pub values: Vec<AirValue>,
+    /// Meshlet / object payload metadata populated for `[[mesh]]` and `[[object]]` entries.
+    pub mesh_info: Option<AirMeshMetadata>,
+}
+
+impl AirKernel {
+    pub fn stage_enum(&self) -> Option<AirStage> {
+        AirStage::from_u32(self.stage)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -459,7 +529,19 @@ impl AirModule {
         }
 
         for k in &self.kernels {
-            let _ = writeln!(out, "\ndefine kernel void @{} (", k.name);
+            let stage_kw = match k.stage {
+                3 => "mesh",
+                4 => "object",
+                _ => "kernel",
+            };
+            let _ = writeln!(out, "\ndefine {stage_kw} void @{} (", k.name);
+            if let Some(m) = &k.mesh_info {
+                let _ = writeln!(
+                    out,
+                    "  ; mesh_info: max_vertices={} max_primitives={} topology={:?} payload_size={} payload_align={}",
+                    m.max_vertices, m.max_primitives, m.topology, m.payload_size, m.payload_align
+                );
+            }
             for arg in &k.args {
                 let kind_str = match arg.kind {
                     AirArgKind::Buffer => format!(
@@ -483,6 +565,29 @@ impl AirModule {
                     AirArgKind::InstanceId => "[[instance_id]]".to_string(),
                     AirArgKind::Texture => format!("[[texture({})]]", arg.buffer_index),
                     AirArgKind::Sampler => format!("[[sampler({})]]", arg.buffer_index),
+                    AirArgKind::ThreadIndexInSimdgroup => {
+                        "[[thread_index_in_simdgroup]]".to_string()
+                    }
+                    AirArgKind::SimdgroupsPerThreadgroup => {
+                        "[[simdgroups_per_threadgroup]]".to_string()
+                    }
+                    AirArgKind::SimdgroupIndexInThreadgroup => {
+                        "[[simdgroup_index_in_threadgroup]]".to_string()
+                    }
+                    AirArgKind::ThreadsPerSimdgroup => "[[threads_per_simdgroup]]".to_string(),
+                    AirArgKind::ThreadIndexInQuadgroup => {
+                        "[[thread_index_in_quadgroup]]".to_string()
+                    }
+                    AirArgKind::QuadgroupsPerThreadgroup => {
+                        "[[quadgroups_per_threadgroup]]".to_string()
+                    }
+                    AirArgKind::QuadgroupIndexInThreadgroup => {
+                        "[[quadgroup_index_in_threadgroup]]".to_string()
+                    }
+                    AirArgKind::ThreadsPerQuadgroup => "[[threads_per_quadgroup]]".to_string(),
+                    AirArgKind::ObjectPayload => "[[payload]]".to_string(),
+                    AirArgKind::MeshGridProperties => "[[mesh_grid_properties]]".to_string(),
+                    AirArgKind::Mesh => "[[mesh]]".to_string(),
                 };
                 let _ = writeln!(
                     out,

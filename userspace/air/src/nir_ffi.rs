@@ -77,6 +77,43 @@ mod raw {
     pub const NVD_NIR_AT_SAMPLE: _bindgen_ty_2 = 3;
     pub const NVD_NIR_AT_OFFSET: _bindgen_ty_2 = 4;
     pub type _bindgen_ty_2 = ::std::os::raw::c_uint;
+    pub const NVD_NIR_SHUFFLE: u32 = 0;
+    pub const NVD_NIR_SHUFFLE_XOR: u32 = 1;
+    pub const NVD_NIR_SHUFFLE_UP: u32 = 2;
+    pub const NVD_NIR_SHUFFLE_DOWN: u32 = 3;
+    pub const NVD_NIR_QUAD_BROADCAST: u32 = 4;
+    pub const NVD_NIR_READ_INVOCATION: u32 = 5;
+    pub const NVD_NIR_REDUCE: u32 = 0;
+    pub const NVD_NIR_INCLUSIVE_SCAN: u32 = 1;
+    pub const NVD_NIR_EXCLUSIVE_SCAN: u32 = 2;
+    pub const NVD_NIR_DIM_1D: u32 = 0;
+    pub const NVD_NIR_DIM_2D: u32 = 1;
+    pub const NVD_NIR_DIM_3D: u32 = 2;
+    pub const NVD_NIR_DIM_CUBE: u32 = 3;
+    pub const NVD_NIR_DIM_BUF: u32 = 4;
+    pub const NVD_NIR_DIM_MS: u32 = 5;
+    pub const NVD_NIR_TEXOP_TEX: u32 = 0;
+    pub const NVD_NIR_TEXOP_TXB: u32 = 1;
+    pub const NVD_NIR_TEXOP_TXL: u32 = 2;
+    pub const NVD_NIR_TEXOP_TXD: u32 = 3;
+    pub const NVD_NIR_TEXOP_TXF: u32 = 4;
+    pub const NVD_NIR_TEXOP_TXF_MS: u32 = 5;
+    pub const NVD_NIR_TEXOP_TXS: u32 = 6;
+    pub const NVD_NIR_TEXOP_LOD: u32 = 7;
+    pub const NVD_NIR_TEXOP_TG4: u32 = 8;
+    pub const NVD_NIR_TEXOP_QUERY_LEVELS: u32 = 9;
+    pub const NVD_NIR_TEXOP_TEXTURE_SAMPLES: u32 = 10;
+    pub const NVD_NIR_TEX_SRC_COORD: u32 = 0;
+    pub const NVD_NIR_TEX_SRC_COMPARATOR: u32 = 1;
+    pub const NVD_NIR_TEX_SRC_OFFSET: u32 = 2;
+    pub const NVD_NIR_TEX_SRC_BIAS: u32 = 3;
+    pub const NVD_NIR_TEX_SRC_LOD: u32 = 4;
+    pub const NVD_NIR_TEX_SRC_MIN_LOD: u32 = 5;
+    pub const NVD_NIR_TEX_SRC_MS_INDEX: u32 = 6;
+    pub const NVD_NIR_TEX_SRC_DDX: u32 = 7;
+    pub const NVD_NIR_TEX_SRC_DDY: u32 = 8;
+    pub const NVD_NIR_TEX_SRC_TEXTURE_HANDLE: u32 = 9;
+    pub const NVD_NIR_TEX_SRC_SAMPLER_HANDLE: u32 = 10;
     #[repr(C)]
     #[derive(Debug, Default, Copy, Clone)]
     pub struct NvdNirLowerComputeOptions {
@@ -415,6 +452,42 @@ mod raw {
             semantics: u32,
             modes: u32,
         );
+        pub fn nvd_nir_barrier_ex(
+            arg1: *mut NvdNirBuilder,
+            exec_scope: u32,
+            mem_scope: u32,
+            semantics: u32,
+            modes: u32,
+        );
+        pub fn nvd_nir_subgroup_shuffle(
+            arg1: *mut NvdNirBuilder,
+            kind: u32,
+            val: *mut NvdNirDef,
+            idx: *mut NvdNirDef,
+        ) -> *mut NvdNirDef;
+        pub fn nvd_nir_subgroup_read_first(
+            arg1: *mut NvdNirBuilder,
+            val: *mut NvdNirDef,
+        ) -> *mut NvdNirDef;
+        pub fn nvd_nir_subgroup_reduce(
+            arg1: *mut NvdNirBuilder,
+            kind: u32,
+            nir_op: u32,
+            val: *mut NvdNirDef,
+        ) -> *mut NvdNirDef;
+        pub fn nvd_nir_subgroup_ballot(
+            arg1: *mut NvdNirBuilder,
+            cond: *mut NvdNirDef,
+        ) -> *mut NvdNirDef;
+        pub fn nvd_nir_subgroup_vote_any(
+            arg1: *mut NvdNirBuilder,
+            cond: *mut NvdNirDef,
+        ) -> *mut NvdNirDef;
+        pub fn nvd_nir_subgroup_vote_all(
+            arg1: *mut NvdNirBuilder,
+            cond: *mut NvdNirDef,
+        ) -> *mut NvdNirDef;
+        pub fn nvd_nir_subgroup_elect(arg1: *mut NvdNirBuilder) -> *mut NvdNirDef;
         pub fn nvd_nir_atomic(
             arg1: *mut NvdNirBuilder,
             shared: bool,
@@ -479,6 +552,29 @@ mod raw {
             coord: *mut NvdNirDef,
             value: *mut NvdNirDef,
         );
+        pub fn nvd_nir_image_store(
+            b: *mut NvdNirBuilder,
+            dim: u32,
+            is_array: bool,
+            src_type: u32,
+            texture: *mut NvdNirDef,
+            coord: *mut NvdNirDef,
+            value: *mut NvdNirDef,
+            lod: *mut NvdNirDef,
+        );
+        pub fn nvd_nir_tex_ext(
+            arg1: *mut NvdNirBuilder,
+            op: u32,
+            dim: u32,
+            is_array: bool,
+            is_shadow: bool,
+            dest_type: u32,
+            srcs: *const *mut NvdNirDef,
+            src_kinds: *const u32,
+            src_count: u32,
+            coord_components: u32,
+            gather_component: u32,
+        ) -> *mut NvdNirDef;
         pub fn nvd_nir_tex(
             arg1: *mut NvdNirBuilder,
             op: u32,
@@ -999,6 +1095,68 @@ pub enum TextureOp {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u32)]
+pub enum SamplerDim {
+    D1 = NVD_NIR_DIM_1D,
+    D2 = NVD_NIR_DIM_2D,
+    D3 = NVD_NIR_DIM_3D,
+    Cube = NVD_NIR_DIM_CUBE,
+    Buf = NVD_NIR_DIM_BUF,
+    Ms = NVD_NIR_DIM_MS,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+pub enum TexOpExt {
+    Tex = NVD_NIR_TEXOP_TEX,
+    Txb = NVD_NIR_TEXOP_TXB,
+    Txl = NVD_NIR_TEXOP_TXL,
+    Txd = NVD_NIR_TEXOP_TXD,
+    Txf = NVD_NIR_TEXOP_TXF,
+    TxfMs = NVD_NIR_TEXOP_TXF_MS,
+    Txs = NVD_NIR_TEXOP_TXS,
+    Lod = NVD_NIR_TEXOP_LOD,
+    Tg4 = NVD_NIR_TEXOP_TG4,
+    QueryLevels = NVD_NIR_TEXOP_QUERY_LEVELS,
+    TextureSamples = NVD_NIR_TEXOP_TEXTURE_SAMPLES,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+pub enum TexSrcKind {
+    Coord = NVD_NIR_TEX_SRC_COORD,
+    Comparator = NVD_NIR_TEX_SRC_COMPARATOR,
+    Offset = NVD_NIR_TEX_SRC_OFFSET,
+    Bias = NVD_NIR_TEX_SRC_BIAS,
+    Lod = NVD_NIR_TEX_SRC_LOD,
+    MinLod = NVD_NIR_TEX_SRC_MIN_LOD,
+    MsIndex = NVD_NIR_TEX_SRC_MS_INDEX,
+    Ddx = NVD_NIR_TEX_SRC_DDX,
+    Ddy = NVD_NIR_TEX_SRC_DDY,
+    TextureHandle = NVD_NIR_TEX_SRC_TEXTURE_HANDLE,
+    SamplerHandle = NVD_NIR_TEX_SRC_SAMPLER_HANDLE,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+pub enum ShuffleKind {
+    Shuffle = NVD_NIR_SHUFFLE,
+    ShuffleXor = NVD_NIR_SHUFFLE_XOR,
+    ShuffleUp = NVD_NIR_SHUFFLE_UP,
+    ShuffleDown = NVD_NIR_SHUFFLE_DOWN,
+    QuadBroadcast = NVD_NIR_QUAD_BROADCAST,
+    ReadInvocation = NVD_NIR_READ_INVOCATION,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+pub enum ReduceKind {
+    Reduce = NVD_NIR_REDUCE,
+    InclusiveScan = NVD_NIR_INCLUSIVE_SCAN,
+    ExclusiveScan = NVD_NIR_EXCLUSIVE_SCAN,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
 pub enum Jump {
     Return = 0,
     Break = 3,
@@ -1022,13 +1180,16 @@ pub enum Atomic {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u32)]
 pub enum Memory {
+    None = 0,
     Shared = 1 << 24,
     Global = 1 << 25,
     SharedAndGlobal = 3 << 24,
 }
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u32)]
 pub enum Scope {
+    None = 0,
+    Invocation = 1,
     Subgroup = 2,
     Workgroup = 4,
     Device = 6,
@@ -1204,6 +1365,7 @@ impl<'id> NirBuilder<'id> {
         );
     }
 
+    #[allow(dead_code)]
     pub(crate) fn texture_2d(
         &mut self,
         op: TextureOp,
@@ -1238,6 +1400,7 @@ impl<'id> NirBuilder<'id> {
         };
         self.def(ptr)
     }
+    #[allow(dead_code)]
     pub(crate) fn texture_query_2d(
         &mut self,
         texture: NirDef<'id>,
@@ -1250,6 +1413,7 @@ impl<'id> NirBuilder<'id> {
             unsafe { nvd_nir_texture_query_2d(self.cursor(), self.src(texture), self.src(lod)) };
         self.def(ptr)
     }
+    #[allow(dead_code)]
     pub(crate) fn image_store_2d(
         &mut self,
         texture: NirDef<'id>,
@@ -1268,6 +1432,138 @@ impl<'id> NirBuilder<'id> {
                 self.src(value),
             )
         }
+    }
+
+    pub(crate) fn image_store(
+        &mut self,
+        dim: SamplerDim,
+        is_array: bool,
+        src_type: Scalar,
+        texture: NirDef<'id>,
+        coord: NirDef<'id>,
+        value: NirDef<'id>,
+        lod: Option<NirDef<'id>>,
+    ) {
+        texture.check(1, 32);
+        assert_eq!(coord.bits(), 32);
+        value.check(4, 32);
+        let lod_ptr = lod.map_or(null_mut(), |l| {
+            l.check(1, 32);
+            self.src(l)
+        });
+        // SAFETY: all handles, coordinates, value and optional lod belong to this shader.
+        unsafe {
+            nvd_nir_image_store(
+                self.cursor(),
+                dim as u32,
+                is_array,
+                src_type.ty(32),
+                self.src(texture),
+                self.src(coord),
+                self.src(value),
+                lod_ptr,
+            )
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn tex_ext(
+        &mut self,
+        op: TexOpExt,
+        dim: SamplerDim,
+        is_array: bool,
+        is_shadow: bool,
+        dest_type: Scalar,
+        srcs: &[(TexSrcKind, NirDef<'id>)],
+        coord_components: u32,
+        gather_component: u32,
+    ) -> NirDef<'id> {
+        assert!(!srcs.is_empty() && srcs.len() <= 16);
+        let mut raw_srcs = [null_mut(); 16];
+        let mut raw_kinds = [0u32; 16];
+        for (i, &(kind, def)) in srcs.iter().enumerate() {
+            raw_srcs[i] = self.src(def);
+            raw_kinds[i] = kind as u32;
+        }
+        // SAFETY: all sources belong to this shader and the shim maps enum tags to Mesa enums.
+        let ptr = unsafe {
+            nvd_nir_tex_ext(
+                self.cursor(),
+                op as u32,
+                dim as u32,
+                is_array,
+                is_shadow,
+                dest_type.ty(32),
+                raw_srcs.as_ptr(),
+                raw_kinds.as_ptr(),
+                srcs.len() as u32,
+                coord_components,
+                gather_component,
+            )
+        };
+        self.def(ptr)
+    }
+
+    pub(crate) fn subgroup_shuffle(
+        &mut self,
+        kind: ShuffleKind,
+        val: NirDef<'id>,
+        idx: NirDef<'id>,
+    ) -> NirDef<'id> {
+        assert_eq!(idx.components(), 1);
+        // SAFETY: both sources are live in this shader; the shim handles width legalization.
+        let ptr = unsafe {
+            nvd_nir_subgroup_shuffle(self.cursor(), kind as u32, self.src(val), self.src(idx))
+        };
+        self.def(ptr)
+    }
+
+    pub(crate) fn subgroup_read_first(&mut self, val: NirDef<'id>) -> NirDef<'id> {
+        // SAFETY: source is live in this shader.
+        let ptr = unsafe { nvd_nir_subgroup_read_first(self.cursor(), self.src(val)) };
+        self.def(ptr)
+    }
+
+    pub(crate) fn subgroup_reduce(
+        &mut self,
+        kind: ReduceKind,
+        op_name: &str,
+        val: NirDef<'id>,
+    ) -> Option<NirDef<'id>> {
+        let cname = CString::new(op_name).ok()?;
+        // SAFETY: the shim resolves op_name against Mesa's nir_op_infos and checks bounds.
+        let ptr = unsafe {
+            let op = nvd_nir_opcode(cname.as_ptr());
+            nvd_nir_subgroup_reduce(self.cursor(), kind as u32, op, self.src(val))
+        };
+        (!ptr.is_null()).then(|| self.def(ptr))
+    }
+
+    pub(crate) fn subgroup_ballot(&mut self, cond: NirDef<'id>) -> NirDef<'id> {
+        assert_eq!(cond.components(), 1);
+        // SAFETY: condition is a live scalar in this shader.
+        let ptr = unsafe { nvd_nir_subgroup_ballot(self.cursor(), self.src(cond)) };
+        self.def(ptr)
+    }
+
+    pub(crate) fn subgroup_vote_any(&mut self, cond: NirDef<'id>) -> NirDef<'id> {
+        assert_eq!(cond.components(), 1);
+        // SAFETY: condition is a live scalar in this shader.
+        let ptr = unsafe { nvd_nir_subgroup_vote_any(self.cursor(), self.src(cond)) };
+        self.def(ptr)
+    }
+
+    pub(crate) fn subgroup_vote_all(&mut self, cond: NirDef<'id>) -> NirDef<'id> {
+        assert_eq!(cond.components(), 1);
+        // SAFETY: condition is a live scalar in this shader.
+        let ptr = unsafe { nvd_nir_subgroup_vote_all(self.cursor(), self.src(cond)) };
+        self.def(ptr)
+    }
+
+    pub(crate) fn subgroup_elect(&mut self) -> NirDef<'id> {
+        // SAFETY: elect takes no sources and returns a 1-bit predicate.
+        let ptr = unsafe { nvd_nir_subgroup_elect(self.cursor()) };
+        self.def(ptr)
     }
 
     pub fn ddx(&mut self, v: NirDef<'id>) -> NirDef<'id> {
@@ -1646,6 +1942,25 @@ impl<'id> NirBuilder<'id> {
                 self.cursor(),
                 synchronize,
                 scope as u32,
+                order as u32,
+                memory as u32,
+            )
+        }
+    }
+
+    pub fn barrier_ex(
+        &mut self,
+        exec_scope: Scope,
+        mem_scope: Scope,
+        order: Ordering,
+        memory: Memory,
+    ) {
+        // SAFETY: all scopes, ordering and memory mode bits are Mesa enum values.
+        unsafe {
+            nvd_nir_barrier_ex(
+                self.cursor(),
+                exec_scope as u32,
+                mem_scope as u32,
                 order as u32,
                 memory as u32,
             )

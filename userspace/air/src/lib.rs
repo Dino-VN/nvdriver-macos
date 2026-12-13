@@ -39,7 +39,7 @@ pub mod nir_ffi;
 
 pub use ir::{
     AirAccess, AirArg, AirArgKind, AirBlock, AirConstant, AirInstr, AirInstrKind, AirKernel,
-    AirModule, AirType,
+    AirMeshMetadata, AirMeshTopology, AirModule, AirStage, AirType,
 };
 pub use parser::parse_air_module;
 

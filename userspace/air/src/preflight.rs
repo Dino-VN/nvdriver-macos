@@ -510,7 +510,7 @@ pub(crate) fn shape(ty: &AirType) -> Option<(u32, u32)> {
     };
     let bits = match elem {
         AirType::Int(n @ (1 | 8 | 16 | 32 | 64)) => *n,
-        AirType::Half => 16,
+        AirType::Half | AirType::BFloat => 16,
         AirType::Float => 32,
         AirType::Double => 64,
         _ => return None,
@@ -610,15 +610,37 @@ fn call(
                     Err(invalid())
                 }
             }
-            _ if ["llvm.umax.", "llvm.umin.", "llvm.smax.", "llvm.smin."]
-                .iter()
-                .any(|p| name.starts_with(p)) =>
+            _ if [
+                "llvm.umax.",
+                "llvm.umin.",
+                "llvm.smax.",
+                "llvm.smin.",
+                "llvm.uadd.sat.",
+                "llvm.sadd.sat.",
+                "llvm.usub.sat.",
+                "llvm.ssub.sat.",
+            ]
+            .iter()
+            .any(|p| name.starts_with(p)) =>
             {
                 if args.len() == 2
                     && !result.is_float_or_float_vec()
                     && shape(result).is_some()
                     && arg(0)? == result
                     && arg(1)? == result
+                {
+                    Ok(())
+                } else {
+                    Err(invalid())
+                }
+            }
+            _ if name.starts_with("llvm.fshl.") || name.starts_with("llvm.fshr.") => {
+                if args.len() == 3
+                    && !result.is_float_or_float_vec()
+                    && shape(result).is_some()
+                    && arg(0)? == result
+                    && arg(1)? == result
+                    && arg(2)? == result
                 {
                     Ok(())
                 } else {
@@ -700,8 +722,11 @@ fn call(
             }
             return Ok(());
         }
+        "atomic_thread_fence" => {
+            return Ok(());
+        }
         "atomic" => {
-            if air == "atomic.fence" {
+            if air == "atomic.fence" || air.starts_with("atomic.fence.") {
                 return Ok(());
             }
             let AirType::Pointer { addr_space, .. } = arg(0)? else {
@@ -724,6 +749,9 @@ fn call(
                             | "and"
                             | "or"
                             | "xor"
+                            | "fadd"
+                            | "fmin"
+                            | "fmax"
                     )
                 })
                 .ok_or_else(unsupported)?;
@@ -734,11 +762,24 @@ fn call(
             if operation == "store" {
                 return Ok(());
             }
-            let atomic = match (operation, ty.is_float_or_float_vec()) {
+            let is_float = ty.is_float_or_float_vec()
+                || matches!(operation, "fadd" | "fmin" | "fmax");
+            let atomic = match (operation, is_float) {
                 ("xchg", _) => Atomic::Exchange,
                 ("cmpxchg", _) => Atomic::CompareExchange,
-                ("add" | "sub", true) => Atomic::FloatAdd,
-                ("min" | "max", true) => Atomic::FloatMinMax,
+                ("add" | "sub" | "fadd", true) => Atomic::FloatAdd,
+                // Lowered via native CAS loop on SM75 for both global & shared.
+                ("min" | "max" | "fmin" | "fmax", true) => {
+                    return validate_atomic(
+                        device,
+                        stage,
+                        Atomic::CompareExchange,
+                        shared,
+                        true,
+                        false,
+                        shape(ty).ok_or_else(invalid)?,
+                    );
+                }
                 (_, true) => return Err(unsupported()),
                 _ => Atomic::Integer,
             };
@@ -772,6 +813,9 @@ fn call(
                 "workgroup barrier outside compute stage",
             ));
         }
+        return Ok(());
+    }
+    if air.starts_with("simd_") || air.starts_with("quad_") {
         return Ok(());
     }
     // air_lower_texture.cpp, parse_air_texture_call. Check whole dimension
@@ -820,11 +864,14 @@ fn call(
         if query && stage != Stage::Fragment {
             return Err(error(UnsupportedStage, "LOD query requires fragment stage"));
         }
-        if !matches!(arg(0)?, AirType::Pointer { .. }) {
+        let handle_ok = |t: &AirType| {
+            matches!(t, AirType::Pointer { .. } | AirType::Int(32 | 64))
+        };
+        if !handle_ok(arg(0)?) {
             return Err(invalid());
         }
         if (sample || query)
-            && (!matches!(arg(1)?, AirType::Pointer { .. })
+            && (!handle_ok(arg(1)?)
                 || !matches!(shape(arg(2)?), Some((_, 1..=4))))
         {
             return Err(invalid());
@@ -870,13 +917,24 @@ fn call(
             }
             1
         }
-        "convert" | "abs" | "fabs" | "sin" | "cos" | "tan" | "sqrt" | "rsqrt" | "exp2" | "log2"
-        | "floor" | "ceil" | "trunc" | "fract" | "sign" | "length" | "normalize" | "popcount"
-        | "clz" | "ctz" | "reverse_bits" | "saturate" => 1,
-        "min" | "max" | "fmin" | "fmax" | "dot" | "distance" | "cross" | "atan2" | "step"
-        | "pow" | "powr" => 2,
-        "clamp" | "fclamp" | "fmin3" | "fmax3" | "fma" | "mad" | "mix" | "smoothstep"
-        | "select" => 3,
+        "clz" | "ctz" => {
+            if overload.is_empty() || !matches!(args.len(), 1 | 2) || shape(result).is_none() {
+                return Err(invalid());
+            }
+            return Ok(());
+        }
+        "convert" | "abs" | "fabs" | "sin" | "cos" | "tan" | "asin" | "acos" | "atan" | "sinh"
+        | "cosh" | "tanh" | "asinh" | "acosh" | "atanh" | "erf" | "sqrt" | "rsqrt" | "exp"
+        | "exp2" | "exp10" | "log" | "log2" | "log10" | "floor" | "ceil" | "trunc" | "rint"
+        | "round" | "fract" | "sign" | "length" | "normalize" | "popcount" | "reverse_bits"
+        | "saturate" | "recip" => 1,
+        "min" | "max" | "fmin" | "fmax" | "minnum" | "maxnum" | "dot" | "distance" | "cross"
+        | "atan2" | "step" | "pow" | "powr" | "divide" | "fmod" | "copysign" | "ldexp"
+        | "mulhi" | "mul_hi" | "mul24" | "addsat" | "add_sat" | "subsat" | "sub_sat"
+        | "rotate" => 2,
+        "clamp" | "fclamp" | "fmin3" | "fmax3" | "fmedian3" | "fma" | "mad" | "mad24" | "mix"
+        | "smoothstep" | "select" | "extract_bits" => 3,
+        "insert_bits" => 4,
         "pack" | "unpack" => {
             let (_, bits, lanes) = pack_format(overload).ok_or_else(unsupported)?;
             let (packed, vector) = if math == "pack" {
@@ -1135,6 +1193,14 @@ fn check_kernel(
                 let expected = match arg.kind {
                     AirArgKind::VertexId | AirArgKind::InstanceId => Stage::Vertex,
                     AirArgKind::FragmentPosition => Stage::Fragment,
+                    AirArgKind::ThreadIndexInSimdgroup
+                    | AirArgKind::ThreadsPerSimdgroup
+                    | AirArgKind::ThreadIndexInQuadgroup
+                    | AirArgKind::ThreadsPerQuadgroup
+                        if matches!(stage, Stage::Compute | Stage::Fragment) =>
+                    {
+                        stage
+                    }
                     AirArgKind::Unknown
                         if entry.is_some_and(|ep| {
                             ep.args.iter().any(|a| {
@@ -1297,6 +1363,7 @@ mod tests {
                 ],
             }],
             values: vec![AirValue::ssa(AirType::Int(32)); 8],
+            mesh_info: None,
         }
     }
     #[test]
@@ -1768,5 +1835,82 @@ mod tests {
             (16, 2),
         )
         .unwrap();
+    }
+
+    #[test]
+    fn msl32_bfloat_simd_atomics_and_math_preflight() {
+        assert_eq!(shape(&AirType::BFloat), Some((16, 1)));
+        assert_eq!(
+            shape(&AirType::Vector {
+                elem: Box::new(AirType::BFloat),
+                len: 4
+            }),
+            Some((16, 4))
+        );
+        assert!(AirType::BFloat.is_float_or_float_vec());
+        assert!(AirType::BFloat.is_bfloat_or_bfloat_vec());
+        assert_eq!(AirType::BFloat.storage_layout(), Some((2, 2)));
+
+        let mut kernel = k(Op::Call {
+            callee_name: "air.atomic_thread_fence".into(),
+            args: vec![0, 1, 2],
+            flags: 0,
+        });
+        validate_kernel(&kernel, Device::default()).unwrap();
+
+        // Float atomic min/max AIR calls are accepted on SM75 (lowered via CAS loop).
+        kernel.values[0] = AirValue::ssa(AirType::Pointer {
+            pointee: Box::new(AirType::Float),
+            addr_space: 1,
+        });
+        kernel.values[1] = AirValue::ssa(AirType::Float);
+        kernel.blocks[0].instrs[0] = AirInstr {
+            result_id: Some(7),
+            result_ty: AirType::Float,
+            kind: Op::Call {
+                callee_name: "air.atomic.global.fmin.f32".into(),
+                args: vec![0, 1],
+                flags: 0,
+            },
+        };
+        kernel.values[7] = AirValue::ssa(AirType::Float);
+        validate_kernel(&kernel, Device::default()).unwrap();
+
+        // 2-argument air.clz.i64 and MSL 3.2 hyperbolic/erf/bitops
+        kernel.values[2] = AirValue::ssa(AirType::Int(64));
+        kernel.values[3] = AirValue::ssa(AirType::Int(1));
+        kernel.values[7] = AirValue::ssa(AirType::Int(64));
+        kernel.blocks[0].instrs[0] = AirInstr {
+            result_id: Some(7),
+            result_ty: AirType::Int(64),
+            kind: Op::Call {
+                callee_name: "air.clz.i64".into(),
+                args: vec![2, 3],
+                flags: 0,
+            },
+        };
+        validate_kernel(&kernel, Device::default()).unwrap();
+
+        kernel.values[7] = AirValue::ssa(AirType::Float);
+        for name in [
+            "air.fast_sinh.f32",
+            "air.fast_cosh.f32",
+            "air.fast_tanh.f32",
+            "air.fast_asinh.f32",
+            "air.fast_acosh.f32",
+            "air.fast_atanh.f32",
+            "air.erf.f32",
+        ] {
+            kernel.blocks[0].instrs[0] = AirInstr {
+                result_id: Some(7),
+                result_ty: AirType::Float,
+                kind: Op::Call {
+                    callee_name: name.into(),
+                    args: vec![1],
+                    flags: 0,
+                },
+            };
+            validate_kernel(&kernel, Device::default()).unwrap();
+        }
     }
 }

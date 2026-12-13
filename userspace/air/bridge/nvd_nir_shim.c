@@ -412,6 +412,158 @@ nvd_nir_barrier(NvdNirBuilder *b, bool synchronize, uint32_t scope, uint32_t sem
                .memory_modes = (nir_variable_mode)modes);
 }
 
+void
+nvd_nir_barrier_ex(NvdNirBuilder *b, uint32_t exec_scope, uint32_t mem_scope,
+                   uint32_t semantics, uint32_t modes)
+{
+   nir_barrier(&b->b, .execution_scope = (mesa_scope)exec_scope,
+               .memory_scope = modes ? (mesa_scope)mem_scope : SCOPE_NONE,
+               .memory_semantics = modes ? semantics : 0,
+               .memory_modes = (nir_variable_mode)modes);
+}
+
+/* Mesa nir_intrinsics.py and nak/from_nir.rs: SM75 SHFL operates on 32-bit
+ * lanes, so narrow values are widened and 64-bit values are split into 2x32. */
+static nir_def *
+emit_shfl_32(nir_builder *b, nir_intrinsic_op op, nir_def *w, nir_def *idx)
+{
+   nir_intrinsic_instr *intrin = nir_intrinsic_instr_create(b->shader, op);
+   intrin->num_components = w->num_components;
+   intrin->src[0] = nir_src_for_ssa(w);
+   intrin->src[1] = nir_src_for_ssa(idx);
+   nir_def_init(&intrin->instr, &intrin->def, w->num_components, 32);
+   nir_builder_instr_insert(b, &intrin->instr);
+   return &intrin->def;
+}
+
+NvdNirDef *
+nvd_nir_subgroup_shuffle(NvdNirBuilder *b, uint32_t kind, NvdNirDef *val, NvdNirDef *idx)
+{
+   if (!b || !val || !idx) return NULL;
+   nir_intrinsic_op op;
+   switch (kind) {
+   case NVD_NIR_SHUFFLE: op = nir_intrinsic_shuffle; break;
+   case NVD_NIR_SHUFFLE_XOR: op = nir_intrinsic_shuffle_xor; break;
+   case NVD_NIR_SHUFFLE_UP: op = nir_intrinsic_shuffle_up; break;
+   case NVD_NIR_SHUFFLE_DOWN: op = nir_intrinsic_shuffle_down; break;
+   case NVD_NIR_QUAD_BROADCAST: op = nir_intrinsic_quad_broadcast; break;
+   case NVD_NIR_READ_INVOCATION: op = nir_intrinsic_read_invocation; break;
+   default: return NULL;
+   }
+   nir_def *v = ND(val);
+   nir_def *i32 = ND(idx);
+   if (i32->bit_size != 32)
+      i32 = nir_u2u32(&b->b, i32);
+   unsigned bits = v->bit_size;
+   if (bits == 64) {
+      nir_def *lo = emit_shfl_32(&b->b, op, nir_unpack_64_2x32_split_x(&b->b, v), i32);
+      nir_def *hi = emit_shfl_32(&b->b, op, nir_unpack_64_2x32_split_y(&b->b, v), i32);
+      return DEF(nir_pack_64_2x32_split(&b->b, lo, hi));
+   }
+   if (bits == 1) {
+      nir_def *r = emit_shfl_32(&b->b, op, nir_b2i32(&b->b, v), i32);
+      return DEF(nir_ine_imm(&b->b, r, 0));
+   }
+   nir_def *w = bits < 32 ? nir_u2u32(&b->b, v) : v;
+   nir_def *r = emit_shfl_32(&b->b, op, w, i32);
+   return DEF(bits < 32 ? nir_u2uN(&b->b, r, bits) : r);
+}
+
+NvdNirDef *
+nvd_nir_subgroup_read_first(NvdNirBuilder *b, NvdNirDef *val)
+{
+   if (!b || !val) return NULL;
+   nir_def *v = ND(val);
+   unsigned bits = v->bit_size;
+   if (bits == 64) {
+      nir_def *lo = nir_read_first_invocation(&b->b, nir_unpack_64_2x32_split_x(&b->b, v));
+      nir_def *hi = nir_read_first_invocation(&b->b, nir_unpack_64_2x32_split_y(&b->b, v));
+      return DEF(nir_pack_64_2x32_split(&b->b, lo, hi));
+   }
+   if (bits == 1) {
+      nir_def *r = nir_read_first_invocation(&b->b, nir_b2i32(&b->b, v));
+      return DEF(nir_ine_imm(&b->b, r, 0));
+   }
+   nir_def *w = bits < 32 ? nir_u2u32(&b->b, v) : v;
+   nir_def *r = nir_read_first_invocation(&b->b, w);
+   return DEF(bits < 32 ? nir_u2uN(&b->b, r, bits) : r);
+}
+
+NvdNirDef *
+nvd_nir_subgroup_reduce(NvdNirBuilder *b, uint32_t kind, uint32_t nir_op_u32, NvdNirDef *val)
+{
+   if (!b || !val || nir_op_u32 >= nir_num_opcodes) return NULL;
+   nir_intrinsic_op op;
+   switch (kind) {
+   case NVD_NIR_REDUCE: op = nir_intrinsic_reduce; break;
+   case NVD_NIR_INCLUSIVE_SCAN: op = nir_intrinsic_inclusive_scan; break;
+   case NVD_NIR_EXCLUSIVE_SCAN: op = nir_intrinsic_exclusive_scan; break;
+   default: return NULL;
+   }
+   nir_op red_op = (nir_op)nir_op_u32;
+   nir_def *v = ND(val);
+   unsigned orig_bits = v->bit_size;
+   bool is_int_narrow = orig_bits < 32 &&
+      (red_op == nir_op_iadd || red_op == nir_op_imul ||
+       red_op == nir_op_imin || red_op == nir_op_imax ||
+       red_op == nir_op_umin || red_op == nir_op_umax ||
+       red_op == nir_op_iand || red_op == nir_op_ior || red_op == nir_op_ixor);
+   nir_def *work = v;
+   if (is_int_narrow) {
+      bool is_signed = (red_op == nir_op_imin || red_op == nir_op_imax);
+      work = is_signed ? nir_i2i32(&b->b, v) : nir_u2u32(&b->b, v);
+   }
+   nir_intrinsic_instr *intrin = nir_intrinsic_instr_create(b->b.shader, op);
+   intrin->num_components = work->num_components;
+   intrin->src[0] = nir_src_for_ssa(work);
+   nir_intrinsic_set_reduction_op(intrin, red_op);
+   if (op == nir_intrinsic_reduce)
+      nir_intrinsic_set_cluster_size(intrin, 0);
+   nir_def_init(&intrin->instr, &intrin->def, work->num_components, work->bit_size);
+   nir_builder_instr_insert(&b->b, &intrin->instr);
+   nir_def *res = &intrin->def;
+   if (is_int_narrow)
+      res = nir_u2uN(&b->b, res, orig_bits);
+   return DEF(res);
+}
+
+NvdNirDef *
+nvd_nir_subgroup_ballot(NvdNirBuilder *b, NvdNirDef *cond)
+{
+   if (!b || !cond) return NULL;
+   nir_def *c = ND(cond);
+   if (c->bit_size != 1)
+      c = nir_ine_imm(&b->b, c, 0);
+   return DEF(nir_ballot(&b->b, 1, 32, c));
+}
+
+NvdNirDef *
+nvd_nir_subgroup_vote_any(NvdNirBuilder *b, NvdNirDef *cond)
+{
+   if (!b || !cond) return NULL;
+   nir_def *c = ND(cond);
+   if (c->bit_size != 1)
+      c = nir_ine_imm(&b->b, c, 0);
+   return DEF(nir_vote_any(&b->b, 1, c));
+}
+
+NvdNirDef *
+nvd_nir_subgroup_vote_all(NvdNirBuilder *b, NvdNirDef *cond)
+{
+   if (!b || !cond) return NULL;
+   nir_def *c = ND(cond);
+   if (c->bit_size != 1)
+      c = nir_ine_imm(&b->b, c, 0);
+   return DEF(nir_vote_all(&b->b, 1, c));
+}
+
+NvdNirDef *
+nvd_nir_subgroup_elect(NvdNirBuilder *b)
+{
+   if (!b) return NULL;
+   return DEF(nir_elect(&b->b, 1));
+}
+
 NvdNirDef *
 nvd_nir_atomic(NvdNirBuilder *b, bool shared, uint32_t op, NvdNirDef *addr,
                NvdNirDef *v, NvdNirDef *compare)
@@ -567,6 +719,20 @@ nvd_nir_texture_query_2d(NvdNirBuilder *b, NvdNirDef *texture, NvdNirDef *lod)
 
 /* Mesa nir_builder_opcodes.h and nak/from_nir.rs::bindless_image_store.
  * SM75 uses the format and mip selected in the bound image descriptor. */
+static bool
+map_sampler_dim(uint32_t dim, enum glsl_sampler_dim *out)
+{
+   switch (dim) {
+   case NVD_NIR_DIM_1D: *out = GLSL_SAMPLER_DIM_1D; return true;
+   case NVD_NIR_DIM_2D: *out = GLSL_SAMPLER_DIM_2D; return true;
+   case NVD_NIR_DIM_3D: *out = GLSL_SAMPLER_DIM_3D; return true;
+   case NVD_NIR_DIM_CUBE: *out = GLSL_SAMPLER_DIM_CUBE; return true;
+   case NVD_NIR_DIM_BUF: *out = GLSL_SAMPLER_DIM_BUF; return true;
+   case NVD_NIR_DIM_MS: *out = GLSL_SAMPLER_DIM_MS; return true;
+   default: return false;
+   }
+}
+
 void
 nvd_nir_image_store_2d(NvdNirBuilder *b, NvdNirDef *texture, NvdNirDef *coord,
                        NvdNirDef *value)
@@ -576,6 +742,69 @@ nvd_nir_image_store_2d(NvdNirBuilder *b, NvdNirDef *texture, NvdNirDef *coord,
    nir_bindless_image_store(&b->b, ND(texture), c, zero, ND(value), zero,
                             .image_dim = GLSL_SAMPLER_DIM_2D,
                             .format = PIPE_FORMAT_NONE, .src_type = nir_type_float32);
+}
+
+void
+nvd_nir_image_store(NvdNirBuilder *b, uint32_t dim, bool is_array,
+                    uint32_t src_type, NvdNirDef *texture,
+                    NvdNirDef *coord, NvdNirDef *value, NvdNirDef *lod)
+{
+   enum glsl_sampler_dim gdim;
+   if (!b || !texture || !coord || !value || !map_sampler_dim(dim, &gdim))
+      return;
+   nir_def *c = nir_pad_vector_imm_int(&b->b, ND(coord), 0, 4);
+   nir_def *zero = nir_imm_int(&b->b, 0);
+   nir_def *l = lod ? ND(lod) : zero;
+   nir_bindless_image_store(&b->b, ND(texture), c, zero, ND(value), l,
+                            .image_dim = gdim, .image_array = is_array,
+                            .format = PIPE_FORMAT_NONE,
+                            .src_type = (nir_alu_type)src_type);
+}
+
+NvdNirDef *
+nvd_nir_tex_ext(NvdNirBuilder *b, uint32_t op, uint32_t dim, bool is_array,
+                bool is_shadow, uint32_t dest_type,
+                NvdNirDef *const *srcs, const uint32_t *src_kinds,
+                uint32_t src_count, uint32_t coord_components,
+                uint32_t gather_component)
+{
+   enum glsl_sampler_dim gdim;
+   if (!b || !srcs || !src_kinds || !src_count || src_count > 16 || !map_sampler_dim(dim, &gdim))
+      return NULL;
+   nir_texop texop;
+   switch (op) {
+   case NVD_NIR_TEXOP_TEX: texop = nir_texop_tex; break;
+   case NVD_NIR_TEXOP_TXB: texop = nir_texop_txb; break;
+   case NVD_NIR_TEXOP_TXL: texop = nir_texop_txl; break;
+   case NVD_NIR_TEXOP_TXD: texop = nir_texop_txd; break;
+   case NVD_NIR_TEXOP_TXF: texop = nir_texop_txf; break;
+   case NVD_NIR_TEXOP_TXF_MS: texop = nir_texop_txf_ms; break;
+   case NVD_NIR_TEXOP_TXS: texop = nir_texop_txs; break;
+   case NVD_NIR_TEXOP_LOD: texop = nir_texop_lod; break;
+   case NVD_NIR_TEXOP_TG4: texop = nir_texop_tg4; break;
+   case NVD_NIR_TEXOP_QUERY_LEVELS: texop = nir_texop_query_levels; break;
+   case NVD_NIR_TEXOP_TEXTURE_SAMPLES: texop = nir_texop_texture_samples; break;
+   default: return NULL;
+   }
+   uint32_t mapped_types[16];
+   for (uint32_t i = 0; i < src_count; i++) {
+      switch (src_kinds[i]) {
+      case NVD_NIR_TEX_SRC_COORD: mapped_types[i] = nir_tex_src_coord; break;
+      case NVD_NIR_TEX_SRC_COMPARATOR: mapped_types[i] = nir_tex_src_comparator; break;
+      case NVD_NIR_TEX_SRC_OFFSET: mapped_types[i] = nir_tex_src_offset; break;
+      case NVD_NIR_TEX_SRC_BIAS: mapped_types[i] = nir_tex_src_bias; break;
+      case NVD_NIR_TEX_SRC_LOD: mapped_types[i] = nir_tex_src_lod; break;
+      case NVD_NIR_TEX_SRC_MIN_LOD: mapped_types[i] = nir_tex_src_min_lod; break;
+      case NVD_NIR_TEX_SRC_MS_INDEX: mapped_types[i] = nir_tex_src_ms_index; break;
+      case NVD_NIR_TEX_SRC_DDX: mapped_types[i] = nir_tex_src_ddx; break;
+      case NVD_NIR_TEX_SRC_DDY: mapped_types[i] = nir_tex_src_ddy; break;
+      case NVD_NIR_TEX_SRC_TEXTURE_HANDLE: mapped_types[i] = nir_tex_src_texture_handle; break;
+      case NVD_NIR_TEX_SRC_SAMPLER_HANDLE: mapped_types[i] = nir_tex_src_sampler_handle; break;
+      default: return NULL;
+      }
+   }
+   return nvd_nir_tex(b, texop, gdim, is_array, is_shadow, dest_type,
+                      srcs, mapped_types, src_count, coord_components, gather_component);
 }
 
 NvdNirDef *

@@ -13,7 +13,7 @@ AIR_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 NVD_BUILD="${NVD_BUILD:-$HOME/nvd-build}"
 MESA_SRC="${MESA_SRC:-$HOME/nvd-src/mesa}"
 MESA_BUILD="${MESA_BUILD:-$NVD_BUILD/mesa}"
-AIR_BUILD="$NVD_BUILD/air"
+AIR_BUILD="${AIR_BUILD:-$NVD_BUILD/air}"
 
 mkdir -p "$AIR_BUILD"
 
@@ -113,10 +113,15 @@ if [[ "${1:-}" == --test-air ]]; then
             "$capture" "$bundle" "$AIR_DIR/tools/mps_ndarray_io.metal" \
             "$shader" "$AIR_BUILD/mps_${shader}.air"
       done
+      for shader in msl32_simd_quad msl32_atomics msl32_bf16_math msl32_textures_bindless msl32_frag_lod msl32_object msl32_mesh; do
+         sandbox-exec -p '(version 1) (allow default) (deny iokit-open)' \
+            "$capture" "$bundle" "$AIR_DIR/tools/msl32_smoke.metal" \
+            "$shader" "$AIR_BUILD/$shader.air"
+      done
    fi
    cc -std=c11 -O2 -Wall -Wextra -Werror -I"$AIR_DIR/include" \
       "$AIR_DIR/tools/compiler_smoke.c" \
       "$AIR_BUILD/libnvd_air_compiler.a" "$AIR_BUILD/release/libnvd_air.a" \
       "${MESA_LIBS[@]}" -lm -lz -lpthread -o "$AIR_BUILD/compiler-smoke"
-   "$AIR_BUILD/compiler-smoke" "$NVD_BUILD"
+   "$AIR_BUILD/compiler-smoke" "$NVD_BUILD" "$AIR_BUILD"
 fi

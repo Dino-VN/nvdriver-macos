@@ -55,6 +55,33 @@ pub(crate) fn alu<'id>(
         .ok_or_else(|| format!("invalid NIR operation {op}"))
 }
 
+/// Upcast bfloat16 (stored in 16-bit integer lanes) to IEEE float32 by shifting
+/// left 16 bits. Turing SM75 lacks native BF16 ALU instructions.
+pub(crate) fn bf16_to_f32<'id>(b: &mut NirBuilder<'id>, v16: NirDef<'id>) -> Result<NirDef<'id>> {
+    let u32_v = b.convert(v16, Scalar::Uint, Scalar::Uint, 32);
+    let sh = b.imm_uint(16);
+    alu(b, "ishl", &[u32_v, sh])
+}
+
+/// Downcast IEEE float32 to bfloat16 using round-to-nearest-even (RNE) with
+/// quiet-NaN preservation (adapted from ref-lzhoang-nvdriver air_to_nir_internal.hpp).
+pub(crate) fn f32_to_bf16<'id>(b: &mut NirBuilder<'id>, v32: NirDef<'id>) -> Result<NirDef<'id>> {
+    let is_nan = alu(b, "fneu", &[v32, v32])?;
+    let sh = b.imm_uint(16);
+    let hi32 = alu(b, "ushr", &[v32, sh])?;
+    let hi16 = b.convert(hi32, Scalar::Uint, Scalar::Uint, 16);
+    let qnan_bit = b.imm_raw(16, &[0x0040]);
+    let qnan = alu(b, "ior", &[hi16, qnan_bit])?;
+    let one = b.imm_uint(1);
+    let lsb = alu(b, "iand", &[hi32, one])?;
+    let bias = b.imm_uint(0x7fff);
+    let adj = alu(b, "iadd", &[lsb, bias])?;
+    let rounded = alu(b, "iadd", &[v32, adj])?;
+    let shifted = alu(b, "ushr", &[rounded, sh])?;
+    let rne = b.convert(shifted, Scalar::Uint, Scalar::Uint, 16);
+    alu(b, "bcsel", &[is_nan, qnan, rne])
+}
+
 type Value<'id> = Vec<NirDef<'id>>;
 struct Emitter<'a, 'id> {
     b: &'a mut NirBuilder<'id>,
@@ -192,7 +219,7 @@ impl<'a, 'id> Emitter<'a, 'id> {
                     let h = lower_texture::handle(desc)?;
                     self.b.imm_raw(64, &[h.into()])
                 }
-                A::Buffer
+                A::Buffer | A::IndirectBuffer
                     if slot < 32
                         && matches!(
                             a.ty,
@@ -345,7 +372,10 @@ impl<'a, 'id> Emitter<'a, 'id> {
             }
             let init = g.initializer.and_then(|i| self.k.values.get(i as usize));
             if self.b.stage() != Stage::Compute
-                || !matches!(init.and_then(|x| x.constant.as_ref()), Some(Const::Undef))
+                || !matches!(
+                    init.and_then(|x| x.constant.as_ref()),
+                    None | Some(Const::Undef | Const::Null | Const::Aggregate(_))
+                )
             {
                 return Err("unsupported shared global initializer".into());
             }
@@ -574,15 +604,25 @@ impl<'a, 'id> Emitter<'a, 'id> {
             | Op::Phi { .. } => return Ok(()),
             Op::FNeg { src, .. } => {
                 let x = self.get(*src)?;
-                alu(self.b, "fneg", &[x])?
+                if ty.is_bfloat_or_bfloat_vec() {
+                    let sign = self.b.imm_raw(16, &[0x8000]);
+                    alu(self.b, "ixor", &[x, sign])?
+                } else {
+                    alu(self.b, "fneg", &[x])?
+                }
             }
             Op::Freeze { src } => self.get(*src)?,
             Op::Unknown { .. } => return Err("unknown AIR opcode".into()),
             Op::BinOp {
                 opcode, lhs, rhs, ..
             } => {
-                let x = self.get(*lhs)?;
+                let mut x = self.get(*lhs)?;
                 let mut y = self.get(*rhs)?;
+                let bf16 = ty.is_bfloat_or_bfloat_vec();
+                if bf16 {
+                    x = bf16_to_f32(self.b, x)?;
+                    y = bf16_to_f32(self.b, y)?;
+                }
                 // LLVM bitcode operation numbers in include/nvd_air.h.
                 let op = if ty.is_float_or_float_vec() {
                     match opcode {
@@ -602,15 +642,29 @@ impl<'a, 'id> Emitter<'a, 'id> {
                         "ishr", "iand", "ior", "ixor",
                     ][*opcode as usize]
                 };
-                alu(self.b, op, &[x, y])?
+                let r = alu(self.b, op, &[x, y])?;
+                if bf16 {
+                    f32_to_bf16(self.b, r)?
+                } else {
+                    r
+                }
             }
             Op::Cast { opcode, src } => {
                 let x = self.get(*src)?;
                 cast(self.b, *opcode, x, ty, &self.k.values[*src as usize].ty)?
             }
-            Op::ICmp { pred, lhs, rhs } | Op::FCmp { pred, lhs, rhs } => {
+            Op::ICmp { pred, lhs, rhs } => {
                 let x = self.get(*lhs)?;
                 let y = self.get(*rhs)?;
+                compare(self.b, *pred, x, y)?
+            }
+            Op::FCmp { pred, lhs, rhs } => {
+                let mut x = self.get(*lhs)?;
+                let mut y = self.get(*rhs)?;
+                if self.k.values[*lhs as usize].ty.is_bfloat_or_bfloat_vec() {
+                    x = bf16_to_f32(self.b, x)?;
+                    y = bf16_to_f32(self.b, y)?;
+                }
                 compare(self.b, *pred, x, y)?
             }
             Op::Select {
@@ -774,7 +828,11 @@ impl<'a, 'id> Emitter<'a, 'id> {
             } => {
                 let name = callee_name.as_str();
                 match name {
-                    "llvm.assume" | "air.get_read_sampler" => return Ok(()),
+                    "llvm.assume" => return Ok(()),
+                    "air.get_read_sampler" => {
+                        let (bits, c) = shape(ty)?;
+                        self.b.zero(c, bits)
+                    }
                     "air.discard_fragment" => {
                         self.b.discard_fragment();
                         return Ok(());
@@ -814,82 +872,276 @@ impl<'a, 'id> Emitter<'a, 'id> {
                         }
                     }
                     "air.wg.barrier" | "air.threadgroup_barrier" => {
-                        return compute::barrier(self.b, self.k, args)
+                        return compute::barrier(self.b, self.k, args, false)
                     }
-                    "air.sample_texture_2d.v4f32"
-                    | "air.read_texture_2d.v4f32"
-                    | "air.write_texture_2d.v4f32"
-                    | "air.get_width_texture_2d"
-                    | "air.get_height_texture_2d" => {
-                        use lower_texture::Texture;
-                        let (t, op) =
-                            lower_texture::decode(self.k, self.ep, self.b.stage(), name, args)?;
-                        let texture = self.index(t)?;
-                        let rgba = match op {
-                            Texture::Write { coord, value } => {
-                                let coord = self.get(coord)?;
-                                let value = self.get(value)?;
-                                self.b.image_store_2d(texture, coord, value);
-                                return Ok(());
-                            }
-                            Texture::Query { lod, component } => {
-                                let lod = self.get(lod)?;
-                                let size = self.b.texture_query_2d(texture, lod);
-                                let v = self.b.channel(size, component);
-                                return self.set(id()?, vec![v]);
-                            }
-                            Texture::Read { coord, offset, lod } => {
-                                let c = self.get(coord)?;
-                                let delta = self.get(offset)?;
-                                let c = alu(self.b, "iadd", &[c, delta])?;
-                                let lod = self.get(lod)?;
-                                self.b
-                                    .texture_2d(TextureOp::Fetch, c, texture, None, Some(lod))
-                            }
-                            Texture::Sample {
-                                sampler,
-                                coord,
-                                op,
-                                lod,
-                            } => {
-                                let sampler = self.index(sampler)?;
-                                let c = self.get(coord)?;
-                                let lod = if op == TextureOp::Sample {
-                                    None
-                                } else {
-                                    Some(self.get(lod)?)
-                                };
-                                self.b.texture_2d(op, c, texture, Some(sampler), lod)
-                            }
-                        };
-                        self.bindings.sampled |= self
-                            .ep
-                            .args
+                    "air.simdgroup.barrier" | "air.simdgroup_barrier" => {
+                        return compute::barrier(self.b, self.k, args, true)
+                    }
+                    "air.atomic.fence" | "air.atomic_thread_fence" => {
+                        return compute::atomic_fence(self.b, self.k, args)
+                    }
+                    _ if name.starts_with("air.atomic.fence.") => {
+                        return compute::atomic_fence(self.b, self.k, args)
+                    }
+                    _ if name.starts_with("air.atomic.") => {
+                        return self.lower_atomic_call(name, args, i.result_id, ty)
+                    }
+                    _ if name.starts_with("air.simd_") || name.starts_with("air.quad_") => {
+                        let values = args
                             .iter()
-                            .any(|a| a.arg.value_id == t && a.binding == Some(0));
-                        // Only the color of a non-sparse AIR sample is available.
-                        let result = id()?;
-                        for user in self.k.blocks.iter().flat_map(|bb| &bb.instrs) {
-                            if provenance::operands(&user.kind).contains(&result)
-                                && !matches!(&user.kind,Op::ExtractValue{indices,..} if indices==&[0])
-                            {
-                                return Err("unsupported texture residency result".into());
+                            .map(|&n| self.get(n))
+                            .collect::<Result<Vec<_>>>()?;
+                        compute::subgroup(self.b, name, ty, &values)?
+                    }
+                    _ if lower_texture::parse_call(name).is_some() => {
+                        let tc = lower_texture::parse_call(name).unwrap();
+                        let vals = args
+                            .iter()
+                            .map(|&n| self.get(n))
+                            .collect::<Result<Vec<_>>>()?;
+                        if let Some(res_vals) = lower_texture::lower_call(
+                            self.b,
+                            self.k,
+                            self.ep,
+                            name,
+                            tc,
+                            args,
+                            &vals,
+                            ty,
+                            &mut self.bindings.sampled,
+                        )? {
+                            let result = id()?;
+                            if res_vals.len() == 2 {
+                                // Only the color of a non-sparse AIR sample is available.
+                                for user in self.k.blocks.iter().flat_map(|bb| &bb.instrs) {
+                                    if provenance::operands(&user.kind).contains(&result)
+                                        && !matches!(&user.kind, Op::ExtractValue { indices, .. } if indices == &[0])
+                                    {
+                                        return Err("unsupported texture residency result".into());
+                                    }
+                                }
                             }
+                            return self.set(result, res_vals);
                         }
-                        let status = self.b.undef(1, 8);
-                        return self.set(result, vec![rgba, status]);
+                        return Ok(());
                     }
                     _ => {
                         let values = args
                             .iter()
                             .map(|&n| self.get(n))
                             .collect::<Result<Vec<_>>>()?;
-                        builtins::math(self.b, name, ty, &values)?
+                        let arg_tys: Vec<&Ty> = args
+                            .iter()
+                            .map(|&n| &self.k.values[n as usize].ty)
+                            .collect();
+                        builtins::math(self.b, name, ty, &values, &arg_tys)?
                     }
                 }
             }
         };
         self.set(id()?, vec![v])
+    }
+
+    fn lower_atomic_call(
+        &mut self,
+        name: &str,
+        args: &[u32],
+        result_id: Option<u32>,
+        ty: &Ty,
+    ) -> Result<()> {
+        let bad = || format!("unsupported atomic call @{name}");
+        let &ptr_id = args.first().ok_or_else(bad)?;
+        let shared = matches!(
+            self.k.values.get(ptr_id as usize).map(|v| &v.ty),
+            Some(Ty::Pointer { addr_space: 3, .. })
+        ) || name.contains(".local.");
+        let mut addr = self.get(ptr_id)?;
+        let want_addr_bits = if shared { 32 } else { 64 };
+        if addr.bits() != want_addr_bits {
+            addr = self.b.convert(addr, Scalar::Uint, Scalar::Uint, want_addr_bits);
+        }
+
+        if name.contains(".load.") {
+            let (bits, c) = shape(ty)?;
+            let align = (bits / 8).max(1);
+            let val = if shared {
+                self.b.load_shared(addr, c, bits, align, true)
+            } else {
+                self.b.load_global(addr, c, bits, align, true)
+            };
+            if let Some(res) = result_id {
+                self.set(res, vec![val])?;
+            }
+            return Ok(());
+        }
+        if name.contains(".store.") {
+            let &val_id = args.get(1).ok_or_else(bad)?;
+            let val = self.get(val_id)?;
+            let align = (val.bits() / 8).max(1);
+            if shared {
+                self.b.store_shared(addr, val, align, true);
+            } else {
+                self.b.store_global(addr, val, align, true);
+            }
+            return Ok(());
+        }
+        if name.contains(".cmpxchg.") {
+            let &exp_id = args.get(1).ok_or_else(bad)?;
+            let &des_id = args.get(2).ok_or_else(bad)?;
+            let desired = self.get(des_id)?;
+            let ebits = desired.bits();
+            let ealign = (ebits / 8).max(1);
+            let exp_ty = self
+                .k
+                .values
+                .get(exp_id as usize)
+                .map(|v| v.ty.clone())
+                .ok_or_else(bad)?;
+            let (exp_val, exp_ptr_space) = match exp_ty {
+                Ty::Pointer { addr_space, .. } => {
+                    let eptr = self.get(exp_id)?;
+                    let loaded = match addr_space {
+                        0 => self.b.load_scratch(eptr, 1, ebits, ealign),
+                        3 => self.b.load_shared(eptr, 1, ebits, ealign, false),
+                        1 | 2 => self.b.load_global(eptr, 1, ebits, ealign, false),
+                        _ => return Err(bad()),
+                    };
+                    (loaded, Some((eptr, addr_space)))
+                }
+                _ => (self.get(exp_id)?, None),
+            };
+            let oldv = self
+                .b
+                .atomic(Atomic::CompareExchange, addr, desired, Some(exp_val));
+            let succeeded = alu(self.b, "ieq", &[oldv, exp_val])?;
+            if let Some((eptr, addr_space)) = exp_ptr_space {
+                let failed = alu(self.b, "inot", &[succeeded])?;
+                self.b.push_if(failed);
+                match addr_space {
+                    0 => self.b.store_scratch(eptr, oldv, ealign),
+                    3 => self.b.store_shared(eptr, oldv, ealign, false),
+                    1 => self.b.store_global(eptr, oldv, ealign, false),
+                    _ => return Err(bad()),
+                }
+                self.b.pop_if();
+            }
+            if let Some(res) = result_id {
+                match ty {
+                    Ty::Struct { fields, .. } if fields.len() == 2 => {
+                        self.set(res, vec![oldv, succeeded])?;
+                    }
+                    Ty::Int(1) => self.set(res, vec![succeeded])?,
+                    _ => self.set(res, vec![oldv])?,
+                }
+            }
+            return Ok(());
+        }
+
+        let &val_id = args.get(1).ok_or_else(bad)?;
+        let val_ty = self
+            .k
+            .values
+            .get(val_id as usize)
+            .map(|v| &v.ty)
+            .ok_or_else(bad)?;
+        let is_float = val_ty.is_float_or_float_vec()
+            || name.contains(".f32")
+            || name.contains(".fadd")
+            || name.contains(".fmin")
+            || name.contains(".fmax");
+        let is_unsigned = name.contains(".u.");
+        let mut rhs = self.get(val_id)?;
+        let op_tok = name
+            .split('.')
+            .find(|s| {
+                matches!(
+                    *s,
+                    "xchg"
+                        | "add"
+                        | "sub"
+                        | "min"
+                        | "max"
+                        | "and"
+                        | "or"
+                        | "xor"
+                        | "fadd"
+                        | "fmin"
+                        | "fmax"
+                )
+            })
+            .ok_or_else(bad)?;
+
+        let oldv = match (op_tok, is_float) {
+            ("xchg", _) => self.b.atomic(Atomic::Exchange, addr, rhs, None),
+            ("min" | "fmin", true) => compute::atomic_cas_loop(self.b, shared, addr, rhs, "fmin")?,
+            ("max" | "fmax", true) => compute::atomic_cas_loop(self.b, shared, addr, rhs, "fmax")?,
+            ("add" | "fadd", true) => self.b.atomic(Atomic::Fadd, addr, rhs, None),
+            ("sub", true) => {
+                rhs = alu(self.b, "fneg", &[rhs])?;
+                self.b.atomic(Atomic::Fadd, addr, rhs, None)
+            }
+            // SM75 ATOMS (shared memory) only supports 64-bit Exch/CmpExch natively
+            // (Mesa sm70_encode.rs::OpAtom::encode). Lower 64-bit shared RMW via CAS loop.
+            (op, false) if shared && rhs.bits() == 64 => {
+                let alu_op = match op {
+                    "add" => "iadd",
+                    "sub" => "isub",
+                    "min" => {
+                        if is_unsigned {
+                            "umin"
+                        } else {
+                            "imin"
+                        }
+                    }
+                    "max" => {
+                        if is_unsigned {
+                            "umax"
+                        } else {
+                            "imax"
+                        }
+                    }
+                    "and" => "iand",
+                    "or" => "ior",
+                    "xor" => "ixor",
+                    _ => return Err(bad()),
+                };
+                compute::atomic_cas_loop(self.b, true, addr, rhs, alu_op)?
+            }
+            ("add", false) => self.b.atomic(Atomic::Add, addr, rhs, None),
+            ("sub", false) => {
+                rhs = alu(self.b, "ineg", &[rhs])?;
+                self.b.atomic(Atomic::Add, addr, rhs, None)
+            }
+            ("min", false) => self.b.atomic(
+                if is_unsigned {
+                    Atomic::Umin
+                } else {
+                    Atomic::Min
+                },
+                addr,
+                rhs,
+                None,
+            ),
+            ("max", false) => self.b.atomic(
+                if is_unsigned {
+                    Atomic::Umax
+                } else {
+                    Atomic::Max
+                },
+                addr,
+                rhs,
+                None,
+            ),
+            ("and", false) => self.b.atomic(Atomic::And, addr, rhs, None),
+            ("or", false) => self.b.atomic(Atomic::Or, addr, rhs, None),
+            ("xor", false) => self.b.atomic(Atomic::Xor, addr, rhs, None),
+            _ => return Err(bad()),
+        };
+
+        if let Some(res) = result_id {
+            self.set(res, vec![oldv])?;
+        }
+        Ok(())
     }
 }
 
@@ -939,6 +1191,52 @@ fn cast<'id>(
         );
         let zero = b.zero(c, bits);
         return alu(b, "bcsel", &[x, yes, zero]);
+    }
+    let src_bf16 = source.is_bfloat_or_bfloat_vec();
+    let dst_bf16 = ty.is_bfloat_or_bfloat_vec();
+    if src_bf16 || dst_bf16 {
+        match opcode {
+            3 | 4 => {
+                // FPToUI / FPToSI from bfloat16
+                let f32_v = if src_bf16 { bf16_to_f32(b, x)? } else { x };
+                let to = if opcode == 3 { Uint } else { Int };
+                if bits == 1 {
+                    let z = b.zero(c, f32_v.bits());
+                    return alu(b, "fneu", &[f32_v, z]);
+                }
+                return Ok(b.convert(f32_v, Float, to, bits));
+            }
+            5 | 6 => {
+                // UIToFP / SIToFP to bfloat16
+                let from = if x.bits() == 1 {
+                    Bool
+                } else if opcode == 5 {
+                    Uint
+                } else {
+                    Int
+                };
+                let f32_v = b.convert(x, from, Float, 32);
+                return f32_to_bf16(b, f32_v);
+            }
+            7 | 8 => {
+                // FPTrunc / FPExt involving bfloat16
+                let fsrc = if src_bf16 { bf16_to_f32(b, x)? } else { x };
+                if dst_bf16 {
+                    let f32_v = if fsrc.bits() == 32 {
+                        fsrc
+                    } else {
+                        b.convert(fsrc, Float, Float, 32)
+                    };
+                    return f32_to_bf16(b, f32_v);
+                }
+                return Ok(if fsrc.bits() == bits {
+                    fsrc
+                } else {
+                    b.convert(fsrc, Float, Float, bits)
+                });
+            }
+            _ => {}
+        }
     }
     let (from, to) = match opcode {
         0 | 1 | 9 | 10 => (Uint, Uint),

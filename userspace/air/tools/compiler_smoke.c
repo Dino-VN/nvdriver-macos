@@ -44,7 +44,16 @@ check_and_free(nvd_air_compile_result_t *out, uint32_t mask)
 int
 main(int argc, char **argv)
 {
-    assert(argc == 2);
+    assert(argc == 2 || argc == 3);
+    char air_dir_buf[4096];
+    const char *air_dir;
+    if (argc == 3) {
+        air_dir = argv[2];
+    } else {
+        int n = snprintf(air_dir_buf, sizeof(air_dir_buf), "%s/air", argv[1]);
+        assert(n > 0 && (size_t)n < sizeof(air_dir_buf));
+        air_dir = air_dir_buf;
+    }
     char err[512] = {0};
     size_t len;
     uint8_t *air = capture(argv[1], "air-tests/vec_add", &len);
@@ -98,7 +107,7 @@ main(int argc, char **argv)
         free(air);
     }
     opts = (nvd_air_compile_opts_t){.want_nak_asm = true};
-    air = capture(argv[1], "air/texture_compute", &len);
+    air = capture(air_dir, "texture_compute", &len);
     assert(nvd_air_compile_compute_sm75(air, len, NULL, &opts, &out, err, sizeof(err)));
     assert(!out.samples_texture_0 && out.nak_asm);
     assert(strstr(out.nak_asm, "txq.rg") && strstr(out.nak_asm, "tld.2d"));
@@ -108,7 +117,7 @@ main(int argc, char **argv)
     check_and_free(&out, 0);
     free(air);
 
-    air = capture(argv[1], "air/vertex_fetch", &len);
+    air = capture(air_dir, "vertex_fetch", &len);
     nvd_air_graphics_result_t g;
     uint32_t attrs[2];
     assert(nvd_air_compile_vertex_sm75(air, len, "vertex_fetch", &g, attrs, err, sizeof(err)));
@@ -122,7 +131,7 @@ main(int argc, char **argv)
     free(air);
     puts("PASS: SM75 stage_in float4 and half2 at attributes 3 and 7");
 
-    air = capture(argv[1], "air/texture_fragment", &len);
+    air = capture(air_dir, "texture_fragment", &len);
     assert(nvd_air_compile_graphics_sm75_with_options(air, len, NULL, 2, &opts,
                                                        &g, err, sizeof(err)));
     assert(!g.code.samples_texture_0 && g.code.nak_asm && g.header[0]);
@@ -130,7 +139,7 @@ main(int argc, char **argv)
     assert(strstr(g.code.nak_asm, "0x300008") && strstr(g.code.nak_asm, "0xd00004"));
     check_and_free(&g.code, 0);
     free(air);
-    air = capture(argv[1], "air/switch_fragment", &len);
+    air = capture(air_dir, "switch_fragment", &len);
     nvd_air_module_t *mod = nvd_air_parse(air, len, err, sizeof(err));
     assert(mod);
     uint32_t last = nvd_air_block_instr_count(mod, 0, 0) - 1;
@@ -159,9 +168,7 @@ main(int argc, char **argv)
 
     const char *builtins[] = {"builtin_fragment", "builtin_math", "builtin_pack", "builtin_half"};
     for (unsigned i = 0; i < sizeof(builtins) / sizeof(*builtins); i++) {
-        char file[64];
-        snprintf(file, sizeof(file), "air/%s", builtins[i]);
-        air = capture(argv[1], file, &len);
+        air = capture(air_dir, builtins[i], &len);
         if (!nvd_air_compile_graphics_sm75_with_options(air, len, builtins[i], 2, &opts,
                                                         &g, err, sizeof(err))) {
             fprintf(stderr, "%s failed: %s\n", builtins[i], err);
@@ -176,6 +183,82 @@ main(int argc, char **argv)
         check_and_free(&g.code, 0);
         free(air);
     }
-    puts("PASS: compute, memory, graphics, multi-texture bindings, errors and result ownership");
+
+    /* MSL 3.2 compute, fragment, bindless, and mesh/object regression suite. */
+    air = capture(air_dir, "msl32_simd_quad", &len);
+    assert(nvd_air_compile_compute_sm75(air, len, "msl32_simd_quad", &opts, &out, err, sizeof(err)));
+    assert(out.nak_asm && strstr(out.nak_asm, "shfl.idx") && strstr(out.nak_asm, "shfl.bfly"));
+    assert(strstr(out.nak_asm, "shfl.down") && strstr(out.nak_asm, "shfl.up"));
+    assert(strstr(out.nak_asm, "vote."));
+    printf("PASS: msl32_simd_quad (%zu bytes, %u instructions)\n",
+           (size_t)out.sass_size, out.num_instrs);
+    check_and_free(&out, 3);
+    free(air);
+
+    air = capture(air_dir, "msl32_atomics", &len);
+    assert(nvd_air_compile_compute_sm75_with_memory(air, len, "msl32_atomics", &opts, NULL,
+                                                    &out, &scratch, err, sizeof(err)));
+    assert(out.nak_asm && strstr(out.nak_asm, "atom.add.u32.global"));
+    assert(strstr(out.nak_asm, "atom.add.f32.global") && strstr(out.nak_asm, "atom.cmpexch.u32.global"));
+    assert(strstr(out.nak_asm, "atom.min.u64.global") && strstr(out.nak_asm, "atom.add.u32.shared"));
+    assert(strstr(out.nak_asm, "bar.sync") && out.smem_bytes >= 4);
+    printf("PASS: msl32_atomics (%zu bytes, %u instructions, %u B shared)\n",
+           (size_t)out.sass_size, out.num_instrs, out.smem_bytes);
+    check_and_free(&out, 31);
+    free(air);
+
+    air = capture(air_dir, "msl32_bf16_math", &len);
+    assert(nvd_air_compile_compute_sm75(air, len, "msl32_bf16_math", &opts, &out, err, sizeof(err)));
+    assert(out.nak_asm && strstr(out.nak_asm, "mufu.sin.f16") && strstr(out.nak_asm, "hfma2"));
+    assert(strstr(out.nak_asm, "popc") && strstr(out.nak_asm, "brev") && strstr(out.nak_asm, "flo."));
+    printf("PASS: msl32_bf16_math (%zu bytes, %u instructions)\n",
+           (size_t)out.sass_size, out.num_instrs);
+    check_and_free(&out, 63);
+    free(air);
+
+    air = capture(air_dir, "msl32_textures_bindless", &len);
+    assert(nvd_air_compile_compute_sm75(air, len, "msl32_textures_bindless", &opts, &out, err, sizeof(err)));
+    assert(out.nak_asm && strstr(out.nak_asm, "tex.a2d.lz") && strstr(out.nak_asm, "tex.3d.lz"));
+    assert(strstr(out.nak_asm, "tex.cube.lz") && strstr(out.nak_asm, "tex.2d.lz.dc"));
+    assert(strstr(out.nak_asm, "tld4.") && strstr(out.nak_asm, "tld.2d.lz.ms"));
+    assert(strstr(out.nak_asm, "sust.") && strstr(out.nak_asm, "txq."));
+    printf("PASS: msl32_textures_bindless (%zu bytes, %u instructions)\n",
+           (size_t)out.sass_size, out.num_instrs);
+    check_and_free(&out, 3);
+    free(air);
+
+    air = capture(air_dir, "msl32_frag_lod", &len);
+    assert(nvd_air_compile_graphics_sm75_with_options(air, len, "msl32_frag_lod", 2, &opts,
+                                                       &g, err, sizeof(err)));
+    assert(g.header[0] && g.code.nak_asm && strstr(g.code.nak_asm, "tmml.lod.2d"));
+    assert(strstr(g.code.nak_asm, "tld4.") && strstr(g.code.nak_asm, "tex.2d.dc"));
+    printf("PASS: msl32_frag_lod (%zu bytes, %u instructions)\n",
+           (size_t)g.code.sass_size, g.code.num_instrs);
+    check_and_free(&g.code, 0);
+    free(air);
+
+    air = capture(air_dir, "msl32_object", &len);
+    mod = nvd_air_parse(air, len, err, sizeof(err));
+    assert(mod && nvd_air_kernel_count(mod) == 1);
+    assert(nvd_air_shader_stage(mod, 0) == NVD_AIR_STAGE_OBJECT);
+    nvd_air_arg_info_t obj_arg0, obj_arg1;
+    assert(nvd_air_kernel_arg_info(mod, 0, 0, &obj_arg0) && obj_arg0.kind == NVD_AIR_ARG_OBJECT_PAYLOAD);
+    assert(nvd_air_kernel_arg_info(mod, 0, 1, &obj_arg1) && obj_arg1.kind == NVD_AIR_ARG_MESH_GRID_PROPERTIES);
+    nvd_air_free(mod);
+    free(air);
+    puts("PASS: msl32_object AIR entry & payload/mesh_grid_properties metadata");
+
+    air = capture(air_dir, "msl32_mesh", &len);
+    mod = nvd_air_parse(air, len, err, sizeof(err));
+    assert(mod && nvd_air_kernel_count(mod) == 1);
+    assert(nvd_air_shader_stage(mod, 0) == NVD_AIR_STAGE_MESH);
+    nvd_air_arg_info_t mesh_arg0, mesh_arg1;
+    assert(nvd_air_kernel_arg_info(mod, 0, 0, &mesh_arg0) && mesh_arg0.kind == NVD_AIR_ARG_MESH);
+    assert(nvd_air_kernel_arg_info(mod, 0, 1, &mesh_arg1) && mesh_arg1.kind == NVD_AIR_ARG_OBJECT_PAYLOAD);
+    nvd_air_free(mod);
+    free(air);
+    puts("PASS: msl32_mesh AIR entry & meshlet/payload metadata");
+
+    puts("PASS: compute, memory, graphics, multi-texture bindings, MSL 3.2, errors and result ownership");
     return 0;
 }

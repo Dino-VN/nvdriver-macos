@@ -71,6 +71,14 @@ pub(crate) fn input<'id>(b: &mut NirBuilder<'id>, arg: &AirArgDesc) -> Result<Ni
         (Stage::Fragment, A::PrimitiveId) => b.primitive_id(),
         (Stage::Fragment, A::PointCoord) => b.point_coord(),
         (Stage::Fragment, A::FrontFacing) => b.front_face(),
+        (Stage::Fragment, A::ThreadIndexInSimdgroup) => b.subgroup_invocation(),
+        (Stage::Fragment, A::ThreadsPerSimdgroup) => b.imm_uint(32),
+        (Stage::Fragment, A::ThreadIndexInQuadgroup) => {
+            let lane = b.subgroup_invocation();
+            let mask = b.imm_uint(3);
+            crate::lower_air::alu(b, "iand", &[lane, mask])?
+        }
+        (Stage::Fragment, A::ThreadsPerQuadgroup) => b.imm_uint(4),
         (Stage::Fragment, A::StageInput) if bits == 32 && !arg.interpolation_function => {
             let slot = Slot::Varying(location(arg.varying.location)?);
             if arg.interpolation == Mode::Flat {

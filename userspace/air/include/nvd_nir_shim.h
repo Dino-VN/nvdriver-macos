@@ -47,6 +47,61 @@ enum {
    NVD_NIR_AT_OFFSET,
 };
 
+/* Subgroup and quad shuffle / scan / reduce kinds for nvd_nir_subgroup_*. */
+enum {
+   NVD_NIR_SHUFFLE = 0,
+   NVD_NIR_SHUFFLE_XOR = 1,
+   NVD_NIR_SHUFFLE_UP = 2,
+   NVD_NIR_SHUFFLE_DOWN = 3,
+   NVD_NIR_QUAD_BROADCAST = 4,
+   NVD_NIR_READ_INVOCATION = 5,
+};
+
+enum {
+   NVD_NIR_REDUCE = 0,
+   NVD_NIR_INCLUSIVE_SCAN = 1,
+   NVD_NIR_EXCLUSIVE_SCAN = 2,
+};
+
+/* Stable ABI enums for extended texture / image helpers, mapped to Mesa enums
+ * inside nvd_nir_shim.c. */
+enum {
+   NVD_NIR_DIM_1D = 0,
+   NVD_NIR_DIM_2D = 1,
+   NVD_NIR_DIM_3D = 2,
+   NVD_NIR_DIM_CUBE = 3,
+   NVD_NIR_DIM_BUF = 4,
+   NVD_NIR_DIM_MS = 5,
+};
+
+enum {
+   NVD_NIR_TEXOP_TEX = 0,
+   NVD_NIR_TEXOP_TXB = 1,
+   NVD_NIR_TEXOP_TXL = 2,
+   NVD_NIR_TEXOP_TXD = 3,
+   NVD_NIR_TEXOP_TXF = 4,
+   NVD_NIR_TEXOP_TXF_MS = 5,
+   NVD_NIR_TEXOP_TXS = 6,
+   NVD_NIR_TEXOP_LOD = 7,
+   NVD_NIR_TEXOP_TG4 = 8,
+   NVD_NIR_TEXOP_QUERY_LEVELS = 9,
+   NVD_NIR_TEXOP_TEXTURE_SAMPLES = 10,
+};
+
+enum {
+   NVD_NIR_TEX_SRC_COORD = 0,
+   NVD_NIR_TEX_SRC_COMPARATOR = 1,
+   NVD_NIR_TEX_SRC_OFFSET = 2,
+   NVD_NIR_TEX_SRC_BIAS = 3,
+   NVD_NIR_TEX_SRC_LOD = 4,
+   NVD_NIR_TEX_SRC_MIN_LOD = 5,
+   NVD_NIR_TEX_SRC_MS_INDEX = 6,
+   NVD_NIR_TEX_SRC_DDX = 7,
+   NVD_NIR_TEX_SRC_DDY = 8,
+   NVD_NIR_TEX_SRC_TEXTURE_HANDLE = 9,
+   NVD_NIR_TEX_SRC_SAMPLER_HANDLE = 10,
+};
+
 typedef struct NvdNirLowerComputeOptions {
    bool has_base_global_invocation_id;
    bool has_base_workgroup_id;
@@ -202,6 +257,17 @@ void nvd_nir_store_shared(NvdNirBuilder *, NvdNirDef *addr, NvdNirDef *value, ui
 void nvd_nir_store_scratch(NvdNirBuilder *, NvdNirDef *addr, NvdNirDef *value, uint32_t align);
 void nvd_nir_barrier(NvdNirBuilder *, bool synchronize, uint32_t scope,
                      uint32_t semantics, uint32_t modes);
+void nvd_nir_barrier_ex(NvdNirBuilder *, uint32_t exec_scope, uint32_t mem_scope,
+                        uint32_t semantics, uint32_t modes);
+NvdNirDef *nvd_nir_subgroup_shuffle(NvdNirBuilder *, uint32_t kind, NvdNirDef *val,
+                                    NvdNirDef *idx);
+NvdNirDef *nvd_nir_subgroup_read_first(NvdNirBuilder *, NvdNirDef *val);
+NvdNirDef *nvd_nir_subgroup_reduce(NvdNirBuilder *, uint32_t kind, uint32_t nir_op,
+                                   NvdNirDef *val);
+NvdNirDef *nvd_nir_subgroup_ballot(NvdNirBuilder *, NvdNirDef *cond);
+NvdNirDef *nvd_nir_subgroup_vote_any(NvdNirBuilder *, NvdNirDef *cond);
+NvdNirDef *nvd_nir_subgroup_vote_all(NvdNirBuilder *, NvdNirDef *cond);
+NvdNirDef *nvd_nir_subgroup_elect(NvdNirBuilder *);
 NvdNirDef *nvd_nir_atomic(NvdNirBuilder *, bool shared, uint32_t op, NvdNirDef *addr,
                            NvdNirDef *value, NvdNirDef *compare);
 NvdNirDef *nvd_nir_load_input(NvdNirBuilder *, uint32_t slot, uint32_t component,
@@ -224,6 +290,14 @@ NvdNirDef *nvd_nir_texture_query_2d(NvdNirBuilder *, NvdNirDef *texture,
                                     NvdNirDef *lod);
 void nvd_nir_image_store_2d(NvdNirBuilder *, NvdNirDef *texture,
                             NvdNirDef *coord, NvdNirDef *value);
+void nvd_nir_image_store(NvdNirBuilder *, uint32_t dim, bool is_array,
+                         uint32_t src_type, NvdNirDef *texture,
+                         NvdNirDef *coord, NvdNirDef *value, NvdNirDef *lod);
+NvdNirDef *nvd_nir_tex_ext(NvdNirBuilder *, uint32_t op, uint32_t dim, bool is_array,
+                           bool is_shadow, uint32_t dest_type,
+                           NvdNirDef *const *srcs, const uint32_t *src_kinds,
+                           uint32_t src_count, uint32_t coord_components,
+                           uint32_t gather_component);
 NvdNirDef *nvd_nir_tex(NvdNirBuilder *, uint32_t op, uint32_t sampler_dim, bool is_array,
                        bool is_shadow, uint32_t dest_type, NvdNirDef *const *srcs,
                        const uint32_t *src_types, uint32_t src_count,

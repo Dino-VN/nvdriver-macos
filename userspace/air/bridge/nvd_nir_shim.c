@@ -10,6 +10,7 @@
 #include "compiler/nir/nir.h"
 #include "compiler/nir/nir_builder.h"
 #include "compiler/nir/nir_control_flow.h"
+#include "compiler/nir/nir_builtin_builder.h"
 #include "nouveau/compiler/nak.h"
 #include "nouveau/headers/nv_device_info.h"
 #include "util/ralloc.h"
@@ -275,6 +276,30 @@ NvdNirDef *nvd_nir_load_base_global_invocation_id(NvdNirBuilder *b, uint32_t bit
 NvdNirDef *nvd_nir_load_base_workgroup_id(NvdNirBuilder *b, uint32_t bits) { return DEF(nir_load_base_workgroup_id(&b->b, bits)); }
 NvdNirDef *nvd_nir_ddx(NvdNirBuilder *b, NvdNirDef *v, uint32_t bits) { (void)bits; return DEF(nir_ddx(&b->b, ND(v))); }
 NvdNirDef *nvd_nir_ddy(NvdNirBuilder *b, NvdNirDef *v, uint32_t bits) { (void)bits; return DEF(nir_ddy(&b->b, ND(v))); }
+
+/* Mesa src/compiler/nir/nir_builtin_builder.{h,c}. */
+NvdNirDef *nvd_nir_normalize(NvdNirBuilder *builder, NvdNirDef *x)
+{
+   return DEF(nir_normalize(&builder->b, ND(x)));
+}
+
+NvdNirDef *nvd_nir_cross3(NvdNirBuilder *builder, NvdNirDef *x, NvdNirDef *y)
+{
+   return DEF(nir_cross3(&builder->b, ND(x), ND(y)));
+}
+
+NvdNirDef *nvd_nir_atan2(NvdNirBuilder *builder, NvdNirDef *y, NvdNirDef *x)
+{
+   return DEF(nir_atan2(&builder->b, ND(y), ND(x)));
+}
+
+NvdNirDef *nvd_nir_smoothstep(NvdNirBuilder *builder, NvdNirDef *a, NvdNirDef *b, NvdNirDef *x)
+{
+   return DEF(nir_smoothstep(&builder->b, ND(a), ND(b), ND(x)));
+}
+
+/* air_lower_graphics.cpp::lower_graphics_call keeps helper lanes alive. */
+void nvd_nir_discard_fragment(NvdNirBuilder *b) { nir_demote(&b->b); }
 NvdNirDef *nvd_nir_load_system_value(NvdNirBuilder *b, uint32_t op, int32_t idx, uint32_t c, uint32_t bits) { return DEF(nir_load_system_value(&b->b, (nir_intrinsic_op)op, idx, c, bits)); }
 
 NvdNirVar *

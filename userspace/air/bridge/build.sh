@@ -103,6 +103,11 @@ if [[ "${1:-}" == --test-air ]]; then
             "$capture" "$bundle" "$AIR_DIR/tools/texture_smoke.metal" \
             "$shader" "$AIR_BUILD/$shader.air"
       done
+      for shader in builtin_fragment builtin_math builtin_pack builtin_half; do
+         sandbox-exec -p '(version 1) (allow default) (deny iokit-open)' \
+            "$capture" "$bundle" "$AIR_DIR/tools/builtin_smoke.metal" \
+            "$shader" "$AIR_BUILD/$shader.air"
+      done
    fi
    cc -std=c11 -O2 -Wall -Wextra -Werror -I"$AIR_DIR/include" \
       "$AIR_DIR/tools/compiler_smoke.c" \

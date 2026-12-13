@@ -527,6 +527,32 @@ fn valid_type(ty: &AirType) -> bool {
     }
 }
 
+pub(crate) fn math_op(op: &str) -> &str {
+    op.strip_prefix("fast_")
+        .or_else(|| op.strip_prefix("precise_"))
+        .unwrap_or(op)
+}
+
+// AIR names measured with tools/builtin_smoke.metal. NIR uses an extra
+// underscore before the lane count (Mesa nir_opcodes.py).
+pub(crate) fn pack_format(overload: &str) -> Option<(&'static str, u32, u32)> {
+    let (fmt, ty) = overload.split_once('.')?;
+    let (name, lanes) = match fmt {
+        "unorm4x8" => ("unorm_4x8", 4),
+        "snorm4x8" => ("snorm_4x8", 4),
+        "unorm2x16" => ("unorm_2x16", 2),
+        "snorm2x16" => ("snorm_2x16", 2),
+        "half2x16" => ("half_2x16", 2),
+        _ => return None,
+    };
+    let bits = match (lanes, ty) {
+        (4, "v4f16") | (2, "v2f16") => 16,
+        (4, "v4f32") | (2, "v2f32") => 32,
+        _ => return None,
+    };
+    Some((name, bits, lanes))
+}
+
 fn call(
     k: &AirKernel,
     device: Device,
@@ -581,12 +607,17 @@ fn call(
                 format!("ray tracing is unsupported (@{name})"),
             ))
         }
-        "discard_fragment" | "demote" | "terminate" | "dfdx" | "dfdy" | "fwidth" => {
+        "discard_fragment" | "demote" | "terminate" => {
             if stage != Stage::Fragment {
                 return Err(error(
                     UnsupportedStage,
                     format!("@{name} requires fragment stage"),
                 ));
+            }
+            if op == "discard_fragment"
+                && (air != op || !args.is_empty() || *result != AirType::Void)
+            {
+                return Err(invalid());
             }
             return Ok(());
         }
@@ -722,15 +753,69 @@ fn call(
         return Ok(());
     }
     // Math names and argument counts for builtins.rs, based on the captured AIR overloads.
-    let math = op.strip_prefix("fast_").unwrap_or(op);
+    let math = math_op(op);
+    let overload = air.split_once('.').map_or("", |(_, suffix)| suffix);
     let arity = match math {
-        "convert" | "abs" | "fabs" | "sin" | "cos" | "sqrt" | "rsqrt" | "popcount" | "clz"
-        | "ctz" | "reverse_bits" => 1,
-        "min" | "max" | "fmin" | "fmax" | "dot" => 2,
-        "clamp" | "fma" | "select" => 3,
+        "any" | "all" => {
+            let lanes = match overload {
+                "v2i1" => 2,
+                "v3i1" => 3,
+                "v4i1" => 4,
+                _ => return Err(invalid()),
+            };
+            if *result != AirType::Int(1) || shape(arg(0)?) != Some((1, lanes)) {
+                return Err(invalid());
+            }
+            1
+        }
+        "dfdx" | "dfdy" | "fwidth" => {
+            if stage != Stage::Fragment {
+                return Err(error(
+                    UnsupportedStage,
+                    format!("@{name} requires fragment stage"),
+                ));
+            }
+            if arg(0)? != result
+                || !result.is_float_or_float_vec()
+                || !matches!(shape(result), Some((16 | 32, 1..=4)))
+            {
+                return Err(invalid());
+            }
+            1
+        }
+        "isnan" | "isinf" | "isfinite" | "isnormal" => {
+            let src = arg(0)?;
+            let (_, lanes) = shape(src).ok_or_else(invalid)?;
+            if !src.is_float_or_float_vec() || shape(result) != Some((1, lanes)) {
+                return Err(invalid());
+            }
+            1
+        }
+        "convert" | "abs" | "fabs" | "sin" | "cos" | "tan" | "sqrt" | "rsqrt" | "exp2" | "log2"
+        | "floor" | "ceil" | "trunc" | "fract" | "sign" | "length" | "normalize" | "popcount"
+        | "clz" | "ctz" | "reverse_bits" | "saturate" => 1,
+        "min" | "max" | "fmin" | "fmax" | "dot" | "distance" | "cross" | "atan2" | "step"
+        | "pow" | "powr" => 2,
+        "clamp" | "fclamp" | "fmin3" | "fmax3" | "fma" | "mad" | "mix" | "smoothstep"
+        | "select" => 3,
+        "pack" | "unpack" => {
+            let (_, bits, lanes) = pack_format(overload).ok_or_else(unsupported)?;
+            let (packed, vector) = if math == "pack" {
+                (result, arg(0)?)
+            } else {
+                (arg(0)?, result)
+            };
+            if *packed != AirType::Int(32)
+                || !vector.is_float_or_float_vec()
+                || shape(vector) != Some((bits, lanes))
+            {
+                return Err(invalid());
+            }
+            1
+        }
         _ => return Err(unsupported()),
     };
-    if !air.contains('.') || args.len() != arity || shape(result).is_none() {
+    if overload.is_empty() || args.len() != arity || shape(result).is_none() {
         return Err(invalid());
     }
     Ok(())
@@ -865,14 +950,22 @@ pub fn validate_kernel(k: &AirKernel, device: Device) -> Check {
 
 // The legacy IR view has only single-output tags. A reflected entry supplies
 // stage inputs and per-field output semantics checked in lower_graphics.rs.
-pub(crate) fn validate_entry(k: &AirKernel, device: Device, entry: Option<&crate::metadata::AirEntryPoint>) -> Check {
+pub(crate) fn validate_entry(
+    k: &AirKernel,
+    device: Device,
+    entry: Option<&crate::metadata::AirEntryPoint>,
+) -> Check {
     check_kernel(k, device, entry).map_err(|mut e| {
         e.kernel = Some(k.name.clone());
         e
     })
 }
 
-fn check_kernel(k: &AirKernel, device: Device, entry: Option<&crate::metadata::AirEntryPoint>) -> Check {
+fn check_kernel(
+    k: &AirKernel,
+    device: Device,
+    entry: Option<&crate::metadata::AirEntryPoint>,
+) -> Check {
     device.check(true, true)?;
     let stage = match k.stage {
         0 => Stage::Compute,
@@ -939,9 +1032,16 @@ fn check_kernel(k: &AirKernel, device: Device, entry: Option<&crate::metadata::A
                 let expected = match arg.kind {
                     AirArgKind::VertexId | AirArgKind::InstanceId => Stage::Vertex,
                     AirArgKind::FragmentPosition => Stage::Fragment,
-                    AirArgKind::Unknown if entry.is_some_and(|ep| ep.args.iter().any(|a|
-                        a.arg.value_id == arg.value_id && a.semantic != crate::metadata::ArgSemantic::Unknown
-                    )) => stage,
+                    AirArgKind::Unknown
+                        if entry.is_some_and(|ep| {
+                            ep.args.iter().any(|a| {
+                                a.arg.value_id == arg.value_id
+                                    && a.semantic != crate::metadata::ArgSemantic::Unknown
+                            })
+                        }) =>
+                    {
+                        stage
+                    }
                     AirArgKind::Unknown => {
                         return Err(error(UnsupportedFeature, "unresolved argument semantics"))
                     }
@@ -1227,6 +1327,118 @@ mod tests {
             args: vec![0, 1],
             flags: 0,
         }
+    }
+
+    fn builtin(stage: Stage, name: &str, inputs: &[AirType], result: AirType) -> Check {
+        let mut kernel = k(barrier());
+        kernel.values = inputs.iter().cloned().map(AirValue::ssa).collect();
+        let ids: Vec<_> = (0..inputs.len() as u32).collect();
+        call(&kernel, Device::default(), stage, name, &ids, &result)
+    }
+
+    fn vector(elem: AirType, len: u32) -> AirType {
+        AirType::Vector {
+            elem: Box::new(elem),
+            len,
+        }
+    }
+
+    #[test]
+    fn boolean_reductions_require_matching_i1_vectors() {
+        use AirType::Int;
+        for name in [
+            "air.any.v4i1",
+            "air.all.v4i1",
+            "air.any.v3i1",
+            "air.all.v2i1",
+        ] {
+            let lanes = if name.ends_with("v4i1") {
+                4
+            } else if name.ends_with("v3i1") {
+                3
+            } else {
+                2
+            };
+            for stage in [Stage::Fragment, Stage::Vertex] {
+                builtin(stage, name, &[vector(Int(1), lanes)], Int(1)).unwrap();
+                assert!(builtin(stage, name, &[vector(Int(32), lanes)], Int(1)).is_err());
+                assert!(builtin(stage, name, &[vector(Int(1), lanes)], Int(32)).is_err());
+                assert!(builtin(stage, name, &[], Int(1)).is_err());
+            }
+        }
+        assert!(builtin(
+            Stage::Fragment,
+            "air.any.v4i1",
+            &[vector(Int(1), 3)],
+            Int(1)
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn discard_and_derivatives_are_fragment_only() {
+        use AirType::{Float, Void};
+        let discard = "air.discard_fragment";
+        builtin(Stage::Fragment, discard, &[], Void).unwrap();
+        assert!(builtin(Stage::Fragment, discard, &[Float], Void).is_err());
+        assert!(builtin(Stage::Fragment, discard, &[], Float).is_err());
+        assert_eq!(
+            builtin(Stage::Vertex, discard, &[], Void).unwrap_err().code,
+            UnsupportedStage
+        );
+        for name in ["air.dfdx.f32", "air.dfdy.f32", "air.fwidth.f32"] {
+            builtin(Stage::Fragment, name, &[Float], Float).unwrap();
+            assert_eq!(
+                builtin(Stage::Vertex, name, &[Float], Float)
+                    .unwrap_err()
+                    .code,
+                UnsupportedStage
+            );
+        }
+    }
+
+    #[test]
+    fn quartzcore_math_conversions_and_packing() {
+        use AirType::{Float, Half, Int};
+        let fs = Stage::Fragment;
+        builtin(fs, "air.convert.u.i1.f.f32", &[Float], Int(1)).unwrap();
+        builtin(
+            fs,
+            "air.convert.f.v3f16.u.v3i1",
+            &[vector(Int(1), 3)],
+            vector(Half, 3),
+        )
+        .unwrap();
+        builtin(fs, "air.fmax3.f16", &[Half, Half, Half], Half).unwrap();
+        assert!(builtin(fs, "air.fmax3.f16", &[Half, Half], Half).is_err());
+        for name in [
+            "air.fast_pow.f32",
+            "air.powr.f32",
+            "air.atan2.f32",
+            "air.step.f32",
+        ] {
+            builtin(fs, name, &[Float, Float], Float).unwrap();
+            assert!(builtin(fs, name, &[Float], Float).is_err());
+        }
+        for name in [
+            "air.isnan.f32",
+            "air.isinf.f32",
+            "air.isfinite.f32",
+            "air.isnormal.f32",
+        ] {
+            builtin(fs, name, &[Float], Int(1)).unwrap();
+            assert!(builtin(fs, name, &[Float], Float).is_err());
+        }
+        builtin(fs, "air.unpack.unorm4x8.v4f16", &[Int(32)], vector(Half, 4)).unwrap();
+        builtin(fs, "air.pack.snorm2x16.v2f32", &[vector(Float, 2)], Int(32)).unwrap();
+        assert!(builtin(
+            fs,
+            "air.unpack.unorm4x8.v4f16",
+            &[Int(32)],
+            vector(Float, 4)
+        )
+        .is_err());
+        assert!(builtin(fs, "air.pack.other.v4f32", &[vector(Float, 4)], Int(32)).is_err());
     }
 
     #[test]

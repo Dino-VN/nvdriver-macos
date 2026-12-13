@@ -281,6 +281,24 @@ mod raw {
             arg2: *mut NvdNirDef,
             bits: u32,
         ) -> *mut NvdNirDef;
+        pub fn nvd_nir_normalize(builder: *mut NvdNirBuilder, x: *mut NvdNirDef) -> *mut NvdNirDef;
+        pub fn nvd_nir_cross3(
+            builder: *mut NvdNirBuilder,
+            x: *mut NvdNirDef,
+            y: *mut NvdNirDef,
+        ) -> *mut NvdNirDef;
+        pub fn nvd_nir_atan2(
+            builder: *mut NvdNirBuilder,
+            y: *mut NvdNirDef,
+            x: *mut NvdNirDef,
+        ) -> *mut NvdNirDef;
+        pub fn nvd_nir_smoothstep(
+            builder: *mut NvdNirBuilder,
+            a: *mut NvdNirDef,
+            b: *mut NvdNirDef,
+            x: *mut NvdNirDef,
+        ) -> *mut NvdNirDef;
+        pub fn nvd_nir_discard_fragment(arg1: *mut NvdNirBuilder);
         pub fn nvd_nir_variable_create(
             arg1: *mut NvdNirBuilder,
             mode: u32,
@@ -1266,6 +1284,42 @@ impl<'id> NirBuilder<'id> {
         // SAFETY: the source is a live fragment value of a supported width.
         let ptr = unsafe { nvd_nir_ddy(self.cursor(), self.src(v), v.bits()) };
         self.def(ptr)
+    }
+
+    pub(crate) fn normalize(&mut self, x: NirDef<'id>) -> NirDef<'id> {
+        // SAFETY: builtins::math checks float widths and component counts.
+        let ptr = unsafe { nvd_nir_normalize(self.cursor(), self.src(x)) };
+        self.def(ptr)
+    }
+
+    pub(crate) fn cross3(&mut self, x: NirDef<'id>, y: NirDef<'id>) -> NirDef<'id> {
+        // SAFETY: builtins::math checks float widths and component counts.
+        let ptr = unsafe { nvd_nir_cross3(self.cursor(), self.src(x), self.src(y)) };
+        self.def(ptr)
+    }
+
+    pub(crate) fn atan2(&mut self, y: NirDef<'id>, x: NirDef<'id>) -> NirDef<'id> {
+        // SAFETY: builtins::math checks float widths and component counts.
+        let ptr = unsafe { nvd_nir_atan2(self.cursor(), self.src(y), self.src(x)) };
+        self.def(ptr)
+    }
+
+    pub(crate) fn smoothstep(
+        &mut self,
+        a: NirDef<'id>,
+        b: NirDef<'id>,
+        x: NirDef<'id>,
+    ) -> NirDef<'id> {
+        // SAFETY: builtins::math checks float widths and component counts.
+        let ptr =
+            unsafe { nvd_nir_smoothstep(self.cursor(), self.src(a), self.src(b), self.src(x)) };
+        self.def(ptr)
+    }
+
+    pub(crate) fn discard_fragment(&mut self) {
+        assert_eq!(self.stage, Stage::Fragment);
+        // SAFETY: demote is fragment-only. Helper invocations continue executing.
+        unsafe { nvd_nir_discard_fragment(self.cursor()) }
     }
 
     pub fn push_if(&mut self, cond: NirDef<'id>) {

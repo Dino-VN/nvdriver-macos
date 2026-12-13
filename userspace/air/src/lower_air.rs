@@ -658,6 +658,10 @@ impl<'a, 'id> Emitter<'a, 'id> {
                 let name = callee_name.as_str();
                 match name {
                     "llvm.assume" | "air.get_read_sampler" => return Ok(()),
+                    "air.discard_fragment" => {
+                        self.b.discard_fragment();
+                        return Ok(());
+                    }
                     _ if provenance::marker(name) => return Ok(()),
                     "air.wg.barrier" | "air.threadgroup_barrier" => {
                         return compute::barrier(self.b, self.k, args)

@@ -160,6 +160,11 @@ NvdNirDef *nvd_nir_load_point_coord(NvdNirBuilder *);
 NvdNirDef *nvd_nir_is_helper_invocation(NvdNirBuilder *);
 NvdNirDef *nvd_nir_ddx(NvdNirBuilder *, NvdNirDef *, uint32_t bits);
 NvdNirDef *nvd_nir_ddy(NvdNirBuilder *, NvdNirDef *, uint32_t bits);
+NvdNirDef *nvd_nir_normalize(NvdNirBuilder *, NvdNirDef *);
+NvdNirDef *nvd_nir_cross3(NvdNirBuilder *, NvdNirDef *, NvdNirDef *);
+NvdNirDef *nvd_nir_atan2(NvdNirBuilder *, NvdNirDef *, NvdNirDef *);
+NvdNirDef *nvd_nir_smoothstep(NvdNirBuilder *, NvdNirDef *, NvdNirDef *, NvdNirDef *);
+void nvd_nir_discard_fragment(NvdNirBuilder *);
 
 NvdNirVar *nvd_nir_variable_create(NvdNirBuilder *, uint32_t mode, uint32_t base_type,
                                     uint32_t components, const char *name);

@@ -129,6 +129,25 @@ main(int argc, char **argv)
     assert(strstr(g.code.nak_asm, "0x300008") && strstr(g.code.nak_asm, "0xd00004"));
     check_and_free(&g.code, 0);
     free(air);
+    const char *builtins[] = {"builtin_fragment", "builtin_math", "builtin_pack", "builtin_half"};
+    for (unsigned i = 0; i < sizeof(builtins) / sizeof(*builtins); i++) {
+        char file[64];
+        snprintf(file, sizeof(file), "air/%s", builtins[i]);
+        air = capture(argv[1], file, &len);
+        if (!nvd_air_compile_graphics_sm75_with_options(air, len, builtins[i], 2, &opts,
+                                                        &g, err, sizeof(err))) {
+            fprintf(stderr, "%s failed: %s\n", builtins[i], err);
+            return EXIT_FAILURE;
+        }
+        assert(g.header[0] && g.code.nak_asm);
+        if (!strcmp(builtins[i], "builtin_fragment")) {
+            assert(strstr(g.code.nak_asm, "kill"));
+            assert(strstr(g.code.nak_asm, "shfl.bfly"));
+        }
+        printf("PASS: %s (%zu bytes)\n", builtins[i], (size_t)g.code.sass_size);
+        check_and_free(&g.code, 0);
+        free(air);
+    }
     puts("PASS: compute, memory, graphics, multi-texture bindings, errors and result ownership");
     return 0;
 }

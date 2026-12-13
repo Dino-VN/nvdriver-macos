@@ -141,11 +141,10 @@ implements or inherits all of these with measured encodings.  The 2D limits
 are 16384, matching `NVDMTLTexture` validation.  Completion callbacks can be
 redirected to a dispatch queue and preserve scheduled-before-completed order.
 
-Depth/stencil state is intentionally limited to a color-only state: depth
-compare `Always`, depth writes disabled, and stencil operations `Keep` only.
-Real depth/stencil pipeline attachments remain unsupported.  The encoder
-rejects states from another NVDMetal device and does not submit a partial
-command buffer.
+This build accepted only depth compare `Always`, disabled depth writes and
+stencil operations `Keep`. The [RenderBox fix](RENDERBOX-NULL-IMP.md#depthstencil-state-creation)
+later removed those restrictions. The encoder still rejects states from
+another NVDMetal device without submitting a partial command buffer.
 
 Verification:
 

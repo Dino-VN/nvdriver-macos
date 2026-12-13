@@ -554,6 +554,25 @@ static uint64_t nvdTransferRate(io_service_t accelerator)
     return nil;
 }
 
+#pragma mark - Binary archives
+
+// On 25G342 _MTLDevice +0x116368 (Metal image offset) directly creates
+// _MTLBinaryArchive. Its loader asserts when targetDeviceArchitecture is nil.
+// Keep both entry points local, including the options form in NVDriver's
+// src/userspace/nvmtl/src/NVMTLDevice.mm.
+- (nullable id<MTLBinaryArchive>)newBinaryArchiveWithDescriptor:(MTLBinaryArchiveDescriptor *)descriptor
+                                                         error:(NSError *__autoreleasing _Nullable *)error
+{
+    return [self newBinaryArchiveWithDescriptor:descriptor options:0 error:error];
+}
+
+- (nullable id<MTLBinaryArchive>)newBinaryArchiveWithDescriptor:(MTLBinaryArchiveDescriptor *)descriptor
+                                                       options:(NSUInteger)options
+                                                         error:(NSError *__autoreleasing _Nullable *)error
+{
+    return [[NVDMTLBinaryArchive alloc] initWithDevice:self descriptor:descriptor options:options error:error];
+}
+
 #pragma mark - Libraries & Compute Pipelines
 
 - (nullable id<MTLRenderPipelineState>)newRenderPipelineStateWithDescriptor:(MTLRenderPipelineDescriptor *)descriptor

@@ -117,6 +117,7 @@ xcrun clang "${COMMON_FLAGS[@]}" -std=c11 \
 echo "==> [4/6] Compiling Objective-C NVDMetal plugin sources"
 OBJC_SOURCES=(
     NVDMTLDevice.m
+    NVDMTLBinaryArchive.m
     NVDMTLCommandQueue.m
     NVDMTLEncoders.m
     NVDMTLResources.m

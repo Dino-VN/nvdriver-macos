@@ -106,6 +106,18 @@ NS_ASSUME_NONNULL_BEGIN
 /* Helper for creating an offline stub/SPIR-V/AIR library in tests. */
 - (NVDMTLLibrary *)newOfflineLibraryWithFunctions:(NSDictionary<NSString *, NSData *> *)functions
                                            irKind:(nvd_shader_ir_kind_t)irKind;
+
+- (nullable id<MTLBinaryArchive>)newBinaryArchiveWithDescriptor:(MTLBinaryArchiveDescriptor *)descriptor
+                                                        options:(NSUInteger)options
+                                                          error:(NSError *_Nullable *_Nullable)error;
+@end
+
+@interface NVDMTLBinaryArchive : NSObject <MTLBinaryArchive>
+- (nullable instancetype)initWithDevice:(NVDMTLDevice *)device
+                             descriptor:(MTLBinaryArchiveDescriptor *)descriptor
+                                options:(NSUInteger)options
+                                  error:(NSError *_Nullable *_Nullable)error;
+@property (nonatomic, readonly) NSUInteger options;
 @end
 
 @interface NVDMTLHeap : NSObject <MTLHeap>

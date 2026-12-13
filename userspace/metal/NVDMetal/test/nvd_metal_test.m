@@ -564,6 +564,107 @@ static BOOL matchesMetalMethod(id object, Protocol *protocol, SEL sel)
            method_getImplementation(method) && [object methodForSelector:sel] == method_getImplementation(method);
 }
 
+@protocol NVDArchiveProbe <MTLBinaryArchive>
+@property (readonly) NSUInteger options;
+- (NSArray<NSString *> *)keys;
+@end
+
+static int test_binary_archives(NVDMTLDevice *device)
+{
+    SEL factory = @selector(newBinaryArchiveWithDescriptor:error:);
+    CHECK(matchesMetalMethod(device, objc_getProtocol("MTLDeviceSPI"), factory) &&
+          [device methodForSelector:factory] != class_getMethodImplementation(NSClassFromString(@"_MTLDevice"), factory),
+          "archive factory inherited from Metal");
+    MTLBinaryArchiveDescriptor *d = [MTLBinaryArchiveDescriptor new];
+    NSError *error = nil;
+    id<NVDArchiveProbe> archive = (id)[device newBinaryArchiveWithDescriptor:d error:&error];
+    Class cls = NSClassFromString(@"NVDMTLBinaryArchive");
+    CHECK([archive isMemberOfClass:cls] && [archive conformsToProtocol:@protocol(MTLBinaryArchive)] &&
+          archive.device == device && !archive.options && !archive.keys.count && !error, "empty NVD archive");
+    NSMutableString *label = [@"cache" mutableCopy];
+    archive.label = label;
+    [label appendString:@" changed"];
+    CHECK([archive.label isEqual:@"cache"], "archive did not copy its label");
+    id<NVDArchiveProbe> second = (id)[device newBinaryArchiveWithDescriptor:d options:7 error:&error];
+    CHECK([second isMemberOfClass:cls] && second.options == 7 && !error, "options factory failed");
+    NSURL *url = [NSFileManager.defaultManager.temporaryDirectory
+                  URLByAppendingPathComponent:NSUUID.UUID.UUIDString];
+    @try {
+        CHECK([archive serializeToURL:url error:&error], "serialize empty archive");
+        d.url = url;
+        CHECK([[device newBinaryArchiveWithDescriptor:d error:&error] isMemberOfClass:cls] && !error,
+              "reopen empty archive");
+        // RB::FunctionLibrary on 25G342 keeps the library it loaded before
+        // attempting to open the optional archive (RenderBox +0x6b5c5).
+        id<MTLLibrary> library = [device newLibraryWithSource:
+            @"#include <metal_stdlib>\nusing namespace metal;\n"
+             "kernel void write_one(device uint *out [[buffer(0)]]) { out[0] = 1; }\n"
+             "vertex float4 position(uint i [[vertex_id]]) { return float4(float(i), 0, 0, 1); }\n"
+             "fragment float4 color() { return float4(1); }\n" options:nil error:&error];
+        CHECK(library && !error, "archive fallback library: %s", error.localizedDescription.UTF8String);
+        NSData *foreign = [@"foreign archive, no NVD header" dataUsingEncoding:NSUTF8StringEncoding];
+        CHECK([foreign writeToURL:url atomically:YES], "create foreign archive");
+        NSURL *rb = [NSURL fileURLWithPath:@"/System/Library/PrivateFrameworks/RenderBox.framework/Resources/archive.metallib"];
+        BOOL shipped = [rb checkResourceIsReachableAndReturnError:nil];
+        for (NSURL *file in (shipped ? @[url, rb] : @[url])) {
+            d.url = file;
+            for (int spi = 0; spi < 2; ++spi) {
+                error = nil;
+                id<MTLBinaryArchive> result = spi ? [device newBinaryArchiveWithDescriptor:d options:1 error:&error]
+                                                  : [device newBinaryArchiveWithDescriptor:d error:&error];
+                CHECK(!result && [error.domain isEqual:MTLBinaryArchiveDomain] &&
+                      error.code == MTLBinaryArchiveErrorInvalidFile && error.localizedDescription.length,
+                      "foreign archive did not produce InvalidFile");
+            }
+            CHECK(![device newBinaryArchiveWithDescriptor:d error:nil], "foreign archive without error pointer");
+        }
+        CHECK([[NSData dataWithContentsOfURL:url] isEqual:foreign], "foreign archive modified");
+        if (shipped) puts("  PASS: RenderBox archive.metallib rejected by both factories without abort");
+        error = nil;
+        MTLComputePipelineDescriptor *compute = [MTLComputePipelineDescriptor new];
+        compute.computeFunction = [library newFunctionWithName:@"write_one"];
+        compute.binaryArchives = @[archive];
+        CHECK([archive addComputePipelineFunctionsWithDescriptor:compute error:&error], "archive compute: %s",
+              error.localizedDescription.UTF8String);
+        MTLFunctionDescriptor *fn = [MTLFunctionDescriptor functionDescriptor];
+        fn.name = @"write_one";
+        CHECK([archive addFunctionWithDescriptor:fn library:library error:&error] && archive.keys.count == 1,
+              "archive duplicate function");
+        MTLRenderPipelineDescriptor *render = [MTLRenderPipelineDescriptor new];
+        render.vertexFunction = [library newFunctionWithName:@"position"];
+        render.fragmentFunction = [library newFunctionWithName:@"color"];
+        render.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
+        CHECK([device newRenderPipelineStateWithDescriptor:render error:&error] && !error,
+              "render fallback: %s", error.localizedDescription.UTF8String);
+        CHECK([archive addRenderPipelineFunctionsWithDescriptor:render error:&error] && archive.keys.count == 3,
+              "archive render: %s", error.localizedDescription.UTF8String);
+        CHECK([archive serializeToURL:url error:&error], "serialize populated archive");
+        d.url = url;
+        id<NVDArchiveProbe> reopened = (id)[device newBinaryArchiveWithDescriptor:d options:0 error:&error];
+        CHECK(reopened && !error && [[NSSet setWithArray:archive.keys] isEqual:[NSSet setWithArray:reopened.keys]],
+              "archive contents changed after reopening");
+        render.binaryArchives = @[reopened];
+        CHECK([device newRenderPipelineStateWithDescriptor:render error:&error] && !error,
+              "render with reopened archive: %s", error.localizedDescription.UTF8String);
+        CHECK(![archive addTileRenderPipelineFunctionsWithDescriptor:[MTLTileRenderPipelineDescriptor new] error:&error]
+              && [error.domain isEqual:MTLBinaryArchiveDomain] && error.code == MTLBinaryArchiveErrorCompilationFailure,
+              "unsupported tile pipeline");
+        NSData *data = [NSData dataWithContentsOfURL:url];
+        CHECK([[data subdataWithRange:NSMakeRange(0, data.length / 2)] writeToURL:url atomically:YES] &&
+              ![device newBinaryArchiveWithDescriptor:d error:&error] && error.code == MTLBinaryArchiveErrorInvalidFile,
+              "truncated NVD archive");
+        d.url = [NSURL URLWithString:@"https://example.invalid/foreign.metallib"];
+        error = nil;
+        CHECK(![device newBinaryArchiveWithDescriptor:d error:&error] &&
+              [error.domain isEqual:MTLBinaryArchiveDomain] && error.code == MTLBinaryArchiveErrorInvalidFile,
+              "non-file archive URL");
+    } @finally {
+        [NSFileManager.defaultManager removeItemAtURL:url error:nil];
+    }
+    puts("  PASS: NVD binary archive creation, foreign file fallback, shader additions and round trip");
+    return EXIT_SUCCESS;
+}
+
 static int test_resource_spi(id<MTLDevice> device)
 {
     id<NVDTestDeviceIntrospect> spi = (id)device;
@@ -1925,7 +2026,8 @@ main(int argc, char **argv)
             test_heaps([[(id)nvdDeviceClass alloc] initWithAcceleratorPort:IO_OBJECT_NULL]) != EXIT_SUCCESS)
             return EXIT_FAILURE;
         id<MTLDevice> peer = [(id)nvdDeviceClass newOfflineRmapiDevice];
-        if (test_resource_spi(device) != EXIT_SUCCESS || test_resource_spi(peer) != EXIT_SUCCESS ||
+        if (test_binary_archives((id)peer) != EXIT_SUCCESS ||
+            test_resource_spi(device) != EXIT_SUCCESS || test_resource_spi(peer) != EXIT_SUCCESS ||
             test_compositor_spi(nvdDeviceClass, device) != EXIT_SUCCESS ||
             test_wave1(device, peer) != EXIT_SUCCESS || test_wave1(peer, device) != EXIT_SUCCESS)
             return EXIT_FAILURE;

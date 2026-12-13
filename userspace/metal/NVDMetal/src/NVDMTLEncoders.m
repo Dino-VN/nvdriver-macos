@@ -700,32 +700,40 @@ enum { VertexTextures = 128 };
 - (nullable instancetype)initWithNVDCommandBuffer:(NVDMTLCommandBuffer *)commandBuffer
                                       descriptor:(MTLRenderPassDescriptor *)d
 {
-    if (!commandBuffer || !d) return nil;
+    if (!commandBuffer) return nil;
     self = [super initWithCommandBuffer:commandBuffer];
     if (!self) return nil;
-    MTLRenderPassColorAttachmentDescriptor *a = d.colorAttachments[0];
-    if (![a.texture isKindOfClass:[NVDMTLTexture class]]) { [super endEncoding]; return nil; }
-    NVDMTLTexture *texture = (NVDMTLTexture *)a.texture;
-    if (!texture.linearBuffer || texture.textureType != MTLTextureType2D ||
-        !nvd_nil_color_target(texture.pixelFormat) ||
-        texture.device != commandBuffer.device || a.level || a.slice || a.depthPlane ||
-        a.resolveTexture || d.depthAttachment.texture || d.stencilAttachment.texture ||
-        (a.loadAction != MTLLoadActionClear && a.loadAction != MTLLoadActionLoad &&
-         a.loadAction != MTLLoadActionDontCare) ||
-        (a.storeAction != MTLStoreActionStore && a.storeAction != MTLStoreActionDontCare))
-        { [super endEncoding]; return nil; }
-    for (unsigned i = 1; i < 8; i++) if (d.colorAttachments[i].texture) { [super endEncoding]; return nil; }
-    // CAMetalLayer on 25G342 uses the default usage for BGRA8 IOSurface drawables.
-    if (!allowsTextureAccess(texture.usage, MTLTextureUsageRenderTarget)) {
-        [super endEncoding];
-        return nil;
-    }
-    if (texture.iosurface && ![commandBuffer useIOSurfaceRenderTarget:texture loadAction:a.loadAction
-                                                        storeAction:a.storeAction]) {
-        [super endEncoding];
-        return nil;
-    }
     _renderCommand = commandBuffer;
+
+    // RenderBox 7.4.25 +0x614a caches IMPs even for a nil receiver, then
+    // +0x14e30d calls the scissor IMP directly. Keep the encoder alive until
+    // endEncoding and reject the entire batch before any clear or draw.
+    MTLRenderPassColorAttachmentDescriptor *a = d.colorAttachments[0];
+    NVDMTLTexture *texture = (NVDMTLTexture *)a.texture;
+    NSString *failure = nil;
+    if (![texture isKindOfClass:NVDMTLTexture.class] || texture.device != commandBuffer.device)
+        failure = @"Missing or foreign color attachment";
+    else if (!texture.linearBuffer || texture.textureType != MTLTextureType2D ||
+             !nvd_nil_color_target(texture.pixelFormat) || a.level || a.slice || a.depthPlane ||
+             !allowsTextureAccess(texture.usage, MTLTextureUsageRenderTarget))
+        failure = @"Unsupported color target, subresource or usage";
+    else if (a.resolveTexture || d.depthAttachment.texture || d.stencilAttachment.texture)
+        failure = @"Unsupported resolve, depth or stencil attachment";
+    else if ((a.loadAction != MTLLoadActionClear && a.loadAction != MTLLoadActionLoad &&
+              a.loadAction != MTLLoadActionDontCare) ||
+             (a.storeAction != MTLStoreActionStore && a.storeAction != MTLStoreActionDontCare))
+        failure = @"Unsupported render pass load or store action";
+    for (unsigned i = 1; !failure && i < 8; i++)
+        if (d.colorAttachments[i].texture) failure = @"Multiple color attachments are unsupported";
+    if (!failure && texture.iosurface &&
+        ![commandBuffer useIOSurfaceRenderTarget:texture loadAction:a.loadAction storeAction:a.storeAction])
+        failure = @"Conflicting IOSurface usage in render pass";
+    if (failure) {
+        _invalid = YES;
+        [commandBuffer rejectRenderPass:failure];
+        return self;
+    }
+
     _renderTarget = texture;
     _state.viewport_count = 1;
     _state.viewports[0] = (nvd_viewport_t){0, 0, texture.width, texture.height, 0, 1};
@@ -756,7 +764,7 @@ enum { VertexTextures = 128 };
     [_renderCommand rejectEncoding];
 }
 - (void)setRenderPipelineState:(id<MTLRenderPipelineState>)state {
-    if (_ended) return;
+    if (_ended || _invalid) return;
     if (![state isKindOfClass:[NVDMTLRenderPipelineState class]] || state.device != _renderCommand.device ||
         [(NVDMTLRenderPipelineState *)state pixelFormat] != _renderTarget.pixelFormat) {
         [self rejectDraw]; return;
@@ -764,7 +772,7 @@ enum { VertexTextures = 128 };
     _renderPipeline = (NVDMTLRenderPipelineState *)state;
 }
 - (void)bindBuffer:(id<MTLBuffer>)buffer offset:(NSUInteger)offset index:(NSUInteger)index fragment:(BOOL)fragment {
-    if (_ended) return;
+    if (_ended || _invalid) return;
     if (index >= NVD_MAX_BUFFER_BINDINGS || (buffer && (![buffer isKindOfClass:[NVDMTLBuffer class]] ||
         buffer.device != _renderCommand.device || offset >= buffer.length))) { [self rejectDraw]; return; }
     nvd_buffer_binding_t *bindings = fragment ? _fragmentBindings : _vertexBindings;
@@ -867,7 +875,7 @@ enum { VertexTextures = 128 };
 
 - (void)setStencilFrontReferenceValue:(uint32_t)front backReferenceValue:(uint32_t)back
 {
-    if (_ended) return;
+    if (_ended || _invalid) return;
     // clc597.h SET_[BACK_]STENCIL_FUNC_REF uses the low eight bits.
     _state.stencil_front = (uint8_t)front;
     _state.stencil_back = (uint8_t)back;
@@ -887,7 +895,7 @@ enum { VertexTextures = 128 };
 
 - (void)setDepthStencilState:(nullable id<MTLDepthStencilState>)state
 {
-    if (_ended) return;
+    if (_ended || _invalid) return;
     if (state && (![state isKindOfClass:[NVDMTLDepthStencilState class]] ||
                   state.device != _renderCommand.device)) {
         [self rejectDraw];
@@ -1000,6 +1008,24 @@ enum { VertexTextures = 128 };
 { [self bindSamplers:samplers range:range fragment:NO]; }
 - (void)setFragmentSamplerStates:(const id<MTLSamplerState> __unsafe_unretained *)samplers withRange:(NSRange)range
 { [self bindSamplers:samplers range:range fragment:YES]; }
+
+// Metal.framework 25G342 MTLRenderCommandEncoderSPI, v48@0:8@16Q24@32Q40.
+// The two indices are independent, just as for the individual setters.
+- (void)setFragmentTexture:(nullable id<MTLTexture>)texture atTextureIndex:(NSUInteger)textureIndex
+              samplerState:(nullable id<MTLSamplerState>)sampler atSamplerIndex:(NSUInteger)samplerIndex
+{
+    [self setFragmentTexture:texture atIndex:textureIndex];
+    [self setFragmentSamplerState:sampler atIndex:samplerIndex];
+}
+
+// MTLRenderCommandEncoder.h places tables in the buffer binding space.
+// NVDMTLDevice reports no render function pointers. A nil table unbinds.
+- (void)setFragmentVisibleFunctionTable:(nullable id<MTLVisibleFunctionTable>)table
+                         atBufferIndex:(NSUInteger)index
+{
+    if (table) [self rejectDraw];
+    else [self setFragmentBuffer:nil offset:0 atIndex:index];
+}
 
 // RM allocations stay mapped for their lifetime. These declarations require
 // no extra residency operation. MTLRenderCommandEncoder.h explicitly leaves

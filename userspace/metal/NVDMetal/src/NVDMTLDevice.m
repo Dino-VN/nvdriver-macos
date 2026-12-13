@@ -513,6 +513,16 @@ static uint64_t nvdTransferRate(io_service_t accelerator)
     return slice == 0 ? [self newTextureWithDescriptor:descriptor iosurface:surface plane:plane] : nil;
 }
 
+// MTLDeviceSPI on 25G342, @48@0:8^v16Q24@32@?40. RenderBox +0xa198f
+// passes a v24@?0^v8Q16 block and checks for nil. We cannot alias arbitrary
+// client storage as a texture. On failure ownership stays with the caller.
+- (nullable id<MTLTexture>)newTextureWithBytesNoCopy:(void *)bytes length:(NSUInteger)length
+    descriptor:(MTLTextureDescriptor *)descriptor deallocator:(void (^_Nullable)(void *, NSUInteger))deallocator
+{
+    (void)bytes; (void)length; (void)descriptor; (void)deallocator;
+    return nil;
+}
+
 // QuartzCore MetalContext::copy_image_to_texture asks for a tiled
 // no-copy import. MTLIOAccelDevice (Metal.framework) measured with
 // method_getTypeEncoding: @56@0:8^v16Q24@32Q40Q48. We cannot import an

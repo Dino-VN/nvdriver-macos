@@ -367,6 +367,7 @@
     NSMutableDictionary<NSNumber *, NVDOutputSurface *> *_iosurfaceTargets;
     NSMutableArray<NVDMTLTexture *> *_iosurfaceSources;
     BOOL _encodeFailed;
+    NSString *_renderPassFailure;
 }
 
 @synthesize nvdQueue = _nvdQueue;
@@ -528,6 +529,12 @@
 - (void)rejectEncoding
 {
     _encodeFailed = YES;
+}
+
+- (void)rejectRenderPass:(NSString *)reason
+{
+    if (!_renderPassFailure) _renderPassFailure = [reason copy];
+    [self rejectEncoding];
 }
 
 - (BOOL)useIOSurfaceRenderTarget:(NVDMTLTexture *)texture loadAction:(MTLLoadAction)loadAction
@@ -700,6 +707,23 @@
     [_nvdQueue submitBuffer:self];
 }
 
+// MTLCommandBufferSPI on 25G342, c16@0:8. RenderBox +0xe1961 falls
+// back to waitUntilScheduled on NO. An earlier event wait can leave this
+// buffer queued even after commit returns.
+- (BOOL)commitAndWaitUntilSubmitted
+{
+    [self commit];
+    MTLCommandBufferStatus status = self.status;
+    return status == MTLCommandBufferStatusScheduled || status == MTLCommandBufferStatusCompleted;
+}
+
+// MTLCommandBufferSPI @16@0:8. RenderBox +0x69002 checks the returned
+// encoder for dumpTexture:name:. This backend has no texture dump stream.
+- (nullable id<MTLCommandEncoder>)debugCommandEncoder
+{
+    return nil;
+}
+
 - (BOOL)executeUntilWait
 {
     if (_nvdStatus == MTLCommandBufferStatusCommitted) {
@@ -776,7 +800,7 @@
         _nvdStatus = MTLCommandBufferStatusCompleted;
     } else {
         const BOOL timedOut = (rc == NVD_RMAPI_ERROR_TIMEOUT);
-        NSString *description = @"Backend command submission failed";
+        NSString *description = _renderPassFailure ?: @"Backend command submission failed";
         if (timedOut) description = @"GPU completion timed out; command queue retired";
         if (loadFailed) description = @"Could not load existing pixels from IOSurface";
         if (unlockFailed && rc == 0) description = @"Could not release IOSurface read lock";

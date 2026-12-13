@@ -151,6 +151,7 @@ NS_ASSUME_NONNULL_BEGIN
 - (nullable instancetype)initWithNVDQueue:(NVDMTLCommandQueue *)queue
                        retainedReferences:(BOOL)retainedReferences;
 - (void)rejectEncoding;
+- (void)rejectRenderPass:(NSString *)reason;
 - (void)appendTransfer:(BOOL (^)(void))transfer;
 - (void)encodeFence:(id<MTLFence>)fence render:(BOOL)render;
 - (void)appendCommand:(const nvd_cmd_t *)cmd;

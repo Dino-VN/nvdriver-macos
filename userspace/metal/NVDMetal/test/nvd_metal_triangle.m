@@ -16,6 +16,11 @@
 #include "nouveau/headers/nvidia/classes/clc5c0.h"
 #include "nouveau/headers/nvidia/classes/clb197tex.h"
 
+@protocol NVDFragmentBindingSPI <MTLRenderCommandEncoder>
+- (void)setFragmentTexture:(id<MTLTexture>)texture atTextureIndex:(NSUInteger)textureIndex
+              samplerState:(id<MTLSamplerState>)sampler atSamplerIndex:(NSUInteger)samplerIndex;
+@end
+
 @protocol NVDTriangleDevice <MTLDevice>
 + (instancetype)newOfflineRmapiDevice;
 - (instancetype)initWithBackend:(nvd_backend_t *)backend ownsBackend:(BOOL)owns;
@@ -577,9 +582,11 @@ int main(int argc, char **argv) {
             [encoder setRenderPipelineState:pipeline];
             [encoder setVertexBuffer:positions offset:0 atIndex:0];
             [encoder setFragmentTextures:views2D withRange:NSMakeRange(0, 2)];
-            [encoder setFragmentSamplerStates:filters withRange:NSMakeRange(0, 3)];
-            [encoder setFragmentSamplerState:nil atIndex:0];
-            [encoder setFragmentTexture:second atIndex:7];
+            [encoder setFragmentSamplerStates:filters withRange:NSMakeRange(0, 2)];
+            // checkPools verifies the independent slots in the emitted TIC/TSC pages.
+            [(id<NVDFragmentBindingSPI>)encoder setFragmentTexture:nil atTextureIndex:2 samplerState:nil atSamplerIndex:0];
+            [(id<NVDFragmentBindingSPI>)encoder setFragmentTexture:second atTextureIndex:7
+                                                    samplerState:normalized atSamplerIndex:2];
             [encoder setFragmentSamplerState:normalized atIndex:7];
             [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
             [encoder endEncoding];

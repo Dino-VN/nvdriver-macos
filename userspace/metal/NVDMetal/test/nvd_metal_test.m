@@ -50,7 +50,14 @@ typedef void (*fn_qmd_decode_t)(const nvd_turing_qmd_t *, nvd_turing_qmd_decoded
 typedef bool (*fn_rmapi_fail_control_t)(nvd_backend_t *, uint32_t, uint32_t);
 typedef bool (*fn_rmapi_stall_t)(nvd_backend_t *);
 
+@protocol NVDRenderBoxCommand <MTLCommandBuffer>
+- (BOOL)commitAndWaitUntilSubmitted;
+- (id<MTLCommandEncoder>)debugCommandEncoder;
+@end
+
 @protocol NVDTestDeviceIntrospect <NSObject>
+- (id<MTLTexture>)newTextureWithBytesNoCopy:(void *)bytes length:(NSUInteger)length
+    descriptor:(MTLTextureDescriptor *)descriptor deallocator:(void (^)(void *, NSUInteger))deallocator;
 - (id<MTLTexture>)newTiledTextureWithBytesNoCopy:(void *)bytes length:(NSUInteger)length
     descriptor:(MTLTextureDescriptor *)descriptor offset:(NSUInteger)offset bytesPerRow:(NSUInteger)pitch;
 + (nullable instancetype)newOfflineRmapiDevice;
@@ -356,7 +363,8 @@ static int test_wave1(id<MTLDevice> device, id<MTLDevice> peer)
     [wait encodeSignalEvent:shared value:9];
     [after encodeWaitForEvent:shared value:9];
     [wait commit];
-    [after commit];
+    CHECK(![(id<NVDRenderBoxCommand>)after commitAndWaitUntilSubmitted],
+          "buffer queued behind an event wait reported submission");
     uint8_t *out = output.contents;
     CHECK(out[0] == 1 && out[4] == 0 && shared.signaledValue == 4 &&
           after.status == MTLCommandBufferStatusCommitted, "event wait failed to split submission");
@@ -508,6 +516,91 @@ static int test_wave1(id<MTLDevice> device, id<MTLDevice> peer)
     return EXIT_SUCCESS;
 }
 
+static BOOL matchesMetalMethod(id object, Protocol *protocol, SEL sel)
+{
+    Method method = class_getInstanceMethod([object class], sel);
+    const char *types = protocol_getMethodDescription(protocol, sel, YES, YES).types;
+    if (!types) types = protocol_getMethodDescription(protocol, sel, NO, YES).types;
+    return method && types && !strcmp(method_getTypeEncoding(method), types) &&
+           method_getImplementation(method) && [object methodForSelector:sel] == method_getImplementation(method);
+}
+
+static int test_renderbox(id<MTLCommandQueue> queue, MTLRenderPassDescriptor *pass, id<MTLBuffer> backing)
+{
+    // In cache order, RenderBox 7.4.25 +0x614a. Check real methods and
+    // ABI since an Objective-C forwarding trampoline can also be non-null.
+    SEL renderSelectors[] = {
+        @selector(drawPrimitives:vertexStart:vertexCount:instanceCount:),
+        @selector(drawIndexedPrimitives:indexCount:indexType:indexBuffer:indexBufferOffset:instanceCount:),
+        @selector(setScissorRect:), @selector(setRenderPipelineState:),
+        @selector(setDepthStencilState:), @selector(setStencilReferenceValue:),
+        @selector(setVertexBytes:length:atIndex:), @selector(setVertexBuffer:offset:atIndex:),
+        @selector(setVertexBufferOffset:atIndex:), @selector(setFragmentBytes:length:atIndex:),
+        @selector(setFragmentBuffer:offset:atIndex:), @selector(setFragmentBufferOffset:atIndex:),
+        @selector(setFragmentTexture:atIndex:), @selector(setFragmentSamplerState:atIndex:),
+        @selector(memoryBarrierWithScope:afterStages:beforeStages:)
+    };
+    Protocol *render = objc_getProtocol("MTLRenderCommandEncoderSPI");
+    Protocol *command = objc_getProtocol("MTLCommandBufferSPI");
+    SEL combined = NSSelectorFromString(@"setFragmentTexture:atTextureIndex:samplerState:atSamplerIndex:");
+    SEL noCopy = @selector(newTextureWithBytesNoCopy:length:descriptor:deallocator:);
+    CHECK(matchesMetalMethod(queue.device, objc_getProtocol("MTLDeviceSPI"), noCopy), "no-copy texture ABI");
+    __block BOOL released = NO;
+    MTLTextureDescriptor *desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+        width:4 height:2 mipmapped:NO];
+    id<MTLTexture> imported = [(id<NVDTestDeviceIntrospect>)queue.device newTextureWithBytesNoCopy:backing.contents
+        length:backing.length descriptor:desc deallocator:^(void *bytes, NSUInteger length) {
+            (void)bytes; (void)length; released = YES;
+        }];
+    CHECK(!imported && !released, "failed texture import took ownership");
+
+    SEL scissor = @selector(setScissorRect:);
+    typedef void (*SetScissor)(id, SEL, MTLScissorRect);
+    enum { MissingColor, MultipleTargets, BadScissor, UnsupportedTable, UnboundOffset, BadTexture, BadSampler, CaseCount };
+    for (unsigned i = 0; i < CaseCount; ++i) {
+        id<NVDRenderBoxCommand> cb = (id)[queue commandBuffer];
+        CHECK(matchesMetalMethod(cb, command, @selector(commitAndWaitUntilSubmitted)) &&
+              matchesMetalMethod(cb, command, @selector(debugCommandEncoder)) && ![cb debugCommandEncoder],
+              "command buffer SPI mismatch");
+        // A later rejected pass must also suppress an earlier valid clear.
+        id<MTLRenderCommandEncoder> clear = [cb renderCommandEncoderWithDescriptor:pass];
+        CHECK(clear, "could not encode initial clear");
+        [clear endEncoding];
+        MTLRenderPassDescriptor *d = [pass copy];
+        if (i == MissingColor) d.colorAttachments[0].texture = nil;
+        if (i == MultipleTargets) d.colorAttachments[1].texture = pass.colorAttachments[0].texture;
+        id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:d];
+        CHECK(enc && enc.device == queue.device, "invalid RenderBox encoder for case %u", i);
+        for (unsigned j = 0; j < sizeof(renderSelectors) / sizeof(renderSelectors[0]); ++j)
+            CHECK(matchesMetalMethod(enc, render, renderSelectors[j]),
+                  "missing or incompatible RenderBox IMP for %s", sel_getName(renderSelectors[j]));
+        CHECK(matchesMetalMethod(enc, render, combined) &&
+              matchesMetalMethod(enc, render, @selector(setFragmentVisibleFunctionTable:atBufferIndex:)),
+              "direct fragment binding ABI mismatch");
+        SetScissor setScissor = (SetScissor)[(id)enc methodForSelector:scissor];
+        setScissor(enc, scissor, (MTLScissorRect){0, 0, i == BadScissor ? 5 : 1, 1});
+        [enc setDepthStencilState:nil];
+        [enc setStencilReferenceValue:3];
+        if (i == UnsupportedTable) [enc setFragmentVisibleFunctionTable:(id)backing atBufferIndex:0];
+        if (i == UnboundOffset) {
+            [enc setFragmentBuffer:backing offset:0 atIndex:2];
+            [enc setFragmentVisibleFunctionTable:nil atBufferIndex:2];
+            [enc setFragmentBufferOffset:0 atIndex:2]; // now unbound
+        }
+        if (i == BadTexture || i == BadSampler) {
+            typedef void (*SetPair)(id, SEL, id<MTLTexture>, NSUInteger, id<MTLSamplerState>, NSUInteger);
+            SetPair setPair = (SetPair)[(id)enc methodForSelector:combined];
+            setPair(enc, combined, nil, i == BadTexture ? NVD_MAX_TEXTURE_BINDINGS : 0,
+                    nil, i == BadSampler ? NVD_MAX_SAMPLER_BINDINGS : 0);
+        }
+        [enc endEncoding];
+        CHECK(![cb commitAndWaitUntilSubmitted] && cb.status == MTLCommandBufferStatusError && cb.error &&
+              ((uint8_t *)backing.contents)[0] == 0xa5, "RenderBox case %u submitted partial work", i);
+    }
+    puts("  PASS: RenderBox 15 cached IMPs, direct scissor call, atomic rejection and optional SPI");
+    return EXIT_SUCCESS;
+}
+
 static int test_compositor_spi(Class deviceClass, id<MTLDevice> foreignDevice)
 {
     id<MTLDevice> device = [(id)deviceClass newOfflineRmapiDevice];
@@ -527,12 +620,13 @@ static int test_compositor_spi(Class deviceClass, id<MTLDevice> foreignDevice)
     peer.label = @"RenderBox";
     CHECK(peer && peer != queue && [queue.label isEqual:@"SkyLight"] && [peer.label isEqual:@"RenderBox"],
           "logical command queues shared their identity or label");
+
     __block BOOL peerCompleted = NO;
     id<MTLCommandBuffer> peerCommand = [peer commandBuffer];
     [peerCommand addCompletedHandler:^(id<MTLCommandBuffer> buffer) {
         peerCompleted = buffer.commandQueue == peer && !dispatch_get_specific(&queueKey);
     }];
-    [peerCommand commit];
+    CHECK([(id<NVDRenderBoxCommand>)peerCommand commitAndWaitUntilSubmitted], "peer submission failed");
     CHECK(peerCompleted, "peer inherited another queue's completion dispatch queue");
     dispatch_semaphore_t finished = dispatch_semaphore_create(0);
     __block unsigned callbackStage = 0;
@@ -617,6 +711,7 @@ static int test_compositor_spi(Class deviceClass, id<MTLDevice> foreignDevice)
     command = [queue commandBuffer];
     id<MTLRenderCommandEncoder> encoder = [command renderCommandEncoderWithDescriptor:pass];
     CHECK(encoder, "compositor render encoder creation failed");
+    [encoder setFragmentVisibleFunctionTable:nil atBufferIndex:0];
     id<MTLFence> passFence = [device newFence];
     [encoder waitForFence:passFence beforeStages:MTLRenderStageVertex];
     [encoder setDepthStencilState:disabled];
@@ -642,6 +737,7 @@ static int test_compositor_spi(Class deviceClass, id<MTLDevice> foreignDevice)
     [command commit];
     CHECK(command.status == MTLCommandBufferStatusError && ((const uint8_t *)backing.contents)[0] == 0xa5,
           "foreign depth/stencil state was accepted or partially cleared the target");
+    if (test_renderbox(peer, pass, backing)) return EXIT_FAILURE;
     printf("  compositor SPI: callback queue/order/reset, disabled depth/stencil color pass and unsupported/foreign state rejection passed\n");
     return EXIT_SUCCESS;
 }

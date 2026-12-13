@@ -1,4 +1,4 @@
-# RenderBox encoder and depth/stencil regressions
+# RenderBox encoder, depth/stencil and resource regressions
 
 ## NULL encoder
 
@@ -45,6 +45,27 @@ device's supported formats. Passes with actual depth or stencil textures
 still fail before submission. Sampler comparison filtering is a separate
 feature and remains unsupported.
 
+## Resource cache pruning
+
+The 2026-12-13 11:19:15 SecurityAgent report records RenderBox
+`RB::Resource::set_volatile(bool) + 65` at image offset 0x84855.
+RenderBox 7.4.25 loads `setPurgeableState:` at 0x84845 and calls it at
+0x8484f. On restore it queries `KeepCurrent` and checks for `NonVolatile`.
+
+The BSD NVDriver implementation in `NVMTLResources.mm` forwards views to
+their parent and relies on Metal's IOAccel classes for the allocation.
+NVDMetal uses `_MTLResource` instead. Buffers and textures now share
+synchronized state through their backing allocation or heap. Volatility
+permits eviction but the backend keeps memory resident.
+
+On 25G342 the measured selector loads in RenderBox, QuartzCore and
+SkyLight matched the rebuilt buffer, texture, resource, device and
+command-buffer protocol encodings. The SecurityAgent executable itself
+only matched the generic names `length` and `name`. Static matches do
+not establish live execution. VM reassignment returns `KERN_NOT_SUPPORTED`.
+SkyLight's general-purpose IOSurface buffer factory returns nil because
+direct import is limited to read-only sampling.
+
 ## Offline verification
 
 Both `bash tools/build-metal.sh` and `bash tools/build-metal-test-app.sh` passed.
@@ -55,6 +76,9 @@ IOKit opens except for IOSurfaceRootUserClient in the IOSurface test.
   IMP directly and verified that rejected batches suppress earlier clears.
   It also checked all eight depth comparisons, writes, two-sided stencil
   snapshots, color clears and foreign-device rejection.
+- The same test passed purge, alias and metadata checks on both mock
+  backends. `nvd-metal-render --offline-iosurface` also passed purge and
+  restore through views of direct and staged IOSurface textures.
 - `nvd-metal-triangle --offline` checked pipeline formats, stencil references
   across bind and reset, disabled tests and writes, and texture and sampler slots.
 - `nvd-metal-render --offline`, `nvd-metal-render --offline-iosurface`,

@@ -448,7 +448,18 @@ static uint64_t nvdTransferRate(io_service_t accelerator)
 
 - (NSUInteger)minimumLinearTextureAlignmentForPixelFormat:(MTLPixelFormat)format
 {
-    return nvd_linear_texel_bytes(format) ? 128 : 0;
+    return nvd_linear_texel_bytes(format) ? self.linearTextureAlignmentBytes : 0;
+}
+
+// Metal.framework 25G342 MTLDeviceSPI, Q16@0:8. Match initWithBuffer:
+// in NVDMTLResources.m. QuartzCore +0x24d6e4 checks the read-only pitch.
+- (NSUInteger)linearTextureAlignmentBytes { return 128; }
+- (NSUInteger)deviceLinearTextureAlignmentBytes { return self.linearTextureAlignmentBytes; }
+- (NSUInteger)deviceLinearReadOnlyTextureAlignmentBytes { return self.linearTextureAlignmentBytes; }
+
+- (NSUInteger)minimumTextureBufferAlignmentForPixelFormat:(MTLPixelFormat)format
+{
+    return [self minimumLinearTextureAlignmentForPixelFormat:format];
 }
 
 - (nullable id<MTLSamplerState>)newSamplerStateWithDescriptor:(MTLSamplerDescriptor *)descriptor
@@ -463,6 +474,15 @@ static uint64_t nvdTransferRate(io_service_t accelerator)
                                             length:length
                                            options:options
                                       initialBytes:NULL];
+}
+
+// MTLDeviceSPI @24@0:8^{__IOSurface=}16. SkyLight +0x2e4b6e checks
+// for nil. nvd_metal_backend.h permits read-only sample imports only,
+// which cannot serve as general-purpose blit destination buffers.
+- (nullable id<MTLBuffer>)newBufferWithIOSurface:(IOSurfaceRef)surface
+{
+    (void)surface;
+    return nil;
 }
 
 - (nullable id<MTLBuffer>)newBufferWithBytes:(const void *)pointer

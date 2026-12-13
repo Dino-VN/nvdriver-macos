@@ -57,6 +57,10 @@ typedef bool (*fn_rmapi_stall_t)(nvd_backend_t *);
 @end
 
 @protocol NVDTestDeviceIntrospect <NSObject>
+- (NSUInteger)linearTextureAlignmentBytes;
+- (NSUInteger)deviceLinearTextureAlignmentBytes;
+- (NSUInteger)deviceLinearReadOnlyTextureAlignmentBytes;
+- (id<MTLBuffer>)newBufferWithIOSurface:(IOSurfaceRef)surface;
 - (id<MTLTexture>)newTextureWithBytesNoCopy:(void *)bytes length:(NSUInteger)length
     descriptor:(MTLTextureDescriptor *)descriptor deallocator:(void (^)(void *, NSUInteger))deallocator;
 - (id<MTLTexture>)newTiledTextureWithBytesNoCopy:(void *)bytes length:(NSUInteger)length
@@ -99,6 +103,31 @@ typedef bool (*fn_rmapi_stall_t)(nvd_backend_t *);
 
 @protocol NVDResourceAnnotationSPI <MTLResource>
 @property (atomic) pid_t responsibleProcess;
+- (BOOL)isPurgeable;
+- (BOOL)isComplete;
+- (BOOL)isWriteComplete;
+- (void)waitUntilComplete;
+- (NSUInteger)resourceSize;
+- (MTLResourceOptions)unfilteredResourceOptions;
+- (BOOL)doesAliasResource:(id<MTLResource>)resource;
+- (BOOL)doesAliasAllResources:(const id<MTLResource> *)resources count:(NSUInteger)count;
+- (BOOL)doesAliasAnyResources:(const id<MTLResource> *)resources count:(NSUInteger)count;
+@end
+
+@protocol NVDCompositorBuffer <MTLBuffer, NVDResourceAnnotationSPI>
+- (IOSurfaceRef)iosurface;
+- (id<MTLTexture>)newLinearTextureWithDescriptor:(MTLTextureDescriptor *)d
+    offset:(NSUInteger)offset bytesPerRow:(NSUInteger)pitch bytesPerImage:(NSUInteger)image;
+- (id<MTLTexture>)newTiledTextureWithDescriptor:(MTLTextureDescriptor *)d
+    offset:(NSUInteger)offset bytesPerRow:(NSUInteger)pitch;
+@end
+
+@protocol NVDCompositorTexture <MTLTexture, NVDResourceAnnotationSPI>
+- (BOOL)isCompressed;
+- (NSUInteger)compressionFootprint;
+- (NSUInteger)sparseSurfaceDefaultValue;
+- (NSUInteger)rotation;
+- (void)didModifyData;
 @end
 
 // VFX 203.100.3 uses the result of MTLCopyDeviceForRegistryID as a weak
@@ -215,6 +244,9 @@ static int test_heaps(id<MTLDevice> device)
         id<MTLBuffer> reused = [heap newBufferWithLength:3072 options:shared];
         CHECK(reused && reused.gpuAddress == blocks[0].gpuAddress + 1024 && heap.usedSize == 4096,
               "automatic heap failed to reuse released range");
+        CHECK([(id<NVDResourceAnnotationSPI>)reused doesAliasResource:blocks[2]] &&
+              ![(id<NVDResourceAnnotationSPI>)reused doesAliasResource:blocks[0]],
+              "automatic heap alias check ignored the internal offset");
     }
     CHECK(heap.usedSize == 0, "automatic heap leaked a range");
 
@@ -248,6 +280,12 @@ static int test_heaps(id<MTLDevice> device)
             id<MTLTexture> texture = [placement newTextureWithDescriptor:td offset:768];
             CHECK(texture && texture.heap == placement && texture.heapOffset == 768 && placement.usedSize == 1536,
                   "nested placement texture range mismatch");
+            CHECK([texture setPurgeableState:MTLPurgeableStateVolatile] == MTLPurgeableStateNonVolatile &&
+                  [placement setPurgeableState:MTLPurgeableStateKeepCurrent] == MTLPurgeableStateVolatile &&
+                  [base setPurgeableState:MTLPurgeableStateNonVolatile] == MTLPurgeableStateVolatile &&
+                  ![(id<NVDResourceAnnotationSPI>)texture isPurgeable] &&
+                  [(id<NVDResourceAnnotationSPI>)texture doesAliasResource:survivor],
+                  "placement buffer and texture did not share heap state");
             uint32_t pixel = 0xa1b2c3d4;
             [texture replaceRegion:MTLRegionMake2D(32, 1, 1, 1) mipmapLevel:0 withBytes:&pixel bytesPerRow:4];
             CHECK(!memcmp((uint8_t *)survivor.contents + (768 - 512) + 256 + 32 * 4, &pixel, sizeof(pixel)),
@@ -524,6 +562,77 @@ static BOOL matchesMetalMethod(id object, Protocol *protocol, SEL sel)
     if (!types) types = protocol_getMethodDescription(protocol, sel, NO, YES).types;
     return method && types && !strcmp(method_getTypeEncoding(method), types) &&
            method_getImplementation(method) && [object methodForSelector:sel] == method_getImplementation(method);
+}
+
+static int test_resource_spi(id<MTLDevice> device)
+{
+    id<NVDTestDeviceIntrospect> spi = (id)device;
+    MTLTextureDescriptor *d = [MTLTextureDescriptor
+        texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:8 height:2 mipmapped:NO];
+    d.storageMode = MTLStorageModeShared;
+    d.allowGPUOptimizedContents = NO;
+    CHECK([spi linearTextureAlignmentBytes] == 128 && [spi deviceLinearTextureAlignmentBytes] == 128 &&
+          [spi deviceLinearReadOnlyTextureAlignmentBytes] == 128 &&
+          [device minimumTextureBufferAlignmentForPixelFormat:d.pixelFormat] == 128 &&
+          matchesMetalMethod(device, objc_getProtocol("MTLDeviceSPI"), @selector(newBufferWithIOSurface:)) &&
+          ![spi newBufferWithIOSurface:NULL], "compositor device alignment or IOSurface SPI");
+    id<NVDCompositorBuffer> b = (id)[device newBufferWithLength:512 options:MTLResourceStorageModeShared];
+    id<NVDCompositorTexture> t = (id)[device newTextureWithDescriptor:d];
+    CHECK(b && t, "resource test allocation failed");
+    for (id<NVDResourceAnnotationSPI> r in @[b, t]) {
+        SEL selectors[] = { @selector(setPurgeableState:), @selector(isPurgeable), @selector(isComplete),
+            @selector(waitUntilComplete), @selector(isWriteComplete), @selector(setOwnerWithIdentity:),
+            @selector(unfilteredResourceOptions), @selector(doesAliasResource:),
+            @selector(doesAliasAnyResources:count:), @selector(doesAliasAllResources:count:) };
+        for (NSUInteger i = 0; i < sizeof(selectors) / sizeof(selectors[0]); i++)
+            CHECK(matchesMetalMethod(r, objc_getProtocol("MTLResourceSPI"), selectors[i]),
+                  "resource ABI mismatch for %s", sel_getName(selectors[i]));
+        CHECK([r resourceSize] == r.allocatedSize && [r unfilteredResourceOptions] == r.resourceOptions &&
+              [r isComplete] && [r isWriteComplete] && [r setOwnerWithIdentity:MACH_PORT_NULL] == KERN_NOT_SUPPORTED,
+              "resource metadata or ownership");
+        [r waitUntilComplete];
+        CHECK(![r isPurgeable] && [r setPurgeableState:MTLPurgeableStateVolatile] == MTLPurgeableStateNonVolatile &&
+              [r isPurgeable] && [r setPurgeableState:MTLPurgeableStateKeepCurrent] == MTLPurgeableStateVolatile &&
+              [r setPurgeableState:MTLPurgeableStateNonVolatile] == MTLPurgeableStateVolatile &&
+              [r setPurgeableState:MTLPurgeableStateKeepCurrent] == MTLPurgeableStateNonVolatile,
+              "RenderBox set_volatile transition or query");
+        CHECK([r setPurgeableState:MTLPurgeableStateEmpty] == MTLPurgeableStateNonVolatile &&
+              [r isPurgeable] && [r setPurgeableState:(MTLPurgeableState)0] == MTLPurgeableStateEmpty &&
+              [r setPurgeableState:MTLPurgeableStateNonVolatile] == MTLPurgeableStateEmpty && ![r isPurgeable],
+              "explicit empty or invalid purge state");
+    }
+    id<NVDCompositorTexture> a = (id)[b newLinearTextureWithDescriptor:d offset:0 bytesPerRow:128 bytesPerImage:256];
+    id<MTLTexture> other = [b newTiledTextureWithDescriptor:d offset:256 bytesPerRow:128];
+    CHECK(a && other && ![b iosurface] && b.sparseBufferTier == MTLBufferSparseTierNone &&
+          ![b newLinearTextureWithDescriptor:d offset:0 bytesPerRow:128 bytesPerImage:255] &&
+          ![b newTiledTextureWithDescriptor:d offset:384 bytesPerRow:128], "buffer texture layout validation");
+    id<MTLTexture> view = [[a newTextureViewWithPixelFormat:d.pixelFormat] newTextureViewWithPixelFormat:d.pixelFormat];
+    id<MTLResource> list[] = {view, other};
+    CHECK(view && [b doesAliasAllResources:list count:2] && [a doesAliasAnyResources:list count:2] &&
+          ![a doesAliasAllResources:list count:2] && ![t doesAliasAnyResources:list count:2],
+          "overlapping and disjoint buffer slices");
+    CHECK([view setPurgeableState:MTLPurgeableStateVolatile] == MTLPurgeableStateNonVolatile &&
+          [b isPurgeable] && ![t isPurgeable] &&
+          [other setPurgeableState:MTLPurgeableStateNonVolatile] == MTLPurgeableStateVolatile,
+          "nested view did not share buffer purge state");
+    d.allowGPUOptimizedContents = YES;
+    d.mipmapLevelCount = 2;
+    id<MTLTexture> mip = [device newTextureWithDescriptor:d];
+    id<MTLTexture> mipView = [mip newTextureViewWithPixelFormat:d.pixelFormat];
+    CHECK(mipView.allowGPUOptimizedContents && !view.allowGPUOptimizedContents &&
+          [mip setPurgeableState:MTLPurgeableStateEmpty] == MTLPurgeableStateNonVolatile &&
+          [mipView setPurgeableState:MTLPurgeableStateNonVolatile] == MTLPurgeableStateEmpty,
+          "texture view lost parent metadata or purge state");
+    for (id<NVDCompositorTexture> tex in @[t, view, mipView]) {
+        CHECK(![tex isCompressed] && tex.compressionType == MTLTextureCompressionTypeLossless &&
+              ![tex compressionFootprint] && !tex.isSparse && tex.sparseTextureTier == MTLTextureSparseTierNone &&
+              ![tex sparseSurfaceDefaultValue] && !tex.tailSizeInBytes && tex.firstMipmapInTail == tex.mipmapLevelCount &&
+              ![tex rotation] && !tex.gpuResourceID._impl && !tex.shareable && ![tex newSharedTextureHandle] &&
+              !tex.remoteStorageTexture && ![tex newRemoteTextureViewForDevice:device], "texture metadata or sharing");
+        [tex didModifyData];
+    }
+    puts("  PASS: RenderBox purge transitions, nested views, resource aliases and compositor SPI");
+    return EXIT_SUCCESS;
 }
 
 static int test_renderbox(id<MTLCommandQueue> queue, MTLRenderPassDescriptor *pass, id<MTLBuffer> backing)
@@ -1816,7 +1925,8 @@ main(int argc, char **argv)
             test_heaps([[(id)nvdDeviceClass alloc] initWithAcceleratorPort:IO_OBJECT_NULL]) != EXIT_SUCCESS)
             return EXIT_FAILURE;
         id<MTLDevice> peer = [(id)nvdDeviceClass newOfflineRmapiDevice];
-        if (test_compositor_spi(nvdDeviceClass, device) != EXIT_SUCCESS ||
+        if (test_resource_spi(device) != EXIT_SUCCESS || test_resource_spi(peer) != EXIT_SUCCESS ||
+            test_compositor_spi(nvdDeviceClass, device) != EXIT_SUCCESS ||
             test_wave1(device, peer) != EXIT_SUCCESS || test_wave1(peer, device) != EXIT_SUCCESS)
             return EXIT_FAILURE;
 

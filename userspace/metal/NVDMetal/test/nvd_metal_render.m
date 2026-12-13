@@ -13,6 +13,7 @@
 
 @protocol NVDRenderProbeDevice <MTLDevice>
 + (instancetype)newOfflineRmapiDevice;
+- (id<MTLBuffer>)newBufferWithIOSurface:(IOSurfaceRef)surface;
 - (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)descriptor iosurface:(IOSurfaceRef)surface
                                     plane:(NSUInteger)plane slice:(NSUInteger)slice;
 - (instancetype)initWithBackend:(nvd_backend_t *)backend ownsBackend:(BOOL)owns;
@@ -24,9 +25,14 @@
 
 // Inspect the actual sampler backing. getBytes: on an IOSurface texture
 // would only test the producer's surface.
+@protocol NVDCompositorBuffer <MTLBuffer>
+- (IOSurfaceRef)iosurface;
+@end
+
 @protocol NVDStagedTexture <MTLTexture>
-- (id<MTLBuffer>)linearBuffer;
+- (id<NVDCompositorBuffer>)linearBuffer;
 - (NSUInteger)linearRowPitch;
+- (void)didModifyData;
 @end
 
 @interface NVDProbeDrawable : NSObject <MTLDrawable>
@@ -274,6 +280,18 @@ static int checkIOSurface(id<MTLDevice> device, id<MTLCommandQueue> queue, BOOL 
     REQUIRE(stagedAlias && stagedAlias.linearBuffer.contents != IOSurfaceGetBaseAddress(first.iosurface),
         "FAIL: writable alias must remain staged\n");
     if (!live) {
+        REQUIRE(first.linearBuffer.iosurface == first.iosurface && !stagedAlias.linearBuffer.iosurface &&
+                ![(id<NVDRenderProbeDevice>)device newBufferWithIOSurface:first.iosurface],
+                "FAIL: read-only sample import exposed as general-purpose storage\n");
+        for (id<NVDStagedTexture> tex in @[first, stagedAlias]) {
+            id<MTLTexture> view = [tex newTextureViewWithPixelFormat:tex.pixelFormat];
+            REQUIRE(view.iosurface == tex.iosurface &&
+                    [view setPurgeableState:MTLPurgeableStateVolatile] == MTLPurgeableStateNonVolatile &&
+                    [tex.linearBuffer setPurgeableState:MTLPurgeableStateKeepCurrent] == MTLPurgeableStateVolatile &&
+                    [tex setPurgeableState:MTLPurgeableStateNonVolatile] == MTLPurgeableStateVolatile,
+                    "FAIL: IOSurface view purge state\n");
+            [tex didModifyData];
+        }
         const void *(*lookup)(const nvd_backend_t *, uint64_t, size_t) =
             dlsym(bundle, "nvd_rmapi_backend_gpu_va_to_cpu");
         nvd_backend_t *backend = [(id<NVDRenderProbeDevice>)device backend];

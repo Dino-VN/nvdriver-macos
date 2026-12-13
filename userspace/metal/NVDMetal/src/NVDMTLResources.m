@@ -179,8 +179,84 @@ static void copySurfaceRow(void *dst, const void *src, NSUInteger bytes, OSType 
     }
 }
 
-// Annotation metadata belongs to the Metal object, even for aliased storage.
-@implementation NVDMTLResource
+@implementation NVDMTLResource {
+    MTLPurgeableState _purgeableState;
+}
+
+- (instancetype)init
+{
+    self = [super init];
+    if (self) _purgeableState = MTLPurgeableStateNonVolatile;
+    return self;
+}
+
+// Metal/MTLResource.h and NVDriver NVMTLResources.mm (texture views).
+// The allocation owns purge state. Labels and responsibleProcess stay local.
+- (NVDMTLResource *)storageResource { return self; }
+- (id<MTLHeap>)heap { return nil; }
+
+- (MTLPurgeableState)setPurgeableState:(MTLPurgeableState)state
+{
+    NVDMTLResource *owner = self.storageResource;
+    if (owner != self) return [owner setPurgeableState:state];
+    id<MTLHeap> heap = self.heap;
+    if (heap) return [heap setPurgeableState:state];
+
+    // RenderBox 7.4.25 +0x84845 switches 2/3, then queries 1 on restore.
+    // As with NVDMTLHeap, permitting eviction leaves the backing resident.
+    @synchronized (self) {
+        MTLPurgeableState old = _purgeableState;
+        if (state == MTLPurgeableStateNonVolatile || state == MTLPurgeableStateVolatile ||
+            state == MTLPurgeableStateEmpty)
+            _purgeableState = state;
+        return old;
+    }
+}
+
+// Metal.framework 25G342, MTLResourceSPI and MTLIOAccelResource.resourceSize.
+- (BOOL)isPurgeable
+{
+    MTLPurgeableState state = [self setPurgeableState:MTLPurgeableStateKeepCurrent];
+    return state == MTLPurgeableStateVolatile || state == MTLPurgeableStateEmpty;
+}
+- (BOOL)isWriteComplete { return [self isComplete]; }
+- (NSUInteger)resourceSize { return self.allocatedSize; }
+- (MTLResourceOptions)unfilteredResourceOptions { return self.resourceOptions; }
+
+- (kern_return_t)setOwnerWithIdentity:(task_id_token_t)identity
+{
+    // QuartzCore +0x24d449. The backend cannot reassign VM accounting.
+    (void)identity;
+    return KERN_NOT_SUPPORTED;
+}
+
+// Compare byte spans within the same allocation, including overlapping
+// placement ranges and automatic ranges reused after makeAliasable.
+- (NSRange)storageRange { return NSMakeRange(0, self.allocatedSize); }
+
+- (BOOL)doesAliasResource:(id<MTLResource>)resource
+{
+    if (resource == self) return YES;
+    if (![resource isKindOfClass:NVDMTLResource.class]) return NO;
+    NVDMTLResource *other = (NVDMTLResource *)resource;
+    if (self.storageResource != other.storageResource && (!self.heap || self.heap != other.heap))
+        return NO;
+    return NSIntersectionRange(self.storageRange, other.storageRange).length != 0;
+}
+
+- (BOOL)doesAliasAllResources:(const id<MTLResource> *)resources count:(NSUInteger)count
+{
+    for (NSUInteger i = 0; i < count; i++)
+        if (![self doesAliasResource:resources[i]]) return NO;
+    return YES;
+}
+
+- (BOOL)doesAliasAnyResources:(const id<MTLResource> *)resources count:(NSUInteger)count
+{
+    for (NSUInteger i = 0; i < count; i++)
+        if ([self doesAliasResource:resources[i]]) return YES;
+    return NO;
+}
 
 // SkyLight WSCompositeDestinationCreateWithMetalTexture queries MTLResourceSPI
 // protectionOptions on IOSurface-backed textures (0 = unprotected).
@@ -261,6 +337,9 @@ static void copySurfaceRow(void *dst, const void *src, NSUInteger bytes, OSType 
 }
 
 - (id<MTLHeap>)heap { return _heap; }
+- (NSRange)storageRange { return NSMakeRange(_range ? _range.span.location : 0, self.length); }
+- (MTLBufferSparseTier)sparseBufferTier { return MTLBufferSparseTierNone; }
+- (IOSurfaceRef)iosurface { return _importedSurface; }
 - (NSUInteger)heapOffset { return _heap.type == MTLHeapTypePlacement ? _range.span.location : 0; }
 - (MTLHazardTrackingMode)hazardTrackingMode
 {
@@ -347,6 +426,23 @@ static void copySurfaceRow(void *dst, const void *src, NSUInteger bytes, OSType 
     return [[NVDMTLTexture alloc] initWithBuffer:self descriptor:descriptor offset:offset bytesPerRow:bytesPerRow];
 }
 
+// MTLBufferSPI on 25G342. QuartzCore +0x24d7fb uses a single 2D image.
+// initWithBuffer: validates the pitch, offset and complete backing span.
+- (nullable id<MTLTexture>)newLinearTextureWithDescriptor:(MTLTextureDescriptor *)descriptor
+    offset:(NSUInteger)offset bytesPerRow:(NSUInteger)pitch bytesPerImage:(NSUInteger)image
+{
+    if (image && pitch && descriptor.height > image / pitch) return nil;
+    return [self newTextureWithDescriptor:descriptor offset:offset bytesPerRow:pitch];
+}
+
+// SkyLight +0xc6eb1. As in NVDriver NVMTLResources.mm, use the buffer
+// view path for the pitch-linear layouts supported by this driver.
+- (nullable id<MTLTexture>)newTiledTextureWithDescriptor:(MTLTextureDescriptor *)descriptor
+    offset:(NSUInteger)offset bytesPerRow:(NSUInteger)pitch
+{
+    return [self newTextureWithDescriptor:descriptor offset:offset bytesPerRow:pitch];
+}
+
 @end
 
 #pragma mark - NVDMTLTexture
@@ -367,6 +463,7 @@ static void copySurfaceRow(void *dst, const void *src, NSUInteger bytes, OSType 
     NSUInteger _sampleCount;
     NSUInteger _arrayLength;
     MTLTextureUsage _usage;
+    BOOL _allowGPUOptimizedContents;
     BOOL _drawable;
     MTLStorageMode _storageMode;
     MTLCPUCacheMode _cpuCacheMode;
@@ -392,10 +489,23 @@ static void copySurfaceRow(void *dst, const void *src, NSUInteger bytes, OSType 
     return self;
 }
 
+- (NVDMTLResource *)storageResource
+{
+    if (_parent) return _parent.storageResource;
+    return _linearBuffer ?: self;
+}
+
+- (NSRange)storageRange
+{
+    if (_parent) return _parent.storageRange;
+    if (!_linearBuffer) return [super storageRange];
+    return NSMakeRange(_linearBuffer.storageRange.location + _bufferOffset, _bufferBytesPerRow * _height);
+}
+
 - (id<MTLHeap>)heap { return _linearBuffer.heap; }
 - (NSUInteger)heapOffset { return _linearBuffer.heapOffset; }
 - (BOOL)isAliasable { return [_linearBuffer isAliasable]; }
-- (void)makeAliasable { if (_deviceAllocated) [_linearBuffer makeAliasable]; }
+- (void)makeAliasable { if (_deviceAllocated && !_parent) [_linearBuffer makeAliasable]; }
 - (MTLHazardTrackingMode)hazardTrackingMode { return _linearBuffer.hazardTrackingMode; }
 - (MTLResourceOptions)resourceOptions
 {
@@ -422,6 +532,7 @@ static void copySurfaceRow(void *dst, const void *src, NSUInteger bytes, OSType 
     _bufferOffset = offset;
     _bufferBytesPerRow = pitch;
     _swizzle = d.swizzle;
+    _allowGPUOptimizedContents = d.allowGPUOptimizedContents;
     _textureType = d.textureType; _pixelFormat = d.pixelFormat;
     _width = d.width; _height = d.height; _depth = 1;
     _mipmapLevelCount = 1; _sampleCount = 1; _arrayLength = 1;
@@ -630,6 +741,7 @@ reject:
 
     _nvdDevice = device;
     _swizzle = descriptor.swizzle;
+    _allowGPUOptimizedContents = descriptor.allowGPUOptimizedContents;
     _textureType = descriptor.textureType;
     _pixelFormat = descriptor.pixelFormat;
     _width = descriptor.width;
@@ -690,6 +802,34 @@ reject:
 - (NSUInteger)sampleCount { return _sampleCount; }
 - (NSUInteger)arrayLength { return _arrayLength; }
 - (BOOL)isDrawable { return _drawable; }
+
+// Metal/MTLTexture.h and MTLTextureSPI on 25G342. No sparse tail,
+// hardware compression, argument-buffer handles or peer sharing.
+- (BOOL)allowGPUOptimizedContents { return _allowGPUOptimizedContents; }
+- (BOOL)isCompressed { return NO; }
+- (BOOL)isSparse { return NO; }
+- (MTLTextureSparseTier)sparseTextureTier { return MTLTextureSparseTierNone; }
+- (NSUInteger)sparseSurfaceDefaultValue { return 0; }
+- (NSUInteger)firstMipmapInTail { return _mipmapLevelCount; }
+- (NSUInteger)tailSizeInBytes { return 0; }
+- (NSUInteger)rotation { return 0; }
+- (MTLResourceID)gpuResourceID { return (MTLResourceID){0}; }
+- (BOOL)isShareable { return NO; }
+- (nullable MTLSharedTextureHandle *)newSharedTextureHandle { return nil; }
+- (nullable id<MTLTexture>)remoteStorageTexture { return nil; }
+- (nullable id<MTLTexture>)newRemoteTextureViewForDevice:(id<MTLDevice>)device
+{
+    (void)device;
+    return nil;
+}
+
+// QuartzCore +0x747e3 and SkyLight +0xc59a5. IOSurface sources are
+// refreshed under the surface lock at submission (NVDMTLCommandQueue.m).
+- (void)didModifyData
+{
+    if (_linearBuffer && !_surface)
+        [_linearBuffer didModifyRange:NSMakeRange(_bufferOffset, _bufferBytesPerRow * _height)];
+}
 
 - (MTLTextureUsage)usage { return _usage; }
 - (MTLStorageMode)storageMode { return _storageMode; }
@@ -827,6 +967,7 @@ static MTLPixelFormat viewFormatGroup(MTLPixelFormat format)
     view->_textureType = type;
     view->_pixelFormat = format;
     view->_swizzle = swizzle;
+    view->_allowGPUOptimizedContents = _allowGPUOptimizedContents;
     view->_width = size.width;
     view->_height = size.height;
     view->_depth = size.depth;

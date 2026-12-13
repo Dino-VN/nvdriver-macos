@@ -6,9 +6,11 @@
 #import "NVDMTLPrivate.h"
 #import <IOSurface/IOSurface.h>
 #import <os/log.h>
+#include "nvd_pushbuf.h"
 #include "nvd_rmapi_backend.h"
 
 #include <math.h>
+#include <stdatomic.h>
 #include <string.h>
 
 // Metal 487.4.4 MTLTextureDescriptorInternal SPI, measured with the ObjC
@@ -18,33 +20,68 @@
 @end
 
 static BOOL
-nvdSamplerAddressMode(MTLSamplerAddressMode mode, nvd_sampler_address_mode_t *out)
+nvdSamplerAddressMode(MTLSamplerAddressMode mode,
+                      nvd_sampler_address_mode_t *legacyOut,
+                      nvd_sampler_address_ex_t *exOut)
 {
     switch (mode) {
-    case MTLSamplerAddressModeClampToEdge: *out = NVD_SAMPLER_CLAMP_TO_EDGE; return YES;
-    case MTLSamplerAddressModeRepeat: *out = NVD_SAMPLER_REPEAT; return YES;
-    case MTLSamplerAddressModeMirrorRepeat: *out = NVD_SAMPLER_MIRROR_REPEAT; return YES;
-    case MTLSamplerAddressModeMirrorClampToEdge: *out = NVD_SAMPLER_MIRROR_CLAMP_TO_EDGE; return YES;
+    case MTLSamplerAddressModeClampToEdge:
+        *legacyOut = NVD_SAMPLER_CLAMP_TO_EDGE;
+        *exOut = NVD_SAMPLER_EX_CLAMP_TO_EDGE;
+        return YES;
+    case MTLSamplerAddressModeMirrorClampToEdge:
+        *legacyOut = NVD_SAMPLER_MIRROR_CLAMP_TO_EDGE;
+        *exOut = NVD_SAMPLER_EX_MIRROR_CLAMP_TO_EDGE;
+        return YES;
+    case MTLSamplerAddressModeRepeat:
+        *legacyOut = NVD_SAMPLER_REPEAT;
+        *exOut = NVD_SAMPLER_EX_REPEAT;
+        return YES;
+    case MTLSamplerAddressModeMirrorRepeat:
+        *legacyOut = NVD_SAMPLER_MIRROR_REPEAT;
+        *exOut = NVD_SAMPLER_EX_MIRROR_REPEAT;
+        return YES;
+    case MTLSamplerAddressModeClampToZero:
+        *legacyOut = NVD_SAMPLER_CLAMP_TO_EDGE;
+        *exOut = NVD_SAMPLER_EX_CLAMP_TO_ZERO;
+        return YES;
+    case MTLSamplerAddressModeClampToBorderColor:
+        *legacyOut = NVD_SAMPLER_CLAMP_TO_EDGE;
+        *exOut = NVD_SAMPLER_EX_CLAMP_TO_BORDER;
+        return YES;
     default: return NO;
     }
 }
 
+static _Atomic uint64_t g_nextSamplerResourceID = 0x100000ULL;
+
 @implementation NVDMTLSamplerState {
     NVDMTLDevice *_device;
     NSString *_label;
+    nvd_sampler_desc_ex_t _extendedSampler;
+    uint64_t _resourceID;
 }
 
 - (nullable instancetype)initWithDevice:(NVDMTLDevice *)device descriptor:(MTLSamplerDescriptor *)d
 {
-    if (!device || !d || d.supportArgumentBuffers ||
-        d.compareFunction != MTLCompareFunctionNever || d.maxAnisotropy < 1 || d.maxAnisotropy > 16 ||
-        d.lodMinClamp != 0 || isnan(d.lodMaxClamp) || d.lodMaxClamp < 0 ||
+    if (!device || !d || d.maxAnisotropy < 1 || d.maxAnisotropy > 16 ||
+        isnan(d.lodMinClamp) || d.lodMinClamp < 0 ||
+        isnan(d.lodMaxClamp) || d.lodMaxClamp < 0 ||
         d.minFilter > MTLSamplerMinMagFilterLinear || d.magFilter > MTLSamplerMinMagFilterLinear ||
-        d.mipFilter > MTLSamplerMipFilterLinear)
+        d.mipFilter > MTLSamplerMipFilterLinear ||
+        d.compareFunction > MTLCompareFunctionAlways ||
+        d.borderColor > MTLSamplerBorderColorOpaqueWhite)
         return nil;
+
+    float lodBias = 0.0f;
+    nvd_sampler_reduction_mode_t reductionMode = NVD_REDUCTION_WEIGHTED_AVG;
     if (@available(macOS 26.0, *)) {
-        if (d.lodBias != 0)
+        if (isnan(d.lodBias) || !isfinite(d.lodBias))
             return nil;
+        lodBias = d.lodBias;
+        if (d.reductionMode > MTLSamplerReductionModeMaximum)
+            return nil;
+        reductionMode = (nvd_sampler_reduction_mode_t)d.reductionMode;
     }
 
     nvd_sampler_desc_t sampler = {
@@ -53,9 +90,23 @@ nvdSamplerAddressMode(MTLSamplerAddressMode mode, nvd_sampler_address_mode_t *ou
         .normalized_coordinates = d.normalizedCoordinates,
         .max_anisotropy = (uint32_t)d.maxAnisotropy,
     };
-    if (!nvdSamplerAddressMode(d.sAddressMode, &sampler.address[0]) ||
-        !nvdSamplerAddressMode(d.tAddressMode, &sampler.address[1]) ||
-        !nvdSamplerAddressMode(d.rAddressMode, &sampler.address[2]))
+    nvd_sampler_desc_ex_t ex = {
+        .min_linear = sampler.min_linear,
+        .mag_linear = sampler.mag_linear,
+        .mip_filter = (nvd_sampler_mip_filter_t)d.mipFilter,
+        .normalized_coordinates = d.normalizedCoordinates,
+        .max_anisotropy = (uint32_t)d.maxAnisotropy,
+        .lod_min_clamp = d.lodMinClamp,
+        .lod_max_clamp = d.lodMaxClamp,
+        .lod_bias = lodBias,
+        .compare_enable = d.compareFunction != MTLCompareFunctionNever,
+        .compare_func = (nvd_compare_func_t)d.compareFunction,
+        .border_color = (nvd_sampler_border_color_t)d.borderColor,
+        .reduction_mode = reductionMode,
+    };
+    if (!nvdSamplerAddressMode(d.sAddressMode, &sampler.address[0], &ex.address[0]) ||
+        !nvdSamplerAddressMode(d.tAddressMode, &sampler.address[1], &ex.address[1]) ||
+        !nvdSamplerAddressMode(d.rAddressMode, &sampler.address[2], &ex.address[2]))
         return nil;
 
     self = [super init];
@@ -63,14 +114,18 @@ nvdSamplerAddressMode(MTLSamplerAddressMode mode, nvd_sampler_address_mode_t *ou
         _device = device;
         _label = [d.label copy];
         _sampler = sampler;
+        _extendedSampler = ex;
+        _resourceID = d.supportArgumentBuffers
+            ? atomic_fetch_add_explicit(&g_nextSamplerResourceID, 1, memory_order_relaxed) : 0;
     }
     return self;
 }
 
+- (nvd_sampler_desc_ex_t)extendedSampler { return _extendedSampler; }
+- (BOOL)encodeTuringTSC:(uint32_t *)words { return words && nvd_encode_sampler_ex(&_extendedSampler, words); }
 - (NSString *)label { return _label; }
 - (id<MTLDevice>)device { return _device; }
-// Metal documents this as an argument-buffer handle. This sampler only supports direct binding.
-- (MTLResourceID)gpuResourceID { return (MTLResourceID){0}; }
+- (MTLResourceID)gpuResourceID { return (MTLResourceID){_resourceID}; }
 @end
 
 static nvd_storage_mode_t
@@ -113,6 +168,7 @@ nvdBytesPerPixel(MTLPixelFormat fmt)
     case MTLPixelFormatRG8Unorm:
         return 2;
     case MTLPixelFormatDepth32Float_Stencil8:
+    case MTLPixelFormatX32_Stencil8:
     case MTLPixelFormatRGBA16Sint:
     case MTLPixelFormatRGBA16Snorm:
     case MTLPixelFormatRG32Uint:
@@ -132,6 +188,7 @@ nvdBytesPerPixel(MTLPixelFormat fmt)
     case MTLPixelFormatR32Float: case MTLPixelFormatR32Sint: case MTLPixelFormatR32Uint:
     case MTLPixelFormatRG16Float: case MTLPixelFormatRG16Unorm: case MTLPixelFormatRG16Snorm:
     case MTLPixelFormatRG16Uint: case MTLPixelFormatRG16Sint: case MTLPixelFormatDepth32Float:
+    case MTLPixelFormatDepth24Unorm_Stencil8: case MTLPixelFormatX24_Stencil8:
     case MTLPixelFormatRGB10A2Unorm: case MTLPixelFormatRGB10A2Uint:
     case MTLPixelFormatBGR10A2Unorm: case MTLPixelFormatRG11B10Float: case MTLPixelFormatRGB9E5Float:
         return 4;
@@ -517,7 +574,7 @@ static void copySurfaceRow(void *dst, const void *src, NSUInteger bytes, OSType 
                               descriptor:(MTLTextureDescriptor *)d
                                   offset:(NSUInteger)offset bytesPerRow:(NSUInteger)pitch
 {
-    uint32_t bpe = d ? nvd_linear_texel_bytes(d.pixelFormat) : 0;
+    uint32_t bpe = d ? nvd_color_texel_bytes(d.pixelFormat) : 0;
     if (!buffer || !d || !bpe || (!buffer.contents && !(buffer.heap && buffer.storageMode == MTLStorageModePrivate &&
                                                buffer.gpuAddress)) || d.textureType != MTLTextureType2D ||
         !d.width || !d.height || d.width > 16384 || d.height > 16384 ||
@@ -887,6 +944,7 @@ static unsigned textureFamily(MTLTextureType type)
         case MTLTextureType1D: case MTLTextureType1DArray: return 1;
         case MTLTextureType2D: case MTLTextureType2DArray:
         case MTLTextureTypeCube: case MTLTextureTypeCubeArray: return 2;
+        case MTLTextureType2DMultisample: case MTLTextureType2DMultisampleArray: return 4;
         case MTLTextureType3D: return 3;
         default: return 0;
     }
@@ -906,9 +964,13 @@ static MTLPixelFormat viewFormatGroup(MTLPixelFormat format)
         case MTLPixelFormatRG16Float: return MTLPixelFormatRG16Unorm;
         case MTLPixelFormatRGBA16Snorm: case MTLPixelFormatRGBA16Sint: case MTLPixelFormatRGBA16Uint:
         case MTLPixelFormatRGBA16Float: return MTLPixelFormatRGBA16Unorm;
+        case MTLPixelFormatRGB10A2Uint: case MTLPixelFormatBGR10A2Unorm:
+        case MTLPixelFormatRG11B10Float: case MTLPixelFormatRGB9E5Float: return MTLPixelFormatRGB10A2Unorm;
         case MTLPixelFormatR32Sint: case MTLPixelFormatR32Uint: return MTLPixelFormatR32Float;
         case MTLPixelFormatRG32Sint: case MTLPixelFormatRG32Uint: return MTLPixelFormatRG32Float;
         case MTLPixelFormatRGBA32Sint: case MTLPixelFormatRGBA32Uint: return MTLPixelFormatRGBA32Float;
+        case MTLPixelFormatX24_Stencil8: return MTLPixelFormatDepth24Unorm_Stencil8;
+        case MTLPixelFormatX32_Stencil8: return MTLPixelFormatDepth32Float_Stencil8;
         default: return format;
     }
 }

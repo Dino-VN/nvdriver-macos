@@ -222,8 +222,303 @@ typedef struct nvd_vertex_fetch {
     nvd_fetch_range_t streams[NVD_MAX_BUFFER_BINDINGS], indices;
     uint64_t zero_page;
 } nvd_vertex_fetch_t;
+/* --------------------------------------------------------------------------
+ * Metal 3 direct graphics state descriptors & C597 Turing emitters:
+ * MRT (up to 8 color targets), ZT depth/stencil targets & two-sided state,
+ * per-target blend/write masks, 5 primitive topologies, full Turing TSC
+ * sampler encoding, visibility queries (ZPASS_PIXEL_CNT64), and indirect draw.
+ * -------------------------------------------------------------------------- */
+
+#define NVD_MAX_COLOR_TARGETS 8U
+
+/* Primitive topologies matching Metal MTLPrimitiveType (MTLRenderCommandEncoder.h). */
+typedef enum nvd_primitive_type {
+    NVD_PRIM_POINT          = 0, /* NVC597_SET_PRIMITIVE_TOPOLOGY_V_POINTLIST */
+    NVD_PRIM_LINE           = 1, /* NVC597_SET_PRIMITIVE_TOPOLOGY_V_LINELIST */
+    NVD_PRIM_LINE_STRIP     = 2, /* NVC597_SET_PRIMITIVE_TOPOLOGY_V_LINESTRIP */
+    NVD_PRIM_TRIANGLE       = 3, /* NVC597_SET_PRIMITIVE_TOPOLOGY_V_TRIANGLELIST */
+    NVD_PRIM_TRIANGLE_STRIP = 4, /* NVC597_SET_PRIMITIVE_TOPOLOGY_V_TRIANGLESTRIP */
+} nvd_primitive_type_t;
+
+/* Blend operations matching Metal MTLBlendOperation (MTLRenderPipeline.h). */
+typedef enum nvd_blend_op {
+    NVD_BLEND_OP_ADD              = 0,
+    NVD_BLEND_OP_SUBTRACT         = 1,
+    NVD_BLEND_OP_REVERSE_SUBTRACT = 2,
+    NVD_BLEND_OP_MIN              = 3,
+    NVD_BLEND_OP_MAX              = 4,
+} nvd_blend_op_t;
+
+/* Blend factors matching Metal MTLBlendFactor (MTLRenderPipeline.h). */
+typedef enum nvd_blend_factor {
+    NVD_BLEND_FACTOR_ZERO                     = 0,
+    NVD_BLEND_FACTOR_ONE                      = 1,
+    NVD_BLEND_FACTOR_SRC_COLOR                = 2,
+    NVD_BLEND_FACTOR_ONE_MINUS_SRC_COLOR      = 3,
+    NVD_BLEND_FACTOR_SRC_ALPHA                = 4,
+    NVD_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA      = 5,
+    NVD_BLEND_FACTOR_DST_COLOR                = 6,
+    NVD_BLEND_FACTOR_ONE_MINUS_DST_COLOR      = 7,
+    NVD_BLEND_FACTOR_DST_ALPHA                = 8,
+    NVD_BLEND_FACTOR_ONE_MINUS_DST_ALPHA      = 9,
+    NVD_BLEND_FACTOR_SRC_ALPHA_SATURATED      = 10,
+    NVD_BLEND_FACTOR_BLEND_COLOR              = 11,
+    NVD_BLEND_FACTOR_ONE_MINUS_BLEND_COLOR    = 12,
+    NVD_BLEND_FACTOR_BLEND_ALPHA              = 13,
+    NVD_BLEND_FACTOR_ONE_MINUS_BLEND_ALPHA    = 14,
+    NVD_BLEND_FACTOR_SRC1_COLOR               = 15,
+    NVD_BLEND_FACTOR_ONE_MINUS_SRC1_COLOR     = 16,
+    NVD_BLEND_FACTOR_SRC1_ALPHA               = 17,
+    NVD_BLEND_FACTOR_ONE_MINUS_SRC1_ALPHA     = 18,
+} nvd_blend_factor_t;
+
+/* Per-channel color write mask bits (converted to C597 SET_CT_WRITE R/G/B/A). */
+#define NVD_COLOR_WRITE_R (1U << 0)
+#define NVD_COLOR_WRITE_G (1U << 1)
+#define NVD_COLOR_WRITE_B (1U << 2)
+#define NVD_COLOR_WRITE_A (1U << 3)
+#define NVD_COLOR_WRITE_ALL 0xFU
+
+typedef struct nvd_blend_target_state {
+    bool enabled;
+    nvd_blend_op_t rgb_op;
+    nvd_blend_op_t alpha_op;
+    nvd_blend_factor_t src_rgb;
+    nvd_blend_factor_t dst_rgb;
+    nvd_blend_factor_t src_alpha;
+    nvd_blend_factor_t dst_alpha;
+    uint8_t write_mask; /* NVD_COLOR_WRITE_* bitmask */
+} nvd_blend_target_state_t;
+
+/* Compare functions matching Metal MTLCompareFunction (MTLDepthStencil.h). */
+typedef enum nvd_compare_func {
+    NVD_CMP_NEVER         = 0,
+    NVD_CMP_LESS          = 1,
+    NVD_CMP_EQUAL         = 2,
+    NVD_CMP_LESS_EQUAL    = 3,
+    NVD_CMP_GREATER       = 4,
+    NVD_CMP_NOT_EQUAL     = 5,
+    NVD_CMP_GREATER_EQUAL = 6,
+    NVD_CMP_ALWAYS        = 7,
+} nvd_compare_func_t;
+
+/* Stencil operations matching Metal MTLStencilOperation (MTLDepthStencil.h). */
+typedef enum nvd_stencil_op {
+    NVD_STENCIL_KEEP            = 0,
+    NVD_STENCIL_ZERO            = 1,
+    NVD_STENCIL_REPLACE         = 2,
+    NVD_STENCIL_INCREMENT_CLAMP = 3,
+    NVD_STENCIL_DECREMENT_CLAMP = 4,
+    NVD_STENCIL_INVERT          = 5,
+    NVD_STENCIL_INCREMENT_WRAP  = 6,
+    NVD_STENCIL_DECREMENT_WRAP  = 7,
+} nvd_stencil_op_t;
+
+typedef struct nvd_stencil_face_state {
+    nvd_compare_func_t compare;
+    nvd_stencil_op_t fail_op;
+    nvd_stencil_op_t depth_fail_op;
+    nvd_stencil_op_t pass_op;
+    uint8_t read_mask;
+    uint8_t write_mask;
+} nvd_stencil_face_state_t;
+
+typedef struct nvd_depth_stencil_state {
+    bool depth_test_enable;
+    bool depth_write_enable;
+    nvd_compare_func_t depth_compare;
+    bool stencil_test_enable;
+    nvd_stencil_face_state_t front;
+    nvd_stencil_face_state_t back;
+} nvd_depth_stencil_state_t;
+
+/* One color render target slot (linear or block-linear). */
+typedef struct nvd_color_target_desc {
+    bool enabled;
+    bool is_block_linear;
+    uint64_t gpu_va;
+    uint32_t width;
+    uint32_t height;
+    uint32_t pitch;          /* Pitch in bytes (linear) or row stride in elements (block-linear) */
+    uint32_t pixel_format;   /* Metal MTLPixelFormat */
+    uint8_t tile_y_log2;     /* Block-linear GOB height log2 (nil_tiling.y_log2) */
+    uint8_t tile_z_log2;     /* Block-linear GOB depth log2 (nil_tiling.z_log2) */
+    uint32_t layer_count;    /* 0 or 1 for 2D; > 1 for array/3D */
+    uint32_t base_layer;
+    uint64_t array_stride_B;
+    bool is_3d;
+    bool clear_enable;
+    float clear_color[4];
+} nvd_color_target_desc_t;
+
+/* Depth/stencil (ZT) attachment descriptor (Turing C597 SET_ZT_*). */
+typedef struct nvd_zt_target_desc {
+    bool enabled;
+    bool has_depth;
+    bool has_stencil;
+    uint64_t gpu_va;
+    uint32_t width;
+    uint32_t height;
+    uint32_t row_stride_el;  /* Row stride in texels (0 defaults to width) */
+    uint32_t pixel_format;   /* Metal MTLPixelFormat (Depth32Float, Depth24Unorm_Stencil8, etc.) */
+    uint8_t tile_y_log2;     /* Block-linear GOB height log2 (nil_tiling.y_log2) */
+    uint32_t layer_count;    /* 0 or 1 for 2D */
+    uint32_t base_layer;
+    uint64_t array_stride_B;
+    bool clear_depth;
+    bool clear_stencil;
+    float clear_z;
+    uint8_t clear_s;
+} nvd_zt_target_desc_t;
+
+typedef enum nvd_visibility_mode {
+    NVD_VISIBILITY_DISABLED = 0,
+    NVD_VISIBILITY_BOOLEAN  = 1,
+    NVD_VISIBILITY_COUNTING = 2,
+} nvd_visibility_mode_t;
+
+typedef struct nvd_visibility_query {
+    nvd_visibility_mode_t mode;
+    uint64_t report_gpu_va; /* 16-byte aligned (or 8-byte for 64-bit counter slot) */
+} nvd_visibility_query_t;
+
+/* Extended sampler descriptor covering full Metal MTLSamplerDescriptor -> Turing TSC. */
+typedef enum nvd_sampler_address_ex {
+    NVD_SAMPLER_EX_CLAMP_TO_EDGE        = 0,
+    NVD_SAMPLER_EX_MIRROR_CLAMP_TO_EDGE = 1,
+    NVD_SAMPLER_EX_REPEAT               = 2,
+    NVD_SAMPLER_EX_MIRROR_REPEAT        = 3,
+    NVD_SAMPLER_EX_CLAMP_TO_ZERO        = 4,
+    NVD_SAMPLER_EX_CLAMP_TO_BORDER      = 5,
+} nvd_sampler_address_ex_t;
+
+typedef enum nvd_sampler_mip_filter {
+    NVD_MIP_FILTER_NONE    = 0, /* MTLSamplerMipFilterNotMipmapped */
+    NVD_MIP_FILTER_NEAREST = 1, /* MTLSamplerMipFilterNearest */
+    NVD_MIP_FILTER_LINEAR  = 2, /* MTLSamplerMipFilterLinear */
+} nvd_sampler_mip_filter_t;
+
+typedef enum nvd_sampler_border_color {
+    NVD_BORDER_TRANSPARENT_BLACK = 0, /* {0, 0, 0, 0} */
+    NVD_BORDER_OPAQUE_BLACK      = 1, /* {0, 0, 0, 1} */
+    NVD_BORDER_OPAQUE_WHITE      = 2, /* {1, 1, 1, 1} */
+} nvd_sampler_border_color_t;
+
+typedef enum nvd_sampler_reduction_mode {
+    NVD_REDUCTION_WEIGHTED_AVG = 0,
+    NVD_REDUCTION_MINIMUM      = 1,
+    NVD_REDUCTION_MAXIMUM      = 2,
+} nvd_sampler_reduction_mode_t;
+
+typedef struct nvd_sampler_desc_ex {
+    nvd_sampler_address_ex_t address[3];
+    bool min_linear;
+    bool mag_linear;
+    nvd_sampler_mip_filter_t mip_filter;
+    bool normalized_coordinates;
+    uint32_t max_anisotropy;
+    float lod_min_clamp;
+    float lod_max_clamp;
+    float lod_bias;
+    bool compare_enable;
+    nvd_compare_func_t compare_func;
+    nvd_sampler_border_color_t border_color;
+    nvd_sampler_reduction_mode_t reduction_mode;
+} nvd_sampler_desc_ex_t;
+
+/* Indirect draw argument layouts matching Metal SDK headers. */
+typedef struct nvd_draw_indirect_args {
+    uint32_t vertex_count;
+    uint32_t instance_count;
+    uint32_t vertex_start;
+    uint32_t base_instance;
+} nvd_draw_indirect_args_t;
+
+typedef struct nvd_draw_indexed_indirect_args {
+    uint32_t index_count;
+    uint32_t instance_count;
+    uint32_t index_start;
+    int32_t  base_vertex;
+    uint32_t base_instance;
+} nvd_draw_indexed_indirect_args_t;
+
+/* Complete Turing C597 3D draw descriptor (MRT + ZT + DS + blend + raster + visibility). */
+typedef struct nvd_draw_mrt_desc {
+    nvd_color_target_desc_t color_targets[NVD_MAX_COLOR_TARGETS];
+    uint32_t color_target_count;
+    nvd_zt_target_desc_t zt_target;
+    uint32_t surface_width;
+    uint32_t surface_height;
+    uint64_t vertex_header;
+    uint64_t fragment_header;
+    uint32_t vertex_gprs;
+    uint32_t fragment_gprs;
+    uint64_t vertex_cb0;
+    uint64_t fragment_cb0;
+    nvd_primitive_type_t primitive_type;
+    const nvd_draw_params_t *draw;
+    const nvd_vertex_fetch_t *fetch;
+    nvd_blend_target_state_t blend[NVD_MAX_COLOR_TARGETS];
+    const nvd_depth_stencil_state_t *depth_stencil; /* NULL = depth/stencil disabled */
+    const nvd_render_state_t *state;
+    const nvd_sample_pools_t *pools;
+    nvd_visibility_query_t visibility;
+    uint64_t checkpoint_va;
+} nvd_draw_mrt_desc_t;
+
 bool nvd_pushbuf_emit_3d_barrier(nvd_pushbuf_t *pb);
 bool nvd_encode_sampler(const struct nvd_sampler_desc *sampler, uint32_t words[8]);
+bool nvd_encode_sampler_ex(const nvd_sampler_desc_ex_t *sampler, uint32_t words[8]);
+
+/* Bind up to 8 MRT color targets + optional ZT attachment, and execute all
+ * requested color/depth/stencil clears via C597 CLEAR_SURFACE. */
+bool nvd_pushbuf_emit_3d_mrt_clear(nvd_pushbuf_t *pb,
+                                   const nvd_color_target_desc_t *color_targets,
+                                   uint32_t color_target_count,
+                                   const nvd_zt_target_desc_t *zt_target,
+                                   uint32_t surface_width,
+                                   uint32_t surface_height);
+
+/* Emit C597 depth & two-sided stencil test/write/func/op/mask/ref state. */
+bool nvd_pushbuf_emit_3d_depth_stencil_state(nvd_pushbuf_t *pb,
+                                             const nvd_depth_stencil_state_t *ds,
+                                             bool has_depth,
+                                             bool has_stencil,
+                                             uint8_t stencil_ref_front,
+                                             uint8_t stencil_ref_back);
+
+/* Emit C597 per-target blend enable, equations/factors, write masks & CT_SELECT. */
+bool nvd_pushbuf_emit_3d_blend_state(nvd_pushbuf_t *pb,
+                                     const nvd_blend_target_state_t *targets,
+                                     uint32_t target_count,
+                                     const float blend_color[4]);
+
+/* Emit C597 ZPASS_PIXEL_CNT64 occlusion/visibility query begin & end reports. */
+bool nvd_pushbuf_emit_3d_visibility_begin(nvd_pushbuf_t *pb);
+bool nvd_pushbuf_emit_3d_visibility_end(nvd_pushbuf_t *pb, uint64_t report_gpu_va);
+
+/* Emit full Turing C597 draw supporting MRT (0..8), ZT, depth/stencil state,
+ * per-target blending/write masks, all 5 topologies, and visibility queries. */
+bool nvd_pushbuf_emit_3d_draw_mrt(nvd_pushbuf_t *pb, const nvd_draw_mrt_desc_t *desc);
+
+/* Emit Turing C597 indirect draw (non-indexed / indexed). When cpu_args is
+ * provided (offline/staged CPU-readable buffer), emits direct C597 launch
+ * methods; otherwise emits a Turing MME indirect draw call (CALL_MME_MACRO). */
+bool nvd_pushbuf_emit_3d_draw_indirect(nvd_pushbuf_t *pb,
+                                       nvd_primitive_type_t prim,
+                                       uint64_t indirect_gpu_va,
+                                       const nvd_draw_indirect_args_t *cpu_args,
+                                       uint32_t mme_macro_idx);
+bool nvd_pushbuf_emit_3d_draw_indexed_indirect(nvd_pushbuf_t *pb,
+                                               nvd_primitive_type_t prim,
+                                               uint64_t index_gpu_va,
+                                               uint64_t index_size_bytes,
+                                               uint32_t index_bytes,
+                                               uint64_t indirect_gpu_va,
+                                               const nvd_draw_indexed_indirect_args_t *cpu_args,
+                                               uint32_t mme_macro_idx);
+
+/* Legacy 1-target draw helper (retained for compatibility with existing callers). */
 bool nvd_pushbuf_emit_3d_draw(nvd_pushbuf_t *pb, uint64_t va, uint32_t width, uint32_t height,
     uint32_t pitch, uint32_t pixel_format, uint64_t vertex_header, uint64_t fragment_header,
     uint32_t vertex_gprs, uint32_t fragment_gprs, uint64_t vertex_cb0, uint64_t fragment_cb0,

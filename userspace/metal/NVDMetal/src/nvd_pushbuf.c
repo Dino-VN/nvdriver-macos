@@ -85,6 +85,28 @@ _Static_assert(NVD_MTHD_C5B5_SET_REMAP_CONST_A == NVC5B5_SET_REMAP_CONST_A, "C5B
 _Static_assert(NVD_MTHD_C5B5_SET_REMAP_CONST_B == NVC5B5_SET_REMAP_CONST_B, "C5B5 REMAP_CONST_B mismatch");
 _Static_assert(NVD_MTHD_C5B5_SET_REMAP_COMPONENTS == NVC5B5_SET_REMAP_COMPONENTS, "C5B5 REMAP_COMPONENTS mismatch");
 
+/* Compile-time layout assertions for contiguous C597 incrementing packets. */
+_Static_assert(NVC597_SET_ZT_B == NVC597_SET_ZT_A + 4 &&
+                   NVC597_SET_ZT_FORMAT == NVC597_SET_ZT_A + 8 &&
+                   NVC597_SET_ZT_BLOCK_SIZE == NVC597_SET_ZT_A + 12 &&
+                   NVC597_SET_ZT_ARRAY_PITCH == NVC597_SET_ZT_A + 16,
+               "C597 ZT contiguous block mismatch");
+_Static_assert(NVC597_SET_ZT_SIZE_B == NVC597_SET_ZT_SIZE_A + 4 &&
+                   NVC597_SET_ZT_SIZE_C == NVC597_SET_ZT_SIZE_A + 8,
+               "C597 ZT_SIZE contiguous block mismatch");
+_Static_assert(NVC597_SET_STENCIL_OP_ZFAIL == NVC597_SET_STENCIL_OP_FAIL + 4 &&
+                   NVC597_SET_STENCIL_OP_ZPASS == NVC597_SET_STENCIL_OP_FAIL + 8 &&
+                   NVC597_SET_STENCIL_FUNC == NVC597_SET_STENCIL_OP_FAIL + 12,
+               "C597 front stencil contiguous block mismatch");
+_Static_assert(NVC597_SET_BACK_STENCIL_OP_ZFAIL == NVC597_SET_BACK_STENCIL_OP_FAIL + 4 &&
+                   NVC597_SET_BACK_STENCIL_OP_ZPASS == NVC597_SET_BACK_STENCIL_OP_FAIL + 8 &&
+                   NVC597_SET_BACK_STENCIL_FUNC == NVC597_SET_BACK_STENCIL_OP_FAIL + 12,
+               "C597 back stencil contiguous block mismatch");
+_Static_assert(NVC597_SET_REPORT_SEMAPHORE_B == NVC597_SET_REPORT_SEMAPHORE_A + 4 &&
+                   NVC597_SET_REPORT_SEMAPHORE_C == NVC597_SET_REPORT_SEMAPHORE_A + 8 &&
+                   NVC597_SET_REPORT_SEMAPHORE_D == NVC597_SET_REPORT_SEMAPHORE_A + 12,
+               "C597 REPORT_SEMAPHORE contiguous block mismatch");
+
 /* Single-line copy chunk cap matching Mesa nvk_cmd_copy.c:392 (128 KiB). */
 #define NVD_COPY_CHUNK_BYTES (1ULL << 17)
 
@@ -240,53 +262,167 @@ nvd_pushbuf_emit_3d_clear(nvd_pushbuf_t *pb, uint64_t va, uint32_t width,
     return color && emit_3d_target(pb, va, width, height, pitch, pixel_format, color);
 }
 
-bool
-nvd_encode_sampler(const nvd_sampler_desc_t *sampler, uint32_t words[8])
+static uint32_t float_bits(float value) { uint32_t bits; memcpy(&bits, &value, 4); return bits; }
+
+/* Fixed-point pack helpers matching Mesa nvk_sampler.c:30-50 (8 fractional bits). */
+static uint32_t
+pack_ufixed_4_8(float v)
 {
-    // Mesa nvk_sampler.c::nvk_sampler_get_header. The single-level TIC
-    // stays normalized. cla097tex.h lets each sampler override it independently.
+    if (isnan(v) || v <= 0.0f) return 0;
+    const float max_v = 4095.0f / 256.0f;
+    if (v >= max_v) return 0xFFFU;
+    return (uint32_t)lroundf(v * 256.0f) & 0xFFFU;
+}
+
+static uint32_t
+pack_sfixed_5_8(float v)
+{
+    if (isnan(v)) return 0;
+    const float min_v = -16.0f;
+    const float max_v = 4095.0f / 256.0f;
+    if (v <= min_v) return (uint32_t)(-4096) & 0x1FFFU;
+    if (v >= max_v) return 0x0FFFU;
+    return (uint32_t)((int32_t)lroundf(v * 256.0f)) & 0x1FFFU;
+}
+
+/* Complete Turing TSC sampler descriptor encoder (Mesa nvk_sampler.c:130-290,
+ * cl9097tex.h, cla097tex.h, clb197tex.h). */
+bool
+nvd_encode_sampler_ex(const nvd_sampler_desc_ex_t *sampler, uint32_t words[8])
+{
     if (!sampler || !words || !sampler->max_anisotropy || sampler->max_anisotropy > 16)
         return false;
-    const uint32_t modes[] = {
-        [NVD_SAMPLER_CLAMP_TO_EDGE] = NV9097_TEXSAMP0_ADDRESS_U_CLAMP_TO_EDGE,
-        [NVD_SAMPLER_REPEAT] = NV9097_TEXSAMP0_ADDRESS_U_WRAP,
-        [NVD_SAMPLER_MIRROR_REPEAT] = NV9097_TEXSAMP0_ADDRESS_U_MIRROR,
-        [NVD_SAMPLER_MIRROR_CLAMP_TO_EDGE] = NV9097_TEXSAMP0_ADDRESS_U_MIRROR_ONCE_CLAMP_TO_EDGE,
+    if (isnan(sampler->lod_min_clamp) || isnan(sampler->lod_max_clamp) || isnan(sampler->lod_bias) ||
+        sampler->lod_min_clamp < 0.0f || sampler->lod_max_clamp < 0.0f)
+        return false;
+
+    static const uint32_t addr_modes[] = {
+        [NVD_SAMPLER_EX_CLAMP_TO_EDGE]        = NV9097_TEXSAMP0_ADDRESS_U_CLAMP_TO_EDGE,
+        [NVD_SAMPLER_EX_MIRROR_CLAMP_TO_EDGE] = NV9097_TEXSAMP0_ADDRESS_U_MIRROR_ONCE_CLAMP_TO_EDGE,
+        [NVD_SAMPLER_EX_REPEAT]               = NV9097_TEXSAMP0_ADDRESS_U_WRAP,
+        [NVD_SAMPLER_EX_MIRROR_REPEAT]        = NV9097_TEXSAMP0_ADDRESS_U_MIRROR,
+        [NVD_SAMPLER_EX_CLAMP_TO_ZERO]        = NV9097_TEXSAMP0_ADDRESS_U_BORDER,
+        [NVD_SAMPLER_EX_CLAMP_TO_BORDER]      = NV9097_TEXSAMP0_ADDRESS_U_BORDER,
     };
+    bool any_clamp_zero = false, any_clamp_border = false;
     for (unsigned axis = 0; axis < 3; axis++) {
-        if ((unsigned)sampler->address[axis] >= sizeof(modes) / sizeof(modes[0]))
+        if ((unsigned)sampler->address[axis] >= sizeof(addr_modes) / sizeof(addr_modes[0]))
             return false;
+        if (sampler->address[axis] == NVD_SAMPLER_EX_CLAMP_TO_ZERO) any_clamp_zero = true;
+        if (sampler->address[axis] == NVD_SAMPLER_EX_CLAMP_TO_BORDER) any_clamp_border = true;
     }
-    // nvk_sampler.c::vk_to_9097_max_anisotropy and vk_to_9097_trilin_opt.
-    // cl9097tex.h enumerates 1,2,4,6,8,10,12,16. Round down between steps.
+
+    static const uint32_t mip_modes[] = {
+        [NVD_MIP_FILTER_NONE]    = NV9097_TEXSAMP1_MIP_FILTER_MIP_NONE,
+        [NVD_MIP_FILTER_NEAREST] = NV9097_TEXSAMP1_MIP_FILTER_MIP_POINT,
+        [NVD_MIP_FILTER_LINEAR]  = NV9097_TEXSAMP1_MIP_FILTER_MIP_LINEAR,
+    };
+    if ((unsigned)sampler->mip_filter >= sizeof(mip_modes) / sizeof(mip_modes[0]))
+        return false;
+
+    static const uint32_t cmp_ops[] = {
+        [NVD_CMP_NEVER]         = NV9097_TEXSAMP0_DEPTH_COMPARE_FUNC_ZC_NEVER,
+        [NVD_CMP_LESS]          = NV9097_TEXSAMP0_DEPTH_COMPARE_FUNC_ZC_LESS,
+        [NVD_CMP_EQUAL]         = NV9097_TEXSAMP0_DEPTH_COMPARE_FUNC_ZC_EQUAL,
+        [NVD_CMP_LESS_EQUAL]    = NV9097_TEXSAMP0_DEPTH_COMPARE_FUNC_ZC_LEQUAL,
+        [NVD_CMP_GREATER]       = NV9097_TEXSAMP0_DEPTH_COMPARE_FUNC_ZC_GREATER,
+        [NVD_CMP_NOT_EQUAL]     = NV9097_TEXSAMP0_DEPTH_COMPARE_FUNC_ZC_NOTEQUAL,
+        [NVD_CMP_GREATER_EQUAL] = NV9097_TEXSAMP0_DEPTH_COMPARE_FUNC_ZC_GEQUAL,
+        [NVD_CMP_ALWAYS]        = NV9097_TEXSAMP0_DEPTH_COMPARE_FUNC_ZC_ALWAYS,
+    };
+    if (sampler->compare_enable && (unsigned)sampler->compare_func >= sizeof(cmp_ops) / sizeof(cmp_ops[0]))
+        return false;
+
+    static const uint32_t red_modes[] = {
+        [NVD_REDUCTION_WEIGHTED_AVG] = NVB197_TEXSAMP1_REDUCTION_FILTER_RED_NONE,
+        [NVD_REDUCTION_MINIMUM]      = NVB197_TEXSAMP1_REDUCTION_FILTER_RED_MINIMUM,
+        [NVD_REDUCTION_MAXIMUM]      = NVB197_TEXSAMP1_REDUCTION_FILTER_RED_MAXIMUM,
+    };
+    if ((unsigned)sampler->reduction_mode >= sizeof(red_modes) / sizeof(red_modes[0]))
+        return false;
+
+    if ((unsigned)sampler->border_color > NVD_BORDER_OPAQUE_WHITE)
+        return false;
+
+    /* nvk_sampler.c::vk_to_9097_max_anisotropy and vk_to_9097_trilin_opt. */
     const uint32_t ratio = sampler->max_anisotropy;
     const uint32_t aniso = ratio == 16 ? NV9097_TEXSAMP0_MAX_ANISOTROPY_ANISO_16_TO_1 :
         ratio >= 12 ? NV9097_TEXSAMP0_MAX_ANISOTROPY_ANISO_12_TO_1 : ratio / 2;
     const uint32_t trilinear = ratio >= 12 ? 0 : ratio >= 4 ? 6 : ratio >= 2 ? 4 : 0;
     const uint32_t min_filter = !sampler->min_linear ? NV9097_TEXSAMP1_MIN_FILTER_MIN_POINT :
         ratio > 1 ? NV9097_TEXSAMP1_MIN_FILTER_MIN_ANISO : NV9097_TEXSAMP1_MIN_FILTER_MIN_LINEAR;
+
     memset(words, 0, 8 * sizeof(*words));
-    words[0] = NVVAL(NV9097, TEXSAMP0, ADDRESS_U, modes[sampler->address[0]]) |
-        NVVAL(NV9097, TEXSAMP0, ADDRESS_V, modes[sampler->address[1]]) |
-        NVVAL(NV9097, TEXSAMP0, ADDRESS_P, modes[sampler->address[2]]) |
+    words[0] = NVVAL(NV9097, TEXSAMP0, ADDRESS_U, addr_modes[sampler->address[0]]) |
+        NVVAL(NV9097, TEXSAMP0, ADDRESS_V, addr_modes[sampler->address[1]]) |
+        NVVAL(NV9097, TEXSAMP0, ADDRESS_P, addr_modes[sampler->address[2]]) |
+        (sampler->compare_enable ? (NVVAL(NV9097, TEXSAMP0, DEPTH_COMPARE, 1) |
+            NVVAL(NV9097, TEXSAMP0, DEPTH_COMPARE_FUNC, cmp_ops[sampler->compare_func])) : 0) |
         NVVAL(NV9097, TEXSAMP0, S_R_G_B_CONVERSION, 1) |
         NVDEF(NV9097, TEXSAMP0, FONT_FILTER_WIDTH, SIZE_2) |
         NVDEF(NV9097, TEXSAMP0, FONT_FILTER_HEIGHT, SIZE_2) |
         NVVAL(NV9097, TEXSAMP0, MAX_ANISOTROPY, aniso);
+
     words[1] = NVVAL(NV9097, TEXSAMP1, MIN_FILTER, min_filter) |
         NVVAL(NV9097, TEXSAMP1, MAG_FILTER, sampler->mag_linear ?
-                  NV9097_TEXSAMP1_MAG_FILTER_MAG_LINEAR : NV9097_TEXSAMP1_MAG_FILTER_MAG_POINT) |
-        NVDEF(NV9097, TEXSAMP1, MIP_FILTER, MIP_NONE) |
+            NV9097_TEXSAMP1_MAG_FILTER_MAG_LINEAR : NV9097_TEXSAMP1_MAG_FILTER_MAG_POINT) |
+        NVVAL(NV9097, TEXSAMP1, MIP_FILTER, mip_modes[sampler->mip_filter]) |
         NVDEF(NVA097, TEXSAMP1, CUBEMAP_INTERFACE_FILTERING, AUTO_SPAN_SEAM) |
+        NVVAL(NVB197, TEXSAMP1, REDUCTION_FILTER, red_modes[sampler->reduction_mode]) |
+        NVVAL(NV9097, TEXSAMP1, MIP_LOD_BIAS, pack_sfixed_5_8(sampler->lod_bias)) |
         (sampler->normalized_coordinates ?
             NVDEF(NVA097, TEXSAMP1, FLOAT_COORD_NORMALIZATION, USE_HEADER_SETTING) :
             NVDEF(NVA097, TEXSAMP1, FLOAT_COORD_NORMALIZATION, FORCE_UNNORMALIZED_COORDS)) |
-        NVVAL(NV9097, TEXSAMP1, TRILIN_OPT, trilinear) |
-        NVDEF(NVB197, TEXSAMP1, REDUCTION_FILTER, RED_NONE);
+        NVVAL(NV9097, TEXSAMP1, TRILIN_OPT, trilinear);
+
+    /* Border color (Mesa nvk_sampler.c:250-290). ClampToZero forces {0,0,0,0}
+     * unless ClampToBorderColor explicitly overrides with OpaqueBlack/White. */
+    float bc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    uint8_t bc_srgb[3] = {0, 0, 0};
+    nvd_sampler_border_color_t border = (any_clamp_zero && !any_clamp_border)
+        ? NVD_BORDER_TRANSPARENT_BLACK : sampler->border_color;
+    if (border == NVD_BORDER_OPAQUE_BLACK) {
+        bc[3] = 1.0f;
+    } else if (border == NVD_BORDER_OPAQUE_WHITE) {
+        bc[0] = bc[1] = bc[2] = bc[3] = 1.0f;
+        bc_srgb[0] = bc_srgb[1] = bc_srgb[2] = 0xFFU;
+    }
+
+    words[2] = NVVAL(NV9097, TEXSAMP2, MIN_LOD_CLAMP, pack_ufixed_4_8(sampler->lod_min_clamp)) |
+        NVVAL(NV9097, TEXSAMP2, MAX_LOD_CLAMP, pack_ufixed_4_8(sampler->lod_max_clamp)) |
+        NVVAL(NV9097, TEXSAMP2, S_R_G_B_BORDER_COLOR_R, bc_srgb[0]);
+    words[3] = NVVAL(NV9097, TEXSAMP3, S_R_G_B_BORDER_COLOR_G, bc_srgb[1]) |
+        NVVAL(NV9097, TEXSAMP3, S_R_G_B_BORDER_COLOR_B, bc_srgb[2]);
+    words[4] = float_bits(bc[0]);
+    words[5] = float_bits(bc[1]);
+    words[6] = float_bits(bc[2]);
+    words[7] = float_bits(bc[3]);
     return true;
 }
 
-static uint32_t float_bits(float value) { uint32_t bits; memcpy(&bits, &value, 4); return bits; }
+bool
+nvd_encode_sampler(const nvd_sampler_desc_t *sampler, uint32_t words[8])
+{
+    if (!sampler || !words) return false;
+    static const nvd_sampler_address_ex_t map_addr[] = {
+        [NVD_SAMPLER_CLAMP_TO_EDGE]        = NVD_SAMPLER_EX_CLAMP_TO_EDGE,
+        [NVD_SAMPLER_REPEAT]               = NVD_SAMPLER_EX_REPEAT,
+        [NVD_SAMPLER_MIRROR_REPEAT]        = NVD_SAMPLER_EX_MIRROR_REPEAT,
+        [NVD_SAMPLER_MIRROR_CLAMP_TO_EDGE] = NVD_SAMPLER_EX_MIRROR_CLAMP_TO_EDGE,
+    };
+    nvd_sampler_desc_ex_t ex = {0};
+    for (unsigned axis = 0; axis < 3; axis++) {
+        if ((unsigned)sampler->address[axis] >= sizeof(map_addr) / sizeof(map_addr[0]))
+            return false;
+        ex.address[axis] = map_addr[sampler->address[axis]];
+    }
+    ex.min_linear = sampler->min_linear;
+    ex.mag_linear = sampler->mag_linear;
+    ex.mip_filter = NVD_MIP_FILTER_NONE;
+    ex.normalized_coordinates = sampler->normalized_coordinates;
+    ex.max_anisotropy = sampler->max_anisotropy;
+    return nvd_encode_sampler_ex(&ex, words);
+}
 
 // Mesa nvk_cmd_buffer.c flush/invalidate paths. Conservatively synchronize
 // all stages on the graphics subchannel, including render-to-texture reads.
@@ -665,6 +801,866 @@ nvd_pushbuf_emit_3d_draw(nvd_pushbuf_t *pb, uint64_t va, uint32_t width, uint32_
     if (checkpoint_va && !nvd_pushbuf_emit_gpfifo_sem_release(pb, checkpoint_va, 60, true, true)) return false;
 #undef M
     return true;
+}
+
+/* --------------------------------------------------------------------------
+ * Metal 3 direct graphics Turing C597 emitters:
+ * MRT (0..8 targets), ZT depth/stencil targets & two-sided state, full
+ * per-target blend/write masks, 5 primitive topologies, visibility queries,
+ * and indirect draws.
+ *
+ * Citations (Mesa 26.3.1 MIT):
+ *   - src/nouveau/headers/nvidia/classes/clc597.h
+ *   - src/nouveau/vulkan/nvk_cmd_draw.c (MRT/ZT/DS/CB/IA/indirect)
+ *   - src/nouveau/vulkan/nvk_cmd_clear.c (CLEAR_SURFACE color/Z/S)
+ *   - src/nouveau/vulkan/nvk_query_pool.c (ZPASS_PIXEL_CNT64 visibility)
+ * -------------------------------------------------------------------------- */
+
+static bool
+to_c597_primitive_topology(nvd_primitive_type_t prim, uint32_t *out)
+{
+    /* Mesa nvk_cmd_draw.c:2497-2528, clc597.h:3765-3769. */
+    switch (prim) {
+    case NVD_PRIM_POINT:          *out = NVC597_SET_PRIMITIVE_TOPOLOGY_V_POINTLIST; return true;
+    case NVD_PRIM_LINE:           *out = NVC597_SET_PRIMITIVE_TOPOLOGY_V_LINELIST; return true;
+    case NVD_PRIM_LINE_STRIP:     *out = NVC597_SET_PRIMITIVE_TOPOLOGY_V_LINESTRIP; return true;
+    case NVD_PRIM_TRIANGLE:       *out = NVC597_SET_PRIMITIVE_TOPOLOGY_V_TRIANGLELIST; return true;
+    case NVD_PRIM_TRIANGLE_STRIP: *out = NVC597_SET_PRIMITIVE_TOPOLOGY_V_TRIANGLESTRIP; return true;
+    default: return false;
+    }
+}
+
+static uint32_t
+min_vertices_for_topology(nvd_primitive_type_t prim)
+{
+    switch (prim) {
+    case NVD_PRIM_POINT:          return 1;
+    case NVD_PRIM_LINE:
+    case NVD_PRIM_LINE_STRIP:     return 2;
+    case NVD_PRIM_TRIANGLE:
+    case NVD_PRIM_TRIANGLE_STRIP: return 3;
+    default:                      return UINT32_MAX;
+    }
+}
+
+static bool
+to_c597_compare_op(nvd_compare_func_t fn, uint32_t *out)
+{
+    /* Mesa nvk_cmd_draw.c:3805-3822, clc597.h:2472-2479. */
+    static const uint32_t table[] = {
+        [NVD_CMP_NEVER]         = NVC597_SET_DEPTH_FUNC_V_OGL_NEVER,
+        [NVD_CMP_LESS]          = NVC597_SET_DEPTH_FUNC_V_OGL_LESS,
+        [NVD_CMP_EQUAL]         = NVC597_SET_DEPTH_FUNC_V_OGL_EQUAL,
+        [NVD_CMP_LESS_EQUAL]    = NVC597_SET_DEPTH_FUNC_V_OGL_LEQUAL,
+        [NVD_CMP_GREATER]       = NVC597_SET_DEPTH_FUNC_V_OGL_GREATER,
+        [NVD_CMP_NOT_EQUAL]     = NVC597_SET_DEPTH_FUNC_V_OGL_NOTEQUAL,
+        [NVD_CMP_GREATER_EQUAL] = NVC597_SET_DEPTH_FUNC_V_OGL_GEQUAL,
+        [NVD_CMP_ALWAYS]        = NVC597_SET_DEPTH_FUNC_V_OGL_ALWAYS,
+    };
+    if ((unsigned)fn >= sizeof(table) / sizeof(table[0])) return false;
+    *out = table[fn];
+    return true;
+}
+
+static bool
+to_c597_stencil_op(nvd_stencil_op_t op, uint32_t *out)
+{
+    /* Mesa nvk_cmd_draw.c:3824-3842, clc597.h:2765-2772 (D3D encoding). */
+    static const uint32_t table[] = {
+        [NVD_STENCIL_KEEP]            = NVC597_SET_STENCIL_OP_FAIL_V_D3D_KEEP,
+        [NVD_STENCIL_ZERO]            = NVC597_SET_STENCIL_OP_FAIL_V_D3D_ZERO,
+        [NVD_STENCIL_REPLACE]         = NVC597_SET_STENCIL_OP_FAIL_V_D3D_REPLACE,
+        [NVD_STENCIL_INCREMENT_CLAMP] = NVC597_SET_STENCIL_OP_FAIL_V_D3D_INCRSAT,
+        [NVD_STENCIL_DECREMENT_CLAMP] = NVC597_SET_STENCIL_OP_FAIL_V_D3D_DECRSAT,
+        [NVD_STENCIL_INVERT]          = NVC597_SET_STENCIL_OP_FAIL_V_D3D_INVERT,
+        [NVD_STENCIL_INCREMENT_WRAP]  = NVC597_SET_STENCIL_OP_FAIL_V_D3D_INCR,
+        [NVD_STENCIL_DECREMENT_WRAP]  = NVC597_SET_STENCIL_OP_FAIL_V_D3D_DECR,
+    };
+    if ((unsigned)op >= sizeof(table) / sizeof(table[0])) return false;
+    *out = table[op];
+    return true;
+}
+
+static bool
+to_c597_blend_op(nvd_blend_op_t op, uint32_t *out)
+{
+    /* Mesa nvk_cmd_draw.c:3955-3968, clc597.h:4038-4042. */
+    static const uint32_t table[] = {
+        [NVD_BLEND_OP_ADD]              = NVC597_SET_BLEND_PER_TARGET_COLOR_OP_V_OGL_FUNC_ADD,
+        [NVD_BLEND_OP_SUBTRACT]         = NVC597_SET_BLEND_PER_TARGET_COLOR_OP_V_OGL_FUNC_SUBTRACT,
+        [NVD_BLEND_OP_REVERSE_SUBTRACT] = NVC597_SET_BLEND_PER_TARGET_COLOR_OP_V_OGL_FUNC_REVERSE_SUBTRACT,
+        [NVD_BLEND_OP_MIN]              = NVC597_SET_BLEND_PER_TARGET_COLOR_OP_V_OGL_MIN,
+        [NVD_BLEND_OP_MAX]              = NVC597_SET_BLEND_PER_TARGET_COLOR_OP_V_OGL_MAX,
+    };
+    if ((unsigned)op >= sizeof(table) / sizeof(table[0])) return false;
+    *out = table[op];
+    return true;
+}
+
+static bool
+to_c597_blend_factor(nvd_blend_factor_t f, uint32_t *out)
+{
+    /* Mesa nvk_cmd_draw.c:3970-3999, clc597.h:4051-4069. */
+    static const uint32_t table[] = {
+        [NVD_BLEND_FACTOR_ZERO]                  = NVC597_SET_BLEND_PER_TARGET_COLOR_SOURCE_COEFF_V_OGL_ZERO,
+        [NVD_BLEND_FACTOR_ONE]                   = NVC597_SET_BLEND_PER_TARGET_COLOR_SOURCE_COEFF_V_OGL_ONE,
+        [NVD_BLEND_FACTOR_SRC_COLOR]             = NVC597_SET_BLEND_PER_TARGET_COLOR_SOURCE_COEFF_V_OGL_SRC_COLOR,
+        [NVD_BLEND_FACTOR_ONE_MINUS_SRC_COLOR]   = NVC597_SET_BLEND_PER_TARGET_COLOR_SOURCE_COEFF_V_OGL_ONE_MINUS_SRC_COLOR,
+        [NVD_BLEND_FACTOR_SRC_ALPHA]             = NVC597_SET_BLEND_PER_TARGET_COLOR_SOURCE_COEFF_V_OGL_SRC_ALPHA,
+        [NVD_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA]   = NVC597_SET_BLEND_PER_TARGET_COLOR_SOURCE_COEFF_V_OGL_ONE_MINUS_SRC_ALPHA,
+        [NVD_BLEND_FACTOR_DST_COLOR]             = NVC597_SET_BLEND_PER_TARGET_COLOR_SOURCE_COEFF_V_OGL_DST_COLOR,
+        [NVD_BLEND_FACTOR_ONE_MINUS_DST_COLOR]   = NVC597_SET_BLEND_PER_TARGET_COLOR_SOURCE_COEFF_V_OGL_ONE_MINUS_DST_COLOR,
+        [NVD_BLEND_FACTOR_DST_ALPHA]             = NVC597_SET_BLEND_PER_TARGET_COLOR_SOURCE_COEFF_V_OGL_DST_ALPHA,
+        [NVD_BLEND_FACTOR_ONE_MINUS_DST_ALPHA]   = NVC597_SET_BLEND_PER_TARGET_COLOR_SOURCE_COEFF_V_OGL_ONE_MINUS_DST_ALPHA,
+        [NVD_BLEND_FACTOR_SRC_ALPHA_SATURATED]   = NVC597_SET_BLEND_PER_TARGET_COLOR_SOURCE_COEFF_V_OGL_SRC_ALPHA_SATURATE,
+        [NVD_BLEND_FACTOR_BLEND_COLOR]           = NVC597_SET_BLEND_PER_TARGET_COLOR_SOURCE_COEFF_V_OGL_CONSTANT_COLOR,
+        [NVD_BLEND_FACTOR_ONE_MINUS_BLEND_COLOR] = NVC597_SET_BLEND_PER_TARGET_COLOR_SOURCE_COEFF_V_OGL_ONE_MINUS_CONSTANT_COLOR,
+        [NVD_BLEND_FACTOR_BLEND_ALPHA]           = NVC597_SET_BLEND_PER_TARGET_COLOR_SOURCE_COEFF_V_OGL_CONSTANT_ALPHA,
+        [NVD_BLEND_FACTOR_ONE_MINUS_BLEND_ALPHA] = NVC597_SET_BLEND_PER_TARGET_COLOR_SOURCE_COEFF_V_OGL_ONE_MINUS_CONSTANT_ALPHA,
+        [NVD_BLEND_FACTOR_SRC1_COLOR]            = NVC597_SET_BLEND_PER_TARGET_COLOR_SOURCE_COEFF_V_OGL_SRC1COLOR,
+        [NVD_BLEND_FACTOR_ONE_MINUS_SRC1_COLOR]  = NVC597_SET_BLEND_PER_TARGET_COLOR_SOURCE_COEFF_V_OGL_INVSRC1COLOR,
+        [NVD_BLEND_FACTOR_SRC1_ALPHA]            = NVC597_SET_BLEND_PER_TARGET_COLOR_SOURCE_COEFF_V_OGL_SRC1ALPHA,
+        [NVD_BLEND_FACTOR_ONE_MINUS_SRC1_ALPHA]  = NVC597_SET_BLEND_PER_TARGET_COLOR_SOURCE_COEFF_V_OGL_INVSRC1ALPHA,
+    };
+    if ((unsigned)f >= sizeof(table) / sizeof(table[0])) return false;
+    *out = table[f];
+    return true;
+}
+
+static uint32_t
+encode_ct_write_mask(uint8_t mask)
+{
+    /* clc597.h:3874-3886 (R=bit0, G=bit4, B=bit8, A=bit12). */
+    return ((mask & NVD_COLOR_WRITE_R) ? NVDEF(NVC597, SET_CT_WRITE, R_ENABLE, TRUE) : 0) |
+           ((mask & NVD_COLOR_WRITE_G) ? NVDEF(NVC597, SET_CT_WRITE, G_ENABLE, TRUE) : 0) |
+           ((mask & NVD_COLOR_WRITE_B) ? NVDEF(NVC597, SET_CT_WRITE, B_ENABLE, TRUE) : 0) |
+           ((mask & NVD_COLOR_WRITE_A) ? NVDEF(NVC597, SET_CT_WRITE, A_ENABLE, TRUE) : 0);
+}
+
+static uint32_t
+encode_ct_select(uint32_t count)
+{
+    /* Mesa nvk_cmd_draw.c:4144-4154, clc597.h:2240-2249. */
+    if (count == 0)
+        return 0;
+    if (count > NVD_MAX_COLOR_TARGETS)
+        count = NVD_MAX_COLOR_TARGETS;
+    return NVVAL(NVC597, SET_CT_SELECT, TARGET_COUNT, count) |
+           NVVAL(NVC597, SET_CT_SELECT, TARGET0, 0) |
+           NVVAL(NVC597, SET_CT_SELECT, TARGET1, 1) |
+           NVVAL(NVC597, SET_CT_SELECT, TARGET2, 2) |
+           NVVAL(NVC597, SET_CT_SELECT, TARGET3, 3) |
+           NVVAL(NVC597, SET_CT_SELECT, TARGET4, 4) |
+           NVVAL(NVC597, SET_CT_SELECT, TARGET5, 5) |
+           NVVAL(NVC597, SET_CT_SELECT, TARGET6, 6) |
+           NVVAL(NVC597, SET_CT_SELECT, TARGET7, 7);
+}
+
+static bool
+emit_3d_mrt_and_zt_bindings(nvd_pushbuf_t *pb,
+                            const nvd_color_target_desc_t *color_targets,
+                            uint32_t color_target_count,
+                            const nvd_zt_target_desc_t *zt,
+                            uint32_t surface_width,
+                            uint32_t surface_height)
+{
+    if (!pb || color_target_count > NVD_MAX_COLOR_TARGETS ||
+        !surface_width || !surface_height || surface_width > 16384 || surface_height > 16384)
+        return false;
+    if (color_target_count > 0 && !color_targets)
+        return false;
+
+    if (!nvd_pushbuf_mthd1(pb, 0, NVC597_SET_OBJECT, TURING_A)) return false;
+    if (!nvd_pushbuf_mthd1(pb, 0, NVC597_SET_RENDER_ENABLE_C,
+            NVDEF(NVC597, SET_RENDER_ENABLE_C, MODE, TRUE))) return false;
+    uint32_t surface_clip[2] = { surface_width << 16, surface_height << 16 };
+    if (!nvd_pushbuf_inc(pb, 0, NVC597_SET_SURFACE_CLIP_HORIZONTAL, surface_clip, 2))
+        return false;
+
+    /* Always program all 8 color target slots so no stale VA survives across passes
+     * (Mesa nvk_cmd_draw.c:1245-1360). */
+    uint32_t highest_active = 0;
+    for (unsigned i = 0; i < NVD_MAX_COLOR_TARGETS; i++) {
+        const nvd_color_target_desc_t *ct = (i < color_target_count) ? &color_targets[i] : NULL;
+        if (ct && ct->enabled) {
+            uint32_t hw_fmt = nvd_nil_color_target_any(ct->pixel_format);
+            uint32_t bpp = nvd_color_texel_bytes(ct->pixel_format);
+            if (!hw_fmt || !bpp || !ct->gpu_va || ct->gpu_va >= (1ULL << 40) ||
+                !ct->width || !ct->height || ct->width > 16384 || ct->height > 16384)
+                return false;
+            uint32_t layers = ct->layer_count ? ct->layer_count : 1U;
+            uint32_t mem_word, width_word, array_pitch_word;
+            if (ct->is_block_linear) {
+                if ((ct->gpu_va & 255) || ct->tile_y_log2 > 5 || ct->tile_z_log2 > 5)
+                    return false;
+                width_word = ct->pitch ? ct->pitch : ct->width;
+                mem_word = NVDEF(NVC597, SET_COLOR_TARGET_MEMORY, BLOCK_WIDTH, ONE_GOB) |
+                    NVVAL(NVC597, SET_COLOR_TARGET_MEMORY, BLOCK_HEIGHT, ct->tile_y_log2) |
+                    NVVAL(NVC597, SET_COLOR_TARGET_MEMORY, BLOCK_DEPTH, ct->tile_z_log2) |
+                    NVDEF(NVC597, SET_COLOR_TARGET_MEMORY, LAYOUT, BLOCKLINEAR) |
+                    (ct->is_3d ?
+                        NVDEF(NVC597, SET_COLOR_TARGET_MEMORY, THIRD_DIMENSION_CONTROL,
+                              THIRD_DIMENSION_DEFINES_DEPTH_SIZE) :
+                        NVDEF(NVC597, SET_COLOR_TARGET_MEMORY, THIRD_DIMENSION_CONTROL,
+                              THIRD_DIMENSION_DEFINES_ARRAY_SIZE));
+                array_pitch_word = (uint32_t)(ct->array_stride_B >> 2);
+            } else {
+                if ((ct->gpu_va & 127) || (ct->pitch & 127) ||
+                    ct->pitch < ct->width * bpp || ct->pitch >= (1U << 28) ||
+                    ct->gpu_va + (uint64_t)ct->pitch * ct->height > (1ULL << 40))
+                    return false;
+                width_word = ct->pitch;
+                mem_word = NVDEF(NVC597, SET_COLOR_TARGET_MEMORY, LAYOUT, PITCH);
+                array_pitch_word = 0;
+            }
+            uint32_t rt[9] = {
+                (uint32_t)(ct->gpu_va >> 32), (uint32_t)ct->gpu_va,
+                width_word, ct->height, hw_fmt, mem_word,
+                layers, array_pitch_word, ct->base_layer
+            };
+            if (!nvd_pushbuf_inc(pb, 0, NVC597_SET_COLOR_TARGET_A(i), rt, 9)) return false;
+            highest_active = i + 1;
+        } else {
+            uint32_t rt[9] = {
+                0, 0, 64, 0,
+                NVC597_SET_COLOR_TARGET_FORMAT_V_DISABLED,
+                NVDEF(NVC597, SET_COLOR_TARGET_MEMORY, LAYOUT, PITCH),
+                1, 0, 0
+            };
+            if (!nvd_pushbuf_inc(pb, 0, NVC597_SET_COLOR_TARGET_A(i), rt, 9)) return false;
+        }
+        if (!nvd_pushbuf_mthd1(pb, 0, NVC597_SET_COLOR_COMPRESSION(i),
+                NVDEF(NVC597, SET_COLOR_COMPRESSION, ENABLE, FALSE))) return false;
+    }
+
+    if (!nvd_pushbuf_mthd1(pb, 0, NVC597_SET_CT_SELECT, encode_ct_select(highest_active)))
+        return false;
+
+    /* Hardware depth/stencil attachment (Mesa nvk_cmd_draw.c:1405-1495). */
+    if (zt && zt->enabled) {
+        uint32_t zt_fmt = nvd_nil_zt_format(zt->pixel_format);
+        if (!zt_fmt || !zt->gpu_va || (zt->gpu_va & 255) || zt->gpu_va >= (1ULL << 40) ||
+            !zt->width || !zt->height || zt->width > 16384 || zt->height > 16384 ||
+            zt->tile_y_log2 > 5)
+            return false;
+        uint32_t zt_block =
+            NVDEF(NVC597, SET_ZT_BLOCK_SIZE, WIDTH, ONE_GOB) |
+            NVVAL(NVC597, SET_ZT_BLOCK_SIZE, HEIGHT, zt->tile_y_log2) |
+            NVDEF(NVC597, SET_ZT_BLOCK_SIZE, DEPTH, ONE_GOB);
+        uint32_t zt_words[5] = {
+            (uint32_t)(zt->gpu_va >> 32),
+            (uint32_t)zt->gpu_va,
+            zt_fmt,
+            zt_block,
+            (uint32_t)(zt->array_stride_B >> 2),
+        };
+        if (!nvd_pushbuf_inc(pb, 0, NVC597_SET_ZT_A, zt_words, 5)) return false;
+        if (!nvd_pushbuf_mthd1(pb, 0, NVC597_SET_ZT_SELECT, 1U)) return false;
+        uint32_t layers = zt->layer_count ? zt->layer_count : 1U;
+        uint32_t zt_size[3] = {
+            zt->row_stride_el ? zt->row_stride_el : zt->width,
+            zt->height,
+            NVVAL(NVC597, SET_ZT_SIZE_C, THIRD_DIMENSION, zt->base_layer + layers) |
+                NVDEF(NVC597, SET_ZT_SIZE_C, CONTROL, THIRD_DIMENSION_DEFINES_ARRAY_SIZE),
+        };
+        if (!nvd_pushbuf_inc(pb, 0, NVC597_SET_ZT_SIZE_A, zt_size, 3)) return false;
+        if (!nvd_pushbuf_mthd1(pb, 0, NVC597_SET_ZT_LAYER, zt->base_layer)) return false;
+        if (!nvd_pushbuf_mthd1(pb, 0, NVC597_SET_Z_COMPRESSION,
+                NVDEF(NVC597, SET_Z_COMPRESSION, ENABLE, FALSE))) return false;
+        if (!nvd_pushbuf_mthd1(pb, 0, NVC597_SET_STENCIL_COMPRESSION,
+                NVDEF(NVC597, SET_STENCIL_COMPRESSION, ENABLE, FALSE))) return false;
+        if (!nvd_pushbuf_mthd1(pb, 0, NVC597_SET_ZT_SPARSE,
+                NVDEF(NVC597, SET_ZT_SPARSE, ENABLE, FALSE))) return false;
+    } else {
+        if (!nvd_pushbuf_mthd1(pb, 0, NVC597_SET_ZT_SELECT, 0U)) return false;
+    }
+    return true;
+}
+
+bool
+nvd_pushbuf_emit_3d_mrt_clear(nvd_pushbuf_t *pb,
+                              const nvd_color_target_desc_t *color_targets,
+                              uint32_t color_target_count,
+                              const nvd_zt_target_desc_t *zt_target,
+                              uint32_t surface_width,
+                              uint32_t surface_height)
+{
+    if (!emit_3d_mrt_and_zt_bindings(pb, color_targets, color_target_count,
+                                     zt_target, surface_width, surface_height))
+        return false;
+
+    bool any_clear = (zt_target && zt_target->enabled &&
+                      (zt_target->clear_depth || zt_target->clear_stencil));
+    for (uint32_t i = 0; i < color_target_count && !any_clear; i++) {
+        if (color_targets[i].enabled && color_targets[i].clear_enable)
+            any_clear = true;
+    }
+    if (!any_clear)
+        return true;
+
+    /* Ensure all channels are writable during clear, matching nvk_cmd_clear.c:140-190. */
+    if (!nvd_pushbuf_mthd1(pb, 0, NVC597_SET_SINGLE_CT_WRITE_CONTROL, 1)) return false;
+    if (!nvd_pushbuf_mthd1(pb, 0, NVC597_SET_CT_WRITE(0), 0x1111)) return false;
+
+    uint32_t rect[2] = { surface_width << 16, surface_height << 16 };
+    if (!nvd_pushbuf_inc(pb, 0, NVC597_SET_CLEAR_RECT_HORIZONTAL, rect, 2)) return false;
+    if (!nvd_pushbuf_mthd1(pb, 0, NVC597_SET_CLEAR_SURFACE_CONTROL,
+            NVDEF(NVC597, SET_CLEAR_SURFACE_CONTROL, RESPECT_STENCIL_MASK, FALSE) |
+            NVDEF(NVC597, SET_CLEAR_SURFACE_CONTROL, USE_CLEAR_RECT, TRUE) |
+            NVDEF(NVC597, SET_CLEAR_SURFACE_CONTROL, USE_SCISSOR0, FALSE) |
+            NVDEF(NVC597, SET_CLEAR_SURFACE_CONTROL, USE_VIEWPORT_CLIP0, FALSE)))
+        return false;
+
+    for (uint32_t i = 0; i < color_target_count; i++) {
+        const nvd_color_target_desc_t *ct = &color_targets[i];
+        if (!ct->enabled || !ct->clear_enable) continue;
+        for (unsigned c = 0; c < 4; c++) {
+            if (!isfinite(ct->clear_color[c])) return false;
+        }
+        uint32_t rgba[4];
+        memcpy(rgba, ct->clear_color, sizeof(rgba));
+        if (!nvd_pushbuf_inc(pb, 0, NVC597_SET_COLOR_CLEAR_VALUE(0), rgba, 4))
+            return false;
+        uint32_t layers = ct->layer_count ? ct->layer_count : 1U;
+        for (uint32_t l = 0; l < layers; l++) {
+            uint32_t clear_val =
+                NVDEF(NVC597, CLEAR_SURFACE, R_ENABLE, TRUE) |
+                NVDEF(NVC597, CLEAR_SURFACE, G_ENABLE, TRUE) |
+                NVDEF(NVC597, CLEAR_SURFACE, B_ENABLE, TRUE) |
+                NVDEF(NVC597, CLEAR_SURFACE, A_ENABLE, TRUE) |
+                NVVAL(NVC597, CLEAR_SURFACE, MRT_SELECT, i) |
+                NVVAL(NVC597, CLEAR_SURFACE, RT_ARRAY_INDEX, ct->base_layer + l);
+            if (!nvd_pushbuf_mthd1(pb, 0, NVC597_CLEAR_SURFACE, clear_val))
+                return false;
+        }
+    }
+
+    if (zt_target && zt_target->enabled && (zt_target->clear_depth || zt_target->clear_stencil)) {
+        if (zt_target->clear_depth) {
+            if (!isfinite(zt_target->clear_z)) return false;
+            if (!nvd_pushbuf_mthd1(pb, 0, NVC597_SET_Z_CLEAR_VALUE, float_bits(zt_target->clear_z)))
+                return false;
+        }
+        if (zt_target->clear_stencil) {
+            if (!nvd_pushbuf_mthd1(pb, 0, NVC597_SET_STENCIL_CLEAR_VALUE, zt_target->clear_s))
+                return false;
+        }
+        uint32_t layers = zt_target->layer_count ? zt_target->layer_count : 1U;
+        for (uint32_t l = 0; l < layers; l++) {
+            uint32_t clear_val =
+                (zt_target->clear_depth ? NVDEF(NVC597, CLEAR_SURFACE, Z_ENABLE, TRUE) : 0) |
+                (zt_target->clear_stencil ? NVDEF(NVC597, CLEAR_SURFACE, STENCIL_ENABLE, TRUE) : 0) |
+                NVVAL(NVC597, CLEAR_SURFACE, RT_ARRAY_INDEX, zt_target->base_layer + l);
+            if (!nvd_pushbuf_mthd1(pb, 0, NVC597_CLEAR_SURFACE, clear_val))
+                return false;
+        }
+    }
+    return true;
+}
+
+bool
+nvd_pushbuf_emit_3d_depth_stencil_state(nvd_pushbuf_t *pb,
+                                        const nvd_depth_stencil_state_t *ds,
+                                        bool has_depth,
+                                        bool has_stencil,
+                                        uint8_t stencil_ref_front,
+                                        uint8_t stencil_ref_back)
+{
+    /* Mesa nvk_cmd_draw.c:3844-3915, clc597.h depth/stencil methods. */
+    if (!pb) return false;
+    bool depth_test = ds && has_depth && ds->depth_test_enable;
+    bool depth_write = ds && has_depth && ds->depth_write_enable;
+    bool stencil_test = ds && has_stencil && ds->stencil_test_enable;
+
+    if (!nvd_pushbuf_mthd1(pb, 0, NVC597_SET_DEPTH_TEST, depth_test ? 1U : 0U)) return false;
+    if (!nvd_pushbuf_mthd1(pb, 0, NVC597_SET_DEPTH_WRITE, depth_write ? 1U : 0U)) return false;
+    if (ds) {
+        uint32_t dfunc = 0;
+        if (!to_c597_compare_op(ds->depth_compare, &dfunc)) return false;
+        if (!nvd_pushbuf_mthd1(pb, 0, NVC597_SET_DEPTH_FUNC, dfunc)) return false;
+    } else {
+        if (!nvd_pushbuf_mthd1(pb, 0, NVC597_SET_DEPTH_FUNC, NVC597_SET_DEPTH_FUNC_V_OGL_ALWAYS))
+            return false;
+    }
+
+    if (!nvd_pushbuf_mthd1(pb, 0, NVC597_SET_STENCIL_TEST, stencil_test ? 1U : 0U)) return false;
+    if (!nvd_pushbuf_mthd1(pb, 0, NVC597_SET_TWO_SIDED_STENCIL_TEST,
+            NVDEF(NVC597, SET_TWO_SIDED_STENCIL_TEST, ENABLE, TRUE)))
+        return false;
+
+    if (ds) {
+        uint32_t f_fail, f_zfail, f_zpass, f_func;
+        uint32_t b_fail, b_zfail, b_zpass, b_func;
+        if (!to_c597_stencil_op(ds->front.fail_op, &f_fail) ||
+            !to_c597_stencil_op(ds->front.depth_fail_op, &f_zfail) ||
+            !to_c597_stencil_op(ds->front.pass_op, &f_zpass) ||
+            !to_c597_compare_op(ds->front.compare, &f_func) ||
+            !to_c597_stencil_op(ds->back.fail_op, &b_fail) ||
+            !to_c597_stencil_op(ds->back.depth_fail_op, &b_zfail) ||
+            !to_c597_stencil_op(ds->back.pass_op, &b_zpass) ||
+            !to_c597_compare_op(ds->back.compare, &b_func))
+            return false;
+
+        uint32_t front_ops[4] = { f_fail, f_zfail, f_zpass, f_func };
+        uint32_t back_ops[4] = { b_fail, b_zfail, b_zpass, b_func };
+        if (!nvd_pushbuf_inc(pb, 0, NVC597_SET_STENCIL_OP_FAIL, front_ops, 4)) return false;
+        if (!nvd_pushbuf_inc(pb, 0, NVC597_SET_BACK_STENCIL_OP_FAIL, back_ops, 4)) return false;
+
+        if (!nvd_pushbuf_mthd1(pb, 0, NVC597_SET_STENCIL_FUNC_MASK, ds->front.read_mask)) return false;
+        if (!nvd_pushbuf_mthd1(pb, 0, NVC597_SET_STENCIL_MASK, ds->front.write_mask)) return false;
+        if (!nvd_pushbuf_mthd1(pb, 0, NVC597_SET_BACK_STENCIL_FUNC_MASK, ds->back.read_mask)) return false;
+        if (!nvd_pushbuf_mthd1(pb, 0, NVC597_SET_BACK_STENCIL_MASK, ds->back.write_mask)) return false;
+    }
+
+    if (!nvd_pushbuf_mthd1(pb, 0, NVC597_SET_STENCIL_FUNC_REF, stencil_ref_front)) return false;
+    if (!nvd_pushbuf_mthd1(pb, 0, NVC597_SET_BACK_STENCIL_FUNC_REF, stencil_ref_back)) return false;
+    return true;
+}
+
+bool
+nvd_pushbuf_emit_3d_blend_state(nvd_pushbuf_t *pb,
+                                const nvd_blend_target_state_t *targets,
+                                uint32_t target_count,
+                                const float blend_color[4])
+{
+    /* Mesa nvk_cmd_draw.c:4050-4165, clc597.h per-target blend & write masks. */
+    if (!pb || target_count > NVD_MAX_COLOR_TARGETS || (target_count > 0 && !targets))
+        return false;
+
+    if (!nvd_pushbuf_mthd1(pb, 0, NVC597_SET_BLEND_STATE_PER_TARGET,
+            NVDEF(NVC597, SET_BLEND_STATE_PER_TARGET, ENABLE, TRUE)))
+        return false;
+    if (!nvd_pushbuf_mthd1(pb, 0, NVC597_SET_SINGLE_ROP_CONTROL, 0)) return false;
+    if (!nvd_pushbuf_mthd1(pb, 0, NVC597_SET_LOGIC_OP, 0)) return false;
+
+    if (blend_color) {
+        uint32_t bc[4];
+        memcpy(bc, blend_color, sizeof(bc));
+        if (!nvd_pushbuf_inc(pb, 0, NVC597_SET_BLEND_CONST_RED, bc, 4)) return false;
+    }
+
+    /* Per-target color write masks (SET_SINGLE_CT_WRITE_CONTROL = 0 allows
+     * independent write masks across all 8 MRT attachments). */
+    if (!nvd_pushbuf_mthd1(pb, 0, NVC597_SET_SINGLE_CT_WRITE_CONTROL, 0)) return false;
+    for (uint32_t i = 0; i < NVD_MAX_COLOR_TARGETS; i++) {
+        uint8_t mask = (i < target_count) ? targets[i].write_mask : 0U;
+        if (!nvd_pushbuf_mthd1(pb, 0, NVC597_SET_CT_WRITE(i), encode_ct_write_mask(mask)))
+            return false;
+    }
+
+    for (uint32_t i = 0; i < NVD_MAX_COLOR_TARGETS; i++) {
+        bool en = (i < target_count) && targets[i].enabled;
+        if (!nvd_pushbuf_mthd1(pb, 0, NVC597_SET_BLEND(i), en ? 1U : 0U))
+            return false;
+        if (!en) continue;
+        uint32_t cop, csrc, cdst, aop, asrc, adst;
+        if (!to_c597_blend_op(targets[i].rgb_op, &cop) ||
+            !to_c597_blend_factor(targets[i].src_rgb, &csrc) ||
+            !to_c597_blend_factor(targets[i].dst_rgb, &cdst) ||
+            !to_c597_blend_op(targets[i].alpha_op, &aop) ||
+            !to_c597_blend_factor(targets[i].src_alpha, &asrc) ||
+            !to_c597_blend_factor(targets[i].dst_alpha, &adst))
+            return false;
+        const uint32_t eq[7] = {
+            NVC597_SET_BLEND_PER_TARGET_SEPARATE_FOR_ALPHA_ENABLE_TRUE,
+            cop, csrc, cdst, aop, asrc, adst,
+        };
+        if (!nvd_pushbuf_inc(pb, 0, NVC597_SET_BLEND_PER_TARGET_SEPARATE_FOR_ALPHA(i), eq, 7))
+            return false;
+    }
+    if (!nvd_pushbuf_mthd1(pb, 0, NVC597_SET_CT_MRT_ENABLE, 1U)) return false;
+    return true;
+}
+
+bool
+nvd_pushbuf_emit_3d_visibility_begin(nvd_pushbuf_t *pb)
+{
+    /* Mesa nvk_query_pool.c:601,648; clc597.h:2990-2993,3013-3031. */
+    if (!pb) return false;
+    return nvd_pushbuf_mthd1(pb, 0, NVC597_CLEAR_REPORT_VALUE,
+               NVC597_CLEAR_REPORT_VALUE_TYPE_ZPASS_PIXEL_CNT) &&
+           nvd_pushbuf_mthd1(pb, 0, NVC597_SET_ZPASS_PIXEL_COUNT,
+               NVDEF(NVC597, SET_ZPASS_PIXEL_COUNT, ENABLE, TRUE));
+}
+
+bool
+nvd_pushbuf_emit_3d_visibility_end(nvd_pushbuf_t *pb, uint64_t report_gpu_va)
+{
+    /* Mesa nvk_query_pool.c:735-746; clc597.h:3903-3983.
+     * Emits a 4-word ZPASS_PIXEL_CNT64 report structure (64-bit count in words 0..1). */
+    if (!pb || !report_gpu_va || (report_gpu_va & 7ULL) != 0 || report_gpu_va >= (1ULL << 40))
+        return false;
+    if (!nvd_pushbuf_mthd1(pb, 0, NVC597_SET_ZPASS_PIXEL_COUNT,
+            NVDEF(NVC597, SET_ZPASS_PIXEL_COUNT, ENABLE, FALSE)))
+        return false;
+    uint32_t report_d =
+        NVDEF(NVC597, SET_REPORT_SEMAPHORE_D, OPERATION, REPORT_ONLY) |
+        NVDEF(NVC597, SET_REPORT_SEMAPHORE_D, PIPELINE_LOCATION, ALL) |
+        NVDEF(NVC597, SET_REPORT_SEMAPHORE_D, REPORT, ZPASS_PIXEL_CNT64) |
+        NVDEF(NVC597, SET_REPORT_SEMAPHORE_D, STRUCTURE_SIZE, FOUR_WORDS) |
+        NVDEF(NVC597, SET_REPORT_SEMAPHORE_D, FLUSH_DISABLE, TRUE);
+    uint32_t words[4] = {
+        (uint32_t)(report_gpu_va >> 32),
+        (uint32_t)report_gpu_va,
+        0U,
+        report_d,
+    };
+    return nvd_pushbuf_inc(pb, 0, NVC597_SET_REPORT_SEMAPHORE_A, words, 4);
+}
+
+bool
+nvd_pushbuf_emit_3d_draw_mrt(nvd_pushbuf_t *pb, const nvd_draw_mrt_desc_t *desc)
+{
+    if (!pb || !desc || !desc->draw || !desc->fetch || !desc->fetch->layout || !desc->state)
+        return false;
+    const nvd_draw_params_t *draw = desc->draw;
+    const nvd_render_state_t *state = desc->state;
+    uint32_t hw_topology = 0;
+    if (!to_c597_primitive_topology(desc->primitive_type, &hw_topology))
+        return false;
+    if (!draw->instances || draw->count < min_vertices_for_topology(desc->primitive_type))
+        return false;
+    if (!state->viewport_count || state->viewport_count > NVD_MAX_VIEWPORTS ||
+        state->scissor_count > NVD_MAX_VIEWPORTS)
+        return false;
+    for (unsigned i = 0; i < state->viewport_count; i++) {
+        const nvd_viewport_t *vp = &state->viewports[i];
+        if (!isfinite(vp->x) || !isfinite(vp->y) ||
+            !isfinite(vp->x + vp->width) || !isfinite(vp->y + vp->height) ||
+            vp->width <= 0 || vp->height <= 0 ||
+            !(vp->znear >= 0 && vp->znear <= 1 && vp->zfar >= 0 && vp->zfar <= 1))
+            return false;
+    }
+    if (!desc->vertex_header || (desc->vertex_header & 127) || desc->vertex_header >= (1ULL << 40) ||
+        !desc->vertex_cb0 || (desc->vertex_cb0 & 255) || !desc->vertex_gprs || desc->vertex_gprs > 255)
+        return false;
+    /* Fragment shader is optional for depth-only passes. */
+    if (desc->fragment_header) {
+        if ((desc->fragment_header & 127) || desc->fragment_header >= (1ULL << 40) ||
+            !desc->fragment_cb0 || (desc->fragment_cb0 & 255) ||
+            !desc->fragment_gprs || desc->fragment_gprs > 255)
+            return false;
+    }
+    if (desc->checkpoint_va && ((desc->checkpoint_va & 7) || desc->checkpoint_va >= (1ULL << 40)))
+        return false;
+    bool vis_active = desc->visibility.mode != NVD_VISIBILITY_DISABLED;
+    if (vis_active && (!desc->visibility.report_gpu_va ||
+                       (desc->visibility.report_gpu_va & 7) ||
+                       desc->visibility.report_gpu_va >= (1ULL << 40)))
+        return false;
+
+    if (!emit_3d_mrt_and_zt_bindings(pb, desc->color_targets, desc->color_target_count,
+                                     &desc->zt_target, desc->surface_width, desc->surface_height))
+        return false;
+    if (desc->checkpoint_va &&
+        !nvd_pushbuf_emit_gpfifo_sem_release(pb, desc->checkpoint_va, 10, true, true))
+        return false;
+
+#define M(method, value) do { if (!nvd_pushbuf_mthd1(pb, 0, (method), (value))) return false; } while (0)
+    if (desc->pools && desc->pools->tic) {
+        uint32_t tic[3] = { (uint32_t)(desc->pools->tic >> 32), (uint32_t)desc->pools->tic, desc->pools->tic_max };
+        uint32_t tsc[3] = { (uint32_t)(desc->pools->tsc >> 32), (uint32_t)desc->pools->tsc, desc->pools->tsc_max };
+        M(NVC597_WAIT_FOR_IDLE, 0);
+        M(NVC597_SET_SAMPLER_BINDING, NVC597_SET_SAMPLER_BINDING_V_INDEPENDENTLY);
+        if (!nvd_pushbuf_inc(pb, 0, NVC597_SET_TEX_HEADER_POOL_A, tic, 3) ||
+            !nvd_pushbuf_inc(pb, 0, NVC597_SET_TEX_SAMPLER_POOL_A, tsc, 3))
+            return false;
+        M(NVC597_INVALIDATE_TEXTURE_HEADER_CACHE, NVC597_INVALIDATE_TEXTURE_HEADER_CACHE_LINES_ALL);
+        M(NVC597_INVALIDATE_SAMPLER_CACHE, NVC597_INVALIDATE_SAMPLER_CACHE_LINES_ALL);
+        M(NVC597_INVALIDATE_TEXTURE_DATA_CACHE, NVC597_INVALIDATE_TEXTURE_DATA_CACHE_LINES_ALL);
+    }
+
+    M(NVC597_SET_SHADER_CACHE_CONTROL, 0);
+    M(NVC597_CHECK_SPH_VERSION,
+        NVVAL(NVC597, CHECK_SPH_VERSION, CURRENT, 3) |
+        NVVAL(NVC597, CHECK_SPH_VERSION, OLDEST_SUPPORTED, 3));
+    M(NVC597_CHECK_AAM_VERSION,
+        NVVAL(NVC597, CHECK_AAM_VERSION, CURRENT, 2) |
+        NVVAL(NVC597, CHECK_AAM_VERSION, OLDEST_SUPPORTED, 2));
+    M(NVC597_SET_DA_OUTPUT, NVDEF(NVC597, SET_DA_OUTPUT, VERTEX_ID_USES_ARRAY_START, TRUE));
+    M(NVC597_SET_RENDER_ENABLE_CONTROL,
+        NVDEF(NVC597, SET_RENDER_ENABLE_CONTROL, CONDITIONAL_LOAD_CONSTANT_BUFFER, FALSE));
+    M(NVC597_SET_PS_OUTPUT_SAMPLE_MASK_USAGE,
+        NVDEF(NVC597, SET_PS_OUTPUT_SAMPLE_MASK_USAGE, ENABLE, TRUE) |
+        NVDEF(NVC597, SET_PS_OUTPUT_SAMPLE_MASK_USAGE, QUALIFY_BY_ANTI_ALIAS_ENABLE, ENABLE));
+    M(NVC597_SET_ATTRIBUTE_DEFAULT,
+        NVDEF(NVC597, SET_ATTRIBUTE_DEFAULT, COLOR_FRONT_DIFFUSE, VECTOR_0001) |
+        NVDEF(NVC597, SET_ATTRIBUTE_DEFAULT, COLOR_FRONT_SPECULAR, VECTOR_0001) |
+        NVDEF(NVC597, SET_ATTRIBUTE_DEFAULT, GENERIC_VECTOR, VECTOR_0001) |
+        NVDEF(NVC597, SET_ATTRIBUTE_DEFAULT, FIXED_FNC_TEXTURE, VECTOR_0001) |
+        NVDEF(NVC597, SET_ATTRIBUTE_DEFAULT, DX9_COLOR0, VECTOR_0001) |
+        NVDEF(NVC597, SET_ATTRIBUTE_DEFAULT, DX9_COLOR1_TO_COLOR15, VECTOR_0000));
+    M(NVC597_SET_SHADER_LOCAL_MEMORY_WINDOW, 0xffu << 24);
+    M(NVC597_SET_EDGE_FLAG, NVDEF(NVC597, SET_EDGE_FLAG, V, TRUE));
+    M(NVC597_SET_DA_PRIMITIVE_RESTART, 0);
+    M(NVC597_SET_DA_PRIMITIVE_RESTART_VERTEX_ARRAY, 0);
+    M(NVC597_SET_PRIMITIVE_TOPOLOGY_CONTROL,
+        NVDEF(NVC597, SET_PRIMITIVE_TOPOLOGY_CONTROL, OVERRIDE, USE_SEPARATE_TOPOLOGY_STATE));
+    M(NVC597_SET_PRIMITIVE_TOPOLOGY, hw_topology);
+    if (desc->primitive_type == NVD_PRIM_POINT) {
+        M(NVC597_SET_POINT_SIZE, float_bits(1.0f));
+        M(NVC597_SET_POINT_SPRITE, NVDEF(NVC597, SET_POINT_SPRITE, ENABLE, TRUE));
+    }
+    M(NVC597_SET_PS_WARP_WATERMARKS,
+        NVVAL(NVC597, SET_PS_WARP_WATERMARKS, LOW, 8) |
+        NVVAL(NVC597, SET_PS_WARP_WATERMARKS, HIGH, 32 * 2));
+    M(NVC597_SET_PS_REGISTER_WATERMARKS,
+        NVVAL(NVC597, SET_PS_REGISTER_WATERMARKS, LOW, 0x80) |
+        NVVAL(NVC597, SET_PS_REGISTER_WATERMARKS, HIGH, 0x1000));
+    M(NVC597_SET_RT_LAYER, NVDEF(NVC597, SET_RT_LAYER, CONTROL, V_SELECTS_LAYER));
+    M(NVC597_SET_USER_CLIP_ENABLE, 0);
+    M(NVC597_SET_USER_CLIP_OP, 0);
+    if (!emit_vertex_fetch(pb, desc->fetch, draw)) return false;
+
+    M(NVC597_SET_RASTER_ENABLE, 1);
+    M(NVC597_SET_MESH_CONTROL, 0);
+    M(NVC597_OGL_SET_FRONT_FACE, state->front_ccw ?
+        NVC597_OGL_SET_FRONT_FACE_V_CCW : NVC597_OGL_SET_FRONT_FACE_V_CW);
+    M(NVC597_OGL_SET_CULL, state->cull_front || state->cull_back);
+    if (state->cull_front || state->cull_back)
+        M(NVC597_OGL_SET_CULL_FACE, state->cull_front ?
+            NVC597_OGL_SET_CULL_FACE_V_FRONT : NVC597_OGL_SET_CULL_FACE_V_BACK);
+    M(NVC597_SET_FRONT_POLYGON_MODE, state->wireframe ?
+        NVC597_SET_FRONT_POLYGON_MODE_V_LINE : NVC597_SET_FRONT_POLYGON_MODE_V_FILL);
+    M(NVC597_SET_BACK_POLYGON_MODE, state->wireframe ?
+        NVC597_SET_BACK_POLYGON_MODE_V_LINE : NVC597_SET_BACK_POLYGON_MODE_V_FILL);
+    if (state->wireframe || desc->primitive_type == NVD_PRIM_LINE ||
+        desc->primitive_type == NVD_PRIM_LINE_STRIP) {
+        M(NVC597_SET_LINE_WIDTH_FLOAT, float_bits(1.0f));
+        M(NVC597_SET_ALIASED_LINE_WIDTH_FLOAT, float_bits(1.0f));
+    }
+    const bool bias = state->depth_bias != 0 || state->slope_scale != 0;
+    M(NVC597_SET_POLY_OFFSET_LINE, bias);
+    M(NVC597_SET_POLY_OFFSET_FILL, bias);
+    if (bias) {
+        M(NVC597_SET_DEPTH_BIAS_CONTROL, NVDEF(NVC597, SET_DEPTH_BIAS_CONTROL, DEPTH_FORMAT_DEPENDENT, TRUE));
+        M(NVC597_SET_DEPTH_BIAS, float_bits(state->depth_bias));
+        M(NVC597_SET_SLOPE_SCALE_DEPTH_BIAS, float_bits(state->slope_scale));
+        M(NVC597_SET_DEPTH_BIAS_CLAMP, float_bits(state->bias_clamp));
+    }
+
+    if (!nvd_pushbuf_emit_3d_depth_stencil_state(pb, desc->depth_stencil,
+            desc->zt_target.enabled && desc->zt_target.has_depth,
+            desc->zt_target.enabled && desc->zt_target.has_stencil,
+            state->stencil_front, state->stencil_back))
+        return false;
+
+    M(NVC597_SET_ALPHA_TEST, 0);
+    if (!nvd_pushbuf_emit_3d_blend_state(pb, desc->blend, desc->color_target_count,
+                                         state->blend_color))
+        return false;
+    M(NVC597_SET_COLOR_CLAMP, 1);
+
+    M(NVC597_SET_ANTI_ALIAS, 0);
+    M(NVC597_SET_ANTI_ALIAS_ENABLE, 1);
+    M(NVC597_SET_ANTI_ALIAS_ALPHA_CONTROL, 0);
+    M(NVC597_SET_HYBRID_ANTI_ALIAS_CONTROL,
+        NVVAL(NVC597, SET_HYBRID_ANTI_ALIAS_CONTROL, PASSES, 1) |
+        NVDEF(NVC597, SET_HYBRID_ANTI_ALIAS_CONTROL, CENTROID, PER_FRAGMENT));
+    M(NVC597_SET_POST_PS_INITIAL_COVERAGE, 1);
+    for (unsigned i = 0; i < 16; i++)
+        M(NVC597_SET_VARIABLE_PIXEL_RATE_SHADING_CONTROL(i), 0);
+    const uint32_t sample_masks[4] = {0xffff, 0xffff, 0xffff, 0xffff};
+    if (!nvd_pushbuf_inc(pb, 0, NVC597_SET_SAMPLE_MASK_X0_Y0, sample_masks, 4)) return false;
+
+    M(NVC597_SET_WINDOW_ORIGIN, 0);
+    M(NVC597_SET_WINDOW_OFFSET_X, 0);
+    M(NVC597_SET_WINDOW_OFFSET_Y, 0);
+    M(NVC597_SET_WINDOW_CLIP_ENABLE, 0);
+    M(NVC597_SET_CLIP_ID_TEST, 0);
+    M(NVC597_SET_VIEWPORT_PIXEL, 0);
+    M(NVC597_SET_VIEWPORT_SCALE_OFFSET, 1);
+    M(NVC597_SET_VIEWPORT_Z_CLIP, NVC597_SET_VIEWPORT_Z_CLIP_RANGE_ZERO_TO_POSITIVE_W);
+    uint32_t clip_mode = state->depth_clamp ?
+        NVDEF(NVC597, SET_VIEWPORT_CLIP_CONTROL, Z_CLIP_RANGE, MIN_Z_MAX_Z) |
+        NVDEF(NVC597, SET_VIEWPORT_CLIP_CONTROL, GEOMETRY_CLIP, FRUSTUM_XY_CLIP) |
+        NVDEF(NVC597, SET_VIEWPORT_CLIP_CONTROL, GEOMETRY_GUARDBAND_Z, SCALE_256) :
+        NVDEF(NVC597, SET_VIEWPORT_CLIP_CONTROL, MIN_Z_ZERO_MAX_Z_ONE, TRUE) |
+        NVDEF(NVC597, SET_VIEWPORT_CLIP_CONTROL, GEOMETRY_CLIP, FRUSTUM_XYZ_CLIP) |
+        NVDEF(NVC597, SET_VIEWPORT_CLIP_CONTROL, GEOMETRY_GUARDBAND_Z, SCALE_1);
+    M(NVC597_SET_VIEWPORT_CLIP_CONTROL, clip_mode |
+        NVDEF(NVC597, SET_VIEWPORT_CLIP_CONTROL, PIXEL_MIN_Z, CLAMP) |
+        NVDEF(NVC597, SET_VIEWPORT_CLIP_CONTROL, PIXEL_MAX_Z, CLAMP));
+    for (unsigned i = 0; i < state->viewport_count; i++)
+        if (!emit_viewport(pb, i, &state->viewports[i])) return false;
+    for (unsigned i = 0; i < NVD_MAX_VIEWPORTS; i++) {
+        const nvd_scissor_rect_t *scissor = &state->scissors[i];
+        M(NVC597_SET_SCISSOR_ENABLE(i), i < state->scissor_count);
+        if (i >= state->scissor_count) continue;
+        uint32_t bounds[2] = {
+            NVVAL(NVC597, SET_SCISSOR_HORIZONTAL, XMIN, scissor->x) |
+                NVVAL(NVC597, SET_SCISSOR_HORIZONTAL, XMAX, scissor->x + scissor->width),
+            NVVAL(NVC597, SET_SCISSOR_VERTICAL, YMIN, scissor->y) |
+                NVVAL(NVC597, SET_SCISSOR_VERTICAL, YMAX, scissor->y + scissor->height),
+        };
+        if (!nvd_pushbuf_inc(pb, 0, NVC597_SET_SCISSOR_HORIZONTAL(i), bounds, 2))
+            return false;
+    }
+
+    for (unsigned stage = 0; stage < 6; stage++) {
+        if (stage == 1 || (stage == 5 && desc->fragment_header)) continue;
+        M(NVC597_SET_PIPELINE_SHADER(stage), stage << 4);
+    }
+    for (unsigned i = 0; i < (desc->fragment_header ? 2U : 1U); i++) {
+        unsigned stage = i ? 5 : 1, group = i ? 4 : 0;
+        uint64_t address = i ? desc->fragment_header : desc->vertex_header;
+        uint64_t cb = i ? desc->fragment_cb0 : desc->vertex_cb0;
+        M(NVC597_SET_PIPELINE_SHADER(stage), 1 | (stage << 4));
+        uint32_t program[2] = { (uint32_t)(address >> 32), (uint32_t)address };
+        if (!nvd_pushbuf_inc(pb, 0, NVC597_SET_PIPELINE_PROGRAM_ADDRESS_A(stage), program, 2))
+            return false;
+        M(NVC597_SET_PIPELINE_REGISTER_COUNT(stage), i ? desc->fragment_gprs : desc->vertex_gprs);
+        M(NVC597_SET_PIPELINE_BINDING(stage), group);
+        uint32_t select[3] = { 256, (uint32_t)(cb >> 32), (uint32_t)cb };
+        if (!nvd_pushbuf_inc(pb, 0, NVC597_SET_CONSTANT_BUFFER_SELECTOR_A, select, 3))
+            return false;
+        M(NVC597_BIND_GROUP_CONSTANT_BUFFER(group), 1);
+    }
+
+    M(NVC597_SET_SUBTILING_PERF_KNOB_A, 0x20164010);
+    M(NVC597_SET_SUBTILING_PERF_KNOB_B, 0x20);
+    M(NVC597_SET_API_MANDATED_EARLY_Z, 0);
+    M(NVC597_SET_POST_Z_PS_IMASK, 0);
+    M(NVC597_SET_ZCULL_BOUNDS, 0);
+    M(NVC597_SET_GLOBAL_BASE_VERTEX_INDEX, (uint32_t)draw->base_vertex);
+    M(NVC597_SET_VERTEX_ID_BASE, (uint32_t)draw->base_vertex);
+    M(NVC597_SET_GLOBAL_BASE_INSTANCE_INDEX, draw->base_instance);
+    M(NVC597_INVALIDATE_SHADER_CACHES,
+        NVDEF(NVC597, INVALIDATE_SHADER_CACHES, INSTRUCTION, TRUE) |
+        NVDEF(NVC597, INVALIDATE_SHADER_CACHES, DATA, TRUE) |
+        NVDEF(NVC597, INVALIDATE_SHADER_CACHES, CONSTANT, TRUE) |
+        NVDEF(NVC597, INVALIDATE_SHADER_CACHES, FLUSH_DATA, TRUE));
+
+    if (vis_active && !nvd_pushbuf_emit_3d_visibility_begin(pb))
+        return false;
+    if (desc->checkpoint_va &&
+        !nvd_pushbuf_emit_gpfifo_sem_release(pb, desc->checkpoint_va, 50, true, true))
+        return false;
+
+    M(NVC597_SET_DRAW_CONTROL_A,
+        NVDEF(NVC597, SET_DRAW_CONTROL_A, PRIMITIVE_ID, FIRST) |
+        NVDEF(NVC597, SET_DRAW_CONTROL_A, INSTANCE_ID, FIRST) |
+        NVDEF(NVC597, SET_DRAW_CONTROL_A, SPLIT_MODE, NORMAL_BEGIN_NORMAL_END) |
+        NVDEF(NVC597, SET_DRAW_CONTROL_A, INSTANCE_ITERATE_ENABLE, TRUE));
+    M(NVC597_SET_DRAW_CONTROL_B, draw->instances);
+    if (draw->index_bytes) {
+        M(NVC597_DRAW_INDEX_BUFFER_BEGIN_END_A, draw->first);
+        M(NVC597_DRAW_INDEX_BUFFER_BEGIN_END_B, draw->count);
+    } else {
+        M(NVC597_DRAW_VERTEX_ARRAY_BEGIN_END_A, draw->first);
+        M(NVC597_DRAW_VERTEX_ARRAY_BEGIN_END_B, draw->count);
+    }
+
+    if (vis_active && !nvd_pushbuf_emit_3d_visibility_end(pb, desc->visibility.report_gpu_va))
+        return false;
+    if (desc->checkpoint_va &&
+        !nvd_pushbuf_emit_gpfifo_sem_release(pb, desc->checkpoint_va, 60, true, true))
+        return false;
+#undef M
+    return true;
+}
+
+bool
+nvd_pushbuf_emit_3d_draw_indirect(nvd_pushbuf_t *pb,
+                                  nvd_primitive_type_t prim,
+                                  uint64_t indirect_gpu_va,
+                                  const nvd_draw_indirect_args_t *cpu_args,
+                                  uint32_t mme_macro_idx)
+{
+    /* Mesa nvk_cmd_draw.c:5199-5208 (Turing MME indirect) and direct C597 fallback
+     * when indirect buffer is CPU-readable (offline/staged). */
+    uint32_t hw_topo = 0;
+    if (!pb || !to_c597_primitive_topology(prim, &hw_topo) ||
+        !indirect_gpu_va || (indirect_gpu_va & 3ULL) != 0 || indirect_gpu_va >= (1ULL << 40))
+        return false;
+
+    if (!nvd_pushbuf_mthd1(pb, 0, NVC597_SET_PRIMITIVE_TOPOLOGY_CONTROL,
+            NVDEF(NVC597, SET_PRIMITIVE_TOPOLOGY_CONTROL, OVERRIDE, USE_SEPARATE_TOPOLOGY_STATE)) ||
+        !nvd_pushbuf_mthd1(pb, 0, NVC597_SET_PRIMITIVE_TOPOLOGY, hw_topo))
+        return false;
+
+    if (cpu_args) {
+        if (cpu_args->vertex_count == 0 || cpu_args->instance_count == 0)
+            return true;
+        return nvd_pushbuf_mthd1(pb, 0, NVC597_SET_GLOBAL_BASE_VERTEX_INDEX, 0U) &&
+               nvd_pushbuf_mthd1(pb, 0, NVC597_SET_VERTEX_ID_BASE, 0U) &&
+               nvd_pushbuf_mthd1(pb, 0, NVC597_SET_GLOBAL_BASE_INSTANCE_INDEX, cpu_args->base_instance) &&
+               nvd_pushbuf_mthd1(pb, 0, NVC597_SET_DRAW_CONTROL_A,
+                   NVDEF(NVC597, SET_DRAW_CONTROL_A, PRIMITIVE_ID, FIRST) |
+                   NVDEF(NVC597, SET_DRAW_CONTROL_A, INSTANCE_ID, FIRST) |
+                   NVDEF(NVC597, SET_DRAW_CONTROL_A, SPLIT_MODE, NORMAL_BEGIN_NORMAL_END) |
+                   NVDEF(NVC597, SET_DRAW_CONTROL_A, INSTANCE_ITERATE_ENABLE, TRUE)) &&
+               nvd_pushbuf_mthd1(pb, 0, NVC597_SET_DRAW_CONTROL_B, cpu_args->instance_count) &&
+               nvd_pushbuf_mthd1(pb, 0, NVC597_DRAW_VERTEX_ARRAY_BEGIN_END_A, cpu_args->vertex_start) &&
+               nvd_pushbuf_mthd1(pb, 0, NVC597_DRAW_VERTEX_ARRAY_BEGIN_END_B, cpu_args->vertex_count);
+    }
+
+    /* Turing GPU-side MME indirect draw call (nvk_cmd_draw.c:5201-5207). */
+    const uint32_t params[5] = {
+        (uint32_t)(indirect_gpu_va >> 32),
+        (uint32_t)indirect_gpu_va,
+        1U,
+        0U,
+        (uint32_t)sizeof(nvd_draw_indirect_args_t),
+    };
+    return nvd_pushbuf_one_inc(pb, 0, NVC597_CALL_MME_MACRO(mme_macro_idx), params, 5);
+}
+
+bool
+nvd_pushbuf_emit_3d_draw_indexed_indirect(nvd_pushbuf_t *pb,
+                                          nvd_primitive_type_t prim,
+                                          uint64_t index_gpu_va,
+                                          uint64_t index_size_bytes,
+                                          uint32_t index_bytes,
+                                          uint64_t indirect_gpu_va,
+                                          const nvd_draw_indexed_indirect_args_t *cpu_args,
+                                          uint32_t mme_macro_idx)
+{
+    /* Mesa nvk_cmd_draw.c:5242-5310, clc597.h index buffer & MME indirect. */
+    uint32_t hw_topo = 0;
+    if (!pb || !to_c597_primitive_topology(prim, &hw_topo) ||
+        (index_bytes != 2 && index_bytes != 4) ||
+        !index_gpu_va || (index_gpu_va % index_bytes) != 0 || index_gpu_va >= (1ULL << 40) ||
+        !index_size_bytes || index_size_bytes > (1ULL << 40) - index_gpu_va ||
+        !indirect_gpu_va || (indirect_gpu_va & 3ULL) != 0 || indirect_gpu_va >= (1ULL << 40))
+        return false;
+
+    uint32_t hw_idx_type = (index_bytes == 2)
+        ? NVC597_SET_INDEX_BUFFER_E_INDEX_SIZE_TWO_BYTES
+        : NVC597_SET_INDEX_BUFFER_E_INDEX_SIZE_FOUR_BYTES;
+
+    if (!nvd_pushbuf_mthd1(pb, 0, NVC597_SET_PRIMITIVE_TOPOLOGY_CONTROL,
+            NVDEF(NVC597, SET_PRIMITIVE_TOPOLOGY_CONTROL, OVERRIDE, USE_SEPARATE_TOPOLOGY_STATE)) ||
+        !nvd_pushbuf_mthd1(pb, 0, NVC597_SET_PRIMITIVE_TOPOLOGY, hw_topo) ||
+        !emit_address(pb, NVC597_SET_INDEX_BUFFER_A, index_gpu_va) ||
+        !emit_address(pb, NVC597_SET_INDEX_BUFFER_SIZE_A, index_size_bytes) ||
+        !nvd_pushbuf_mthd1(pb, 0, NVC597_SET_INDEX_BUFFER_E, hw_idx_type))
+        return false;
+
+    if (cpu_args) {
+        if (cpu_args->index_count == 0 || cpu_args->instance_count == 0)
+            return true;
+        return nvd_pushbuf_mthd1(pb, 0, NVC597_SET_GLOBAL_BASE_VERTEX_INDEX, (uint32_t)cpu_args->base_vertex) &&
+               nvd_pushbuf_mthd1(pb, 0, NVC597_SET_VERTEX_ID_BASE, (uint32_t)cpu_args->base_vertex) &&
+               nvd_pushbuf_mthd1(pb, 0, NVC597_SET_GLOBAL_BASE_INSTANCE_INDEX, cpu_args->base_instance) &&
+               nvd_pushbuf_mthd1(pb, 0, NVC597_SET_DRAW_CONTROL_A,
+                   NVDEF(NVC597, SET_DRAW_CONTROL_A, PRIMITIVE_ID, FIRST) |
+                   NVDEF(NVC597, SET_DRAW_CONTROL_A, INSTANCE_ID, FIRST) |
+                   NVDEF(NVC597, SET_DRAW_CONTROL_A, SPLIT_MODE, NORMAL_BEGIN_NORMAL_END) |
+                   NVDEF(NVC597, SET_DRAW_CONTROL_A, INSTANCE_ITERATE_ENABLE, TRUE)) &&
+               nvd_pushbuf_mthd1(pb, 0, NVC597_SET_DRAW_CONTROL_B, cpu_args->instance_count) &&
+               nvd_pushbuf_mthd1(pb, 0, NVC597_DRAW_INDEX_BUFFER_BEGIN_END_A, cpu_args->index_start) &&
+               nvd_pushbuf_mthd1(pb, 0, NVC597_DRAW_INDEX_BUFFER_BEGIN_END_B, cpu_args->index_count);
+    }
+
+    const uint32_t params[5] = {
+        (uint32_t)(indirect_gpu_va >> 32),
+        (uint32_t)indirect_gpu_va,
+        1U,
+        0U,
+        (uint32_t)sizeof(nvd_draw_indexed_indirect_args_t),
+    };
+    return nvd_pushbuf_one_inc(pb, 0, NVC597_CALL_MME_MACRO(mme_macro_idx), params, 5);
 }
 
 static bool

@@ -656,6 +656,83 @@ static int checkSurfacePlanes(id<MTLDevice> device, id<MTLCommandQueue> queue)
     return 0;
 }
 
+static int checkMRTClearAndDepthPass(id<MTLDevice> device, id<MTLCommandQueue> queue)
+{
+    /* Verify 4-target MRT clear with heterogeneous renderable color formats
+     * (RGBA8Unorm, BGRA8Unorm, RGBA16Float, R32Float) + Depth32Float_Stencil8. */
+    enum { W = 16, H = 8 };
+    const MTLPixelFormat fmts[4] = {
+        MTLPixelFormatRGBA8Unorm, MTLPixelFormatBGRA8Unorm,
+        MTLPixelFormatRGBA16Float, MTLPixelFormatR32Float,
+    };
+    const MTLClearColor clears[4] = {
+        MTLClearColorMake(1, 0, 0, 1),
+        MTLClearColorMake(0, 1, 0, 1),
+        MTLClearColorMake(0.5, 0.25, 0.75, 1),
+        MTLClearColorMake(0.625, 0, 0, 1),
+    };
+    id<MTLTexture> rts[4];
+    MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
+    for (unsigned i = 0; i < 4; i++) {
+        MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:fmts[i]
+            width:W height:H mipmapped:NO];
+        td.usage = MTLTextureUsageRenderTarget;
+        td.storageMode = MTLStorageModeShared;
+        rts[i] = [device newTextureWithDescriptor:td];
+        REQUIRE(rts[i], "FAIL: MRT color target %u creation\n", i);
+        pass.colorAttachments[i].texture = rts[i];
+        pass.colorAttachments[i].loadAction = MTLLoadActionClear;
+        pass.colorAttachments[i].storeAction = MTLStoreActionStore;
+        pass.colorAttachments[i].clearColor = clears[i];
+    }
+    MTLTextureDescriptor *dsd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatDepth32Float_Stencil8
+        width:W height:H mipmapped:NO];
+    dsd.usage = MTLTextureUsageRenderTarget;
+    dsd.storageMode = MTLStorageModePrivate;
+    id<MTLTexture> ds = [device newTextureWithDescriptor:dsd];
+    REQUIRE(ds, "FAIL: MRT depth/stencil target creation\n");
+    pass.depthAttachment.texture = ds;
+    pass.depthAttachment.loadAction = MTLLoadActionClear;
+    pass.depthAttachment.storeAction = MTLStoreActionDontCare;
+    pass.depthAttachment.clearDepth = 1.0;
+    pass.stencilAttachment.texture = ds;
+    pass.stencilAttachment.loadAction = MTLLoadActionClear;
+    pass.stencilAttachment.storeAction = MTLStoreActionDontCare;
+    pass.stencilAttachment.clearStencil = 0;
+
+    id<MTLCommandBuffer> cmd = [queue commandBuffer];
+    id<MTLRenderCommandEncoder> enc = [cmd renderCommandEncoderWithDescriptor:pass];
+    REQUIRE(enc, "FAIL: MRT+DS render encoder\n");
+    [enc endEncoding];
+    [cmd commit];
+    [cmd waitUntilCompleted];
+    REQUIRE(cmd.status == MTLCommandBufferStatusCompleted, "FAIL: MRT+DS clear commit: %s\n",
+            cmd.error.localizedDescription.UTF8String ?: "unknown");
+
+    uint8_t px0[4] = {0}, px1[4] = {0};
+    float px3 = 0.0f;
+    [rts[0] getBytes:px0 bytesPerRow:4 fromRegion:MTLRegionMake2D(0, 0, 1, 1) mipmapLevel:0];
+    [rts[1] getBytes:px1 bytesPerRow:4 fromRegion:MTLRegionMake2D(0, 0, 1, 1) mipmapLevel:0];
+    [rts[3] getBytes:&px3 bytesPerRow:4 fromRegion:MTLRegionMake2D(0, 0, 1, 1) mipmapLevel:0];
+    REQUIRE(px0[0] == 255 && px0[1] == 0 && px0[2] == 0 && px0[3] == 255 &&
+            px1[0] == 0 && px1[1] == 255 && px1[2] == 0 && px1[3] == 255 &&
+            px3 == 0.625f,
+            "FAIL: MRT readback mismatch (rt0=%u,%u,%u,%u rt1=%u,%u,%u,%u rt3=%f)\n",
+            px0[0], px0[1], px0[2], px0[3], px1[0], px1[1], px1[2], px1[3], px3);
+
+    /* Duplicate/aliased color targets in the same render pass must be rejected. */
+    MTLRenderPassDescriptor *dup = [pass copy];
+    dup.colorAttachments[2].texture = rts[0];
+    cmd = [queue commandBuffer];
+    enc = [cmd renderCommandEncoderWithDescriptor:dup];
+    [enc endEncoding];
+    [cmd commit];
+    REQUIRE(cmd.status == MTLCommandBufferStatusError, "FAIL: aliased MRT targets accepted\n");
+
+    puts("PASS: OFFLINE 4-target heterogeneous MRT + Depth32Float_Stencil8 clear & alias rejection");
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     if (argc != 3 || (strcmp(argv[1], "--offline") && strcmp(argv[1], "--live") &&
@@ -788,6 +865,8 @@ int main(int argc, char **argv)
         printf("PASS: %s C597 RGBA/BGRA clear, pixel readback, guards and rejected draws; submissions=2 timeouts=0\n",
             live ? "LIVE GPU" : "OFFLINE encoding/mock");
         if (!live) printf("GPU rendering NOT tested; WindowServer acceleration NOT tested\n");
+        if (!live && checkMRTClearAndDepthPass(device, queue))
+            return 1;
         if (!strcmp(argv[1], "--offline-iosurface") &&
             (checkIOSurfaceDescriptorMatrix(device, queue, bundle) || checkSurfaceFormats(device, queue, bundle) ||
              checkSurfacePlanes(device, queue)))

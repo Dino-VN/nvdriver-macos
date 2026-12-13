@@ -19,6 +19,13 @@
 @protocol NVDFragmentBindingSPI <MTLRenderCommandEncoder>
 - (void)setFragmentTexture:(id<MTLTexture>)texture atTextureIndex:(NSUInteger)textureIndex
               samplerState:(id<MTLSamplerState>)sampler atSamplerIndex:(NSUInteger)samplerIndex;
+- (nvd_depth_stencil_state_t)depthStencilHardwareState;
+- (nvd_visibility_query_t)visibilityQueryState;
+@end
+
+@protocol NVDExtendedSamplerSPI <MTLSamplerState>
+- (nvd_sampler_desc_ex_t)extendedSampler;
+- (BOOL)encodeTuringTSC:(uint32_t *)words;
 @end
 
 @protocol NVDTriangleDevice <MTLDevice>
@@ -145,6 +152,520 @@ static int checkVertexFetch(const nvd_rmapi_submission_record_t *record, id<MTLB
         i += count;
     }
     CHECK(draws == 2, "FAIL: expected two indexed draws\n");
+    return 0;
+}
+
+/* Comprehensive offline unit tests for Metal 3 direct graphics C597 emitters:
+ * 8-target MRT, extended formats, ZT depth/stencil + two-sided stencil,
+ * all 5 topologies, full TSC sampler fields, vertex-stage sampling,
+ * indirect draw/dispatch, and ZPASS_PIXEL_CNT64 visibility queries. */
+static int checkMetal3DirectGraphics(void *bundle, id<NVDTriangleDevice> device,
+                                     id<MTLCommandQueue> queue,
+                                     id<MTLRenderPipelineState> triPipeline,
+                                     id<MTLRenderPipelineState> fetchPSO,
+                                     id<MTLComputePipelineState> computePSO,
+                                     id<MTLBuffer> positions,
+                                     id<MTLBuffer> colorBuffer,
+                                     id<MTLBuffer> stream,
+                                     id<MTLBuffer> indices,
+                                     id<MTLTexture> primaryTarget,
+                                     id<MTLTexture> sampleTex)
+{
+    void (*pbInit)(nvd_pushbuf_t *, uint32_t *, size_t) = dlsym(bundle, "nvd_pushbuf_init");
+    bool (*emitMRTClear)(nvd_pushbuf_t *, const nvd_color_target_desc_t *, uint32_t,
+                         const nvd_zt_target_desc_t *, uint32_t, uint32_t) =
+        dlsym(bundle, "nvd_pushbuf_emit_3d_mrt_clear");
+    bool (*emitMRTDraw)(nvd_pushbuf_t *, const nvd_draw_mrt_desc_t *) =
+        dlsym(bundle, "nvd_pushbuf_emit_3d_draw_mrt");
+    bool (*emitDrawIndirect)(nvd_pushbuf_t *, nvd_primitive_type_t, uint64_t,
+                             const nvd_draw_indirect_args_t *, uint32_t) =
+        dlsym(bundle, "nvd_pushbuf_emit_3d_draw_indirect");
+    bool (*emitDrawIndexedIndirect)(nvd_pushbuf_t *, nvd_primitive_type_t, uint64_t, uint64_t,
+                                    uint32_t, uint64_t, const nvd_draw_indexed_indirect_args_t *, uint32_t) =
+        dlsym(bundle, "nvd_pushbuf_emit_3d_draw_indexed_indirect");
+    bool (*encodeSamplerEx)(const nvd_sampler_desc_ex_t *, uint32_t *) =
+        dlsym(bundle, "nvd_encode_sampler_ex");
+    uint32_t (*nilColorAny)(uint32_t) = dlsym(bundle, "nvd_nil_color_target_any");
+    uint32_t (*nilColorBytes)(uint32_t) = dlsym(bundle, "nvd_color_texel_bytes");
+    uint32_t (*nilZtFormat)(uint32_t) = dlsym(bundle, "nvd_nil_zt_format");
+    uint32_t (*nilZtBytes)(uint32_t) = dlsym(bundle, "nvd_nil_zt_texel_bytes");
+    size_t (*records)(const nvd_backend_t *, nvd_rmapi_submission_record_t *, size_t) =
+        dlsym(bundle, "nvd_rmapi_backend_get_submissions");
+    const void *(*map)(const nvd_backend_t *, uint64_t, size_t) =
+        dlsym(bundle, "nvd_rmapi_backend_gpu_va_to_cpu");
+    void (*qmdDecode)(const nvd_turing_qmd_t *, nvd_turing_qmd_decoded_t *) =
+        dlsym(bundle, "nvd_turing_qmd_decode");
+    CHECK(pbInit && emitMRTClear && emitMRTDraw && emitDrawIndirect && emitDrawIndexedIndirect &&
+          encodeSamplerEx && nilColorAny && nilColorBytes && nilZtFormat && nilZtBytes &&
+          records && map && qmdDecode, "FAIL: missing Metal 3 graphics symbols\n");
+
+    /* 1. Extended renderable color formats + depth/stencil formats via Mesa nil. */
+    const struct { MTLPixelFormat fmt; uint32_t bpp; } colorFormats[] = {
+        { MTLPixelFormatRGBA8Unorm, 4 }, { MTLPixelFormatRGBA8Unorm_sRGB, 4 },
+        { MTLPixelFormatBGRA8Unorm, 4 }, { MTLPixelFormatBGRA8Unorm_sRGB, 4 },
+        { MTLPixelFormatRGBA16Float, 8 }, { MTLPixelFormatRGBA32Float, 16 },
+        { MTLPixelFormatRGB10A2Unorm, 4 }, { MTLPixelFormatRG11B10Float, 4 },
+        { MTLPixelFormatR8Unorm, 1 }, { MTLPixelFormatRG8Unorm, 2 },
+        { MTLPixelFormatR16Float, 2 }, { MTLPixelFormatRG16Float, 4 },
+        { MTLPixelFormatR32Float, 4 }, { MTLPixelFormatRG32Float, 8 },
+        { MTLPixelFormatR32Uint, 4 }, { MTLPixelFormatRGBA32Uint, 16 },
+    };
+    for (size_t i = 0; i < sizeof(colorFormats) / sizeof(colorFormats[0]); i++) {
+        CHECK(nilColorBytes((uint32_t)colorFormats[i].fmt) == colorFormats[i].bpp &&
+              nilColorAny((uint32_t)colorFormats[i].fmt) != 0,
+              "FAIL: extended color format %lu unsupported\n", (unsigned long)colorFormats[i].fmt);
+    }
+    const struct { MTLPixelFormat fmt; uint32_t hw; uint32_t bpp; } ztFormats[] = {
+        { MTLPixelFormatDepth16Unorm,          NVC597_SET_ZT_FORMAT_V_Z16,        2 },
+        { MTLPixelFormatDepth32Float,          NVC597_SET_ZT_FORMAT_V_ZF32,       4 },
+        { MTLPixelFormatDepth24Unorm_Stencil8, NVC597_SET_ZT_FORMAT_V_S8Z24,      4 },
+        { MTLPixelFormatDepth32Float_Stencil8, NVC597_SET_ZT_FORMAT_V_ZF32_X24S8, 8 },
+        { MTLPixelFormatStencil8,              NVC597_SET_ZT_FORMAT_V_S8,         1 },
+    };
+    for (size_t i = 0; i < sizeof(ztFormats) / sizeof(ztFormats[0]); i++) {
+        CHECK(nilZtFormat((uint32_t)ztFormats[i].fmt) == ztFormats[i].hw &&
+              nilZtBytes((uint32_t)ztFormats[i].fmt) == ztFormats[i].bpp,
+              "FAIL: ZT format %lu mismatch (got hw=0x%x bpp=%u)\n",
+              (unsigned long)ztFormats[i].fmt, nilZtFormat((uint32_t)ztFormats[i].fmt),
+              nilZtBytes((uint32_t)ztFormats[i].fmt));
+    }
+    puts("PASS: all 16 extended renderable color formats and 5 hardware depth/stencil ZT formats verified");
+
+    /* 2. 8-target MRT + ZT clear & draw pushbuffer word verification. */
+    uint32_t pbBuf[2048];
+    nvd_pushbuf_t pb;
+    pbInit(&pb, pbBuf, sizeof(pbBuf) / sizeof(pbBuf[0]));
+
+    const MTLPixelFormat mrtFmts[8] = {
+        MTLPixelFormatRGBA8Unorm, MTLPixelFormatBGRA8Unorm_sRGB,
+        MTLPixelFormatRGBA16Float, MTLPixelFormatRGBA32Float,
+        MTLPixelFormatRGB10A2Unorm, MTLPixelFormatRG11B10Float,
+        MTLPixelFormatR32Float, MTLPixelFormatRGBA32Uint,
+    };
+    nvd_color_target_desc_t mrt[8] = {0};
+    for (unsigned i = 0; i < 8; i++) {
+        uint32_t bpp = nilColorBytes((uint32_t)mrtFmts[i]);
+        uint32_t pitch = (64 * bpp + 127U) & ~127U;
+        mrt[i] = (nvd_color_target_desc_t){
+            .enabled = true,
+            .gpu_va = 0x10000000ULL + (uint64_t)i * 0x100000ULL,
+            .width = 64, .height = 64, .pitch = pitch,
+            .pixel_format = (uint32_t)mrtFmts[i],
+            .clear_enable = true,
+            .clear_color = { (float)i * 0.1f, 0.25f, 0.5f, 1.0f },
+        };
+    }
+    nvd_zt_target_desc_t zt = {
+        .enabled = true, .has_depth = true, .has_stencil = true,
+        .gpu_va = 0x20000000ULL, .width = 64, .height = 64, .row_stride_el = 64,
+        .pixel_format = (uint32_t)MTLPixelFormatDepth32Float_Stencil8,
+        .tile_y_log2 = 2, .layer_count = 1, .base_layer = 0, .array_stride_B = 65536,
+        .clear_depth = true, .clear_stencil = true, .clear_z = 0.75f, .clear_s = 0x5A,
+    };
+    CHECK(emitMRTClear(&pb, mrt, 8, &zt, 64, 64), "FAIL: emit 8-target MRT + ZT clear\n");
+
+    uint32_t mrtClearMask = 0;
+    BOOL sawZtClear = NO, sawZVal = NO, sawSVal = NO, sawCtSelect8 = NO, sawZtFormat = NO;
+    for (size_t at = 0; at < pb.count;) {
+        uint32_t hdr = pb.words[at++], cnt = (hdr >> 16) & 0x1fff, mthd = (hdr & 0x1fff) * 4;
+        CHECK(cnt && at + cnt <= pb.count, "FAIL: MRT clear packet\n");
+        for (unsigned j = 0; j < cnt; j++) {
+            uint32_t m = mthd + j * 4, v = pb.words[at + j];
+            if (m == NVC597_SET_CT_SELECT && NVVAL_GET(v, NVC597, SET_CT_SELECT, TARGET_COUNT) == 8 &&
+                NVVAL_GET(v, NVC597, SET_CT_SELECT, TARGET7) == 7)
+                sawCtSelect8 = YES;
+            if (m == NVC597_SET_ZT_FORMAT && v == NVC597_SET_ZT_FORMAT_V_ZF32_X24S8)
+                sawZtFormat = YES;
+            if (m == NVC597_SET_Z_CLEAR_VALUE && v == 0x3f400000U) sawZVal = YES; /* 0.75f */
+            if (m == NVC597_SET_STENCIL_CLEAR_VALUE && v == 0x5AU) sawSVal = YES;
+            if (m == NVC597_CLEAR_SURFACE) {
+                if (NVDEF_TEST(v, NVC597, CLEAR_SURFACE, R_ENABLE, ==, TRUE))
+                    mrtClearMask |= 1U << NVVAL_GET(v, NVC597, CLEAR_SURFACE, MRT_SELECT);
+                if (NVDEF_TEST(v, NVC597, CLEAR_SURFACE, Z_ENABLE, ==, TRUE) &&
+                    NVDEF_TEST(v, NVC597, CLEAR_SURFACE, STENCIL_ENABLE, ==, TRUE))
+                    sawZtClear = YES;
+            }
+        }
+        at += cnt;
+    }
+    CHECK(sawCtSelect8 && sawZtFormat && sawZVal && sawSVal && sawZtClear && mrtClearMask == 0xFFU,
+          "FAIL: MRT+ZT clear missing words (ct8=%d ztFmt=%d zVal=%d sVal=%d ztClr=%d mask=0x%x)\n",
+          sawCtSelect8, sawZtFormat, sawZVal, sawSVal, sawZtClear, mrtClearMask);
+
+    /* 3. Full MRT draw with per-target blend/write masks, two-sided stencil,
+     * depth test/write, all 5 topologies, and ZPASS_PIXEL_CNT64 visibility query. */
+    nvd_vertex_layout_t emptyLayout = {0};
+    nvd_vertex_fetch_t dummyFetch = { .layout = &emptyLayout, .zero_page = 0x30000000ULL };
+    nvd_render_state_t rstate = {
+        .viewport_count = 2,
+        .viewports = { {0, 0, 64, 64, 0, 1}, {4, 8, 32, 32, 0.1f, 0.9f} },
+        .scissor_count = 2,
+        .scissors = { {0, 0, 64, 64}, {4, 8, 32, 32} },
+        .front_ccw = true, .cull_back = true, .depth_clamp = true,
+        .depth_bias = 1.0f, .slope_scale = 2.0f, .bias_clamp = 0.5f,
+        .blend_color = { 0.1f, 0.2f, 0.3f, 0.4f },
+        .stencil_front = 0xAA, .stencil_back = 0x55,
+    };
+    nvd_depth_stencil_state_t dsState = {
+        .depth_test_enable = true, .depth_write_enable = true,
+        .depth_compare = NVD_CMP_LESS_EQUAL,
+        .stencil_test_enable = true,
+        .front = {
+            .compare = NVD_CMP_EQUAL, .fail_op = NVD_STENCIL_ZERO,
+            .depth_fail_op = NVD_STENCIL_INCREMENT_CLAMP, .pass_op = NVD_STENCIL_REPLACE,
+            .read_mask = 0xF0, .write_mask = 0x0F,
+        },
+        .back = {
+            .compare = NVD_CMP_NOT_EQUAL, .fail_op = NVD_STENCIL_INVERT,
+            .depth_fail_op = NVD_STENCIL_DECREMENT_WRAP, .pass_op = NVD_STENCIL_INCREMENT_WRAP,
+            .read_mask = 0xCC, .write_mask = 0x33,
+        },
+    };
+    nvd_draw_params_t dparams = { .first = 0, .count = 6, .instances = 2, .base_instance = 1 };
+    nvd_draw_mrt_desc_t mrtDraw = {
+        .color_target_count = 8,
+        .zt_target = zt,
+        .surface_width = 64, .surface_height = 64,
+        .vertex_header = 0x40000000ULL, .fragment_header = 0x40001000ULL,
+        .vertex_gprs = 16, .fragment_gprs = 24,
+        .vertex_cb0 = 0x40010000ULL, .fragment_cb0 = 0x40010100ULL,
+        .primitive_type = NVD_PRIM_TRIANGLE,
+        .draw = &dparams, .fetch = &dummyFetch,
+        .depth_stencil = &dsState, .state = &rstate,
+        .visibility = { .mode = NVD_VISIBILITY_COUNTING, .report_gpu_va = 0x50000010ULL },
+    };
+    memcpy(mrtDraw.color_targets, mrt, sizeof(mrt));
+    const nvd_blend_op_t ops[5] = {
+        NVD_BLEND_OP_ADD, NVD_BLEND_OP_SUBTRACT, NVD_BLEND_OP_REVERSE_SUBTRACT,
+        NVD_BLEND_OP_MIN, NVD_BLEND_OP_MAX,
+    };
+    for (unsigned i = 0; i < 8; i++) {
+        mrtDraw.blend[i] = (nvd_blend_target_state_t){
+            .enabled = (i % 2 == 0),
+            .rgb_op = ops[i % 5],
+            .alpha_op = ops[(i + 1) % 5],
+            .src_rgb = (i == 0) ? NVD_BLEND_FACTOR_SRC_ALPHA : NVD_BLEND_FACTOR_BLEND_COLOR,
+            .dst_rgb = (i == 0) ? NVD_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA : NVD_BLEND_FACTOR_SRC1_COLOR,
+            .src_alpha = NVD_BLEND_FACTOR_ONE,
+            .dst_alpha = NVD_BLEND_FACTOR_SRC_ALPHA_SATURATED,
+            .write_mask = (uint8_t)((i == 7) ? NVD_COLOR_WRITE_R : (NVD_COLOR_WRITE_ALL & ~(1U << (i & 3)))),
+        };
+    }
+
+    const nvd_primitive_type_t topologies[5] = {
+        NVD_PRIM_POINT, NVD_PRIM_LINE, NVD_PRIM_LINE_STRIP, NVD_PRIM_TRIANGLE, NVD_PRIM_TRIANGLE_STRIP,
+    };
+    const uint32_t expectedHwTopo[5] = {
+        NVC597_SET_PRIMITIVE_TOPOLOGY_V_POINTLIST,
+        NVC597_SET_PRIMITIVE_TOPOLOGY_V_LINELIST,
+        NVC597_SET_PRIMITIVE_TOPOLOGY_V_LINESTRIP,
+        NVC597_SET_PRIMITIVE_TOPOLOGY_V_TRIANGLELIST,
+        NVC597_SET_PRIMITIVE_TOPOLOGY_V_TRIANGLESTRIP,
+    };
+    const uint32_t topoCounts[5] = { 1, 2, 2, 3, 4 };
+    for (unsigned t = 0; t < 5; t++) {
+        dparams.count = topoCounts[t];
+        mrtDraw.primitive_type = topologies[t];
+        pbInit(&pb, pbBuf, sizeof(pbBuf) / sizeof(pbBuf[0]));
+        CHECK(emitMRTDraw(&pb, &mrtDraw), "FAIL: emitMRTDraw topology %u\n", t);
+
+        uint32_t regs[0x2000];
+        memset(regs, 0xff, sizeof(regs));
+        BOOL sawVisBegin = NO, sawVisClear = NO, sawVisEnd = NO, sawPointSize = NO;
+        for (size_t at = 0; at < pb.count;) {
+            uint32_t hdr = pb.words[at++], cnt = (hdr >> 16) & 0x1fff, mthd = (hdr & 0x1fff) * 4;
+            CHECK(cnt && at + cnt <= pb.count, "FAIL: MRT draw packet\n");
+            for (unsigned j = 0; j < cnt; j++) {
+                uint32_t m = mthd + j * 4, v = pb.words[at + j];
+                if (m / 4 < 0x2000) regs[m / 4] = v;
+                if (m == NVC597_CLEAR_REPORT_VALUE && v == NVC597_CLEAR_REPORT_VALUE_TYPE_ZPASS_PIXEL_CNT)
+                    sawVisClear = YES;
+                if (m == NVC597_SET_ZPASS_PIXEL_COUNT && v == 1) sawVisBegin = YES;
+                if (m == NVC597_SET_REPORT_SEMAPHORE_D &&
+                    NVDEF_TEST(v, NVC597, SET_REPORT_SEMAPHORE_D, REPORT, ==, ZPASS_PIXEL_CNT64) &&
+                    NVDEF_TEST(v, NVC597, SET_REPORT_SEMAPHORE_D, OPERATION, ==, REPORT_ONLY) &&
+                    NVDEF_TEST(v, NVC597, SET_REPORT_SEMAPHORE_D, STRUCTURE_SIZE, ==, FOUR_WORDS))
+                    sawVisEnd = YES;
+                if (m == NVC597_SET_POINT_SIZE && v == 0x3f800000U) sawPointSize = YES;
+            }
+            at += cnt;
+        }
+#define R(m) regs[(m) / 4]
+        CHECK(R(NVC597_SET_PRIMITIVE_TOPOLOGY) == expectedHwTopo[t], "FAIL: topology %u\n", t);
+        if (topologies[t] == NVD_PRIM_POINT)
+            CHECK(sawPointSize && R(NVC597_SET_POINT_SPRITE) == 1, "FAIL: point size/sprite\n");
+        CHECK(R(NVC597_SET_SINGLE_CT_WRITE_CONTROL) == 0 &&
+              R(NVC597_SET_CT_WRITE(7)) == 0x0001U &&
+              R(NVC597_SET_CT_WRITE(0)) == 0x1110U &&
+              R(NVC597_SET_BLEND(0)) == 1 && R(NVC597_SET_BLEND(1)) == 0 &&
+              R(NVC597_SET_BLEND(6)) == 1 && R(NVC597_SET_BLEND(7)) == 0 &&
+              R(NVC597_SET_BLEND_PER_TARGET_COLOR_OP(2)) == NVC597_SET_BLEND_PER_TARGET_COLOR_OP_V_OGL_FUNC_REVERSE_SUBTRACT &&
+              R(NVC597_SET_BLEND_PER_TARGET_COLOR_SOURCE_COEFF(2)) == NVC597_SET_BLEND_PER_TARGET_COLOR_SOURCE_COEFF_V_OGL_CONSTANT_COLOR &&
+              R(NVC597_SET_BLEND_PER_TARGET_COLOR_DEST_COEFF(2)) == NVC597_SET_BLEND_PER_TARGET_COLOR_DEST_COEFF_V_OGL_SRC1COLOR,
+              "FAIL: per-target blend/write mask words\n");
+        CHECK(R(NVC597_SET_DEPTH_TEST) == 1 && R(NVC597_SET_DEPTH_WRITE) == 1 &&
+              R(NVC597_SET_DEPTH_FUNC) == NVC597_SET_DEPTH_FUNC_V_OGL_LEQUAL &&
+              R(NVC597_SET_STENCIL_TEST) == 1 && R(NVC597_SET_TWO_SIDED_STENCIL_TEST) == 1 &&
+              R(NVC597_SET_STENCIL_OP_FAIL) == NVC597_SET_STENCIL_OP_FAIL_V_D3D_ZERO &&
+              R(NVC597_SET_STENCIL_OP_ZFAIL) == NVC597_SET_STENCIL_OP_ZFAIL_V_D3D_INCRSAT &&
+              R(NVC597_SET_STENCIL_OP_ZPASS) == NVC597_SET_STENCIL_OP_ZPASS_V_D3D_REPLACE &&
+              R(NVC597_SET_STENCIL_FUNC) == NVC597_SET_STENCIL_FUNC_V_OGL_EQUAL &&
+              R(NVC597_SET_STENCIL_FUNC_MASK) == 0xF0 && R(NVC597_SET_STENCIL_MASK) == 0x0F &&
+              R(NVC597_SET_STENCIL_FUNC_REF) == 0xAA &&
+              R(NVC597_SET_BACK_STENCIL_OP_FAIL) == NVC597_SET_BACK_STENCIL_OP_FAIL_V_D3D_INVERT &&
+              R(NVC597_SET_BACK_STENCIL_OP_ZFAIL) == NVC597_SET_BACK_STENCIL_OP_ZFAIL_V_D3D_DECR &&
+              R(NVC597_SET_BACK_STENCIL_OP_ZPASS) == NVC597_SET_BACK_STENCIL_OP_ZPASS_V_D3D_INCR &&
+              R(NVC597_SET_BACK_STENCIL_FUNC) == NVC597_SET_BACK_STENCIL_FUNC_V_OGL_NOTEQUAL &&
+              R(NVC597_SET_BACK_STENCIL_FUNC_MASK) == 0xCC && R(NVC597_SET_BACK_STENCIL_MASK) == 0x33 &&
+              R(NVC597_SET_BACK_STENCIL_FUNC_REF) == 0x55,
+              "FAIL: depth/two-sided stencil C597 words\n");
+        CHECK(sawVisClear && sawVisBegin && sawVisEnd &&
+              R(NVC597_SET_REPORT_SEMAPHORE_A) == 0 &&
+              R(NVC597_SET_REPORT_SEMAPHORE_B) == 0x50000010U &&
+              R(NVC597_SET_ZPASS_PIXEL_COUNT) == 0,
+              "FAIL: visibility ZPASS_PIXEL_CNT64 report words\n");
+#undef R
+    }
+    puts("PASS: 8-target MRT, per-target blend/write masks, ZT+two-sided stencil, all 5 topologies & ZPASS_PIXEL_CNT64");
+
+    /* 4. Pushbuf indirect draw emitters (CPU-args direct & GPU MME macro paths). */
+    pbInit(&pb, pbBuf, sizeof(pbBuf) / sizeof(pbBuf[0]));
+    nvd_draw_indirect_args_t indArgs = { .vertex_count = 6, .instance_count = 3, .vertex_start = 2, .base_instance = 5 };
+    CHECK(emitDrawIndirect(&pb, NVD_PRIM_LINE_STRIP, 0x60000000ULL, &indArgs, 1),
+          "FAIL: emitDrawIndirect CPU args\n");
+    CHECK(emitDrawIndirect(&pb, NVD_PRIM_TRIANGLE, 0x60000020ULL, NULL, 1),
+          "FAIL: emitDrawIndirect MME\n");
+    nvd_draw_indexed_indirect_args_t idxIndArgs = {
+        .index_count = 9, .instance_count = 2, .index_start = 3, .base_vertex = -2, .base_instance = 4
+    };
+    CHECK(emitDrawIndexedIndirect(&pb, NVD_PRIM_TRIANGLE_STRIP, 0x70000000ULL, 1024, 4,
+                                  0x60000040ULL, &idxIndArgs, 2),
+          "FAIL: emitDrawIndexedIndirect CPU args\n");
+    CHECK(emitDrawIndexedIndirect(&pb, NVD_PRIM_TRIANGLE, 0x70000000ULL, 1024, 2,
+                                  0x60000080ULL, NULL, 2),
+          "FAIL: emitDrawIndexedIndirect MME\n");
+    BOOL sawDirectLaunch = NO, sawIndexedLaunch = NO, sawMme1 = NO, sawMme2 = NO;
+    for (size_t at = 0; at < pb.count;) {
+        uint32_t hdr = pb.words[at++], op = hdr >> 29, cnt = (hdr >> 16) & 0x1fff, mthd = (hdr & 0x1fff) * 4;
+        if (mthd == NVC597_DRAW_VERTEX_ARRAY_BEGIN_END_B && pb.words[at] == 6) sawDirectLaunch = YES;
+        if (mthd == NVC597_DRAW_INDEX_BUFFER_BEGIN_END_B && pb.words[at] == 9) sawIndexedLaunch = YES;
+        if (op == NVD_PB_OP_ONE_INC && mthd == NVC597_CALL_MME_MACRO(1) && cnt == 5 &&
+            pb.words[at + 1] == 0x60000020U && pb.words[at + 4] == 16) sawMme1 = YES;
+        if (op == NVD_PB_OP_ONE_INC && mthd == NVC597_CALL_MME_MACRO(2) && cnt == 5 &&
+            pb.words[at + 1] == 0x60000080U && pb.words[at + 4] == 20) sawMme2 = YES;
+        at += cnt;
+    }
+    CHECK(sawDirectLaunch && sawIndexedLaunch && sawMme1 && sawMme2,
+          "FAIL: indirect draw pushbuf encoding (d=%d i=%d m1=%d m2=%d)\n",
+          sawDirectLaunch, sawIndexedLaunch, sawMme1, sawMme2);
+    puts("PASS: C597 direct/indexed indirect draw pushbufs (staged CPU args + Turing MME CALL_MME_MACRO)");
+
+    /* 5. Complete MTLSamplerDescriptor -> Turing TSC verification. */
+    MTLSamplerDescriptor *sd = [MTLSamplerDescriptor new];
+    sd.sAddressMode = MTLSamplerAddressModeClampToBorderColor;
+    sd.tAddressMode = MTLSamplerAddressModeMirrorRepeat;
+    sd.rAddressMode = MTLSamplerAddressModeClampToZero;
+    sd.minFilter = MTLSamplerMinMagFilterLinear;
+    sd.magFilter = MTLSamplerMinMagFilterNearest;
+    sd.mipFilter = MTLSamplerMipFilterLinear;
+    sd.lodMinClamp = 1.5f;
+    sd.lodMaxClamp = 7.25f;
+    sd.maxAnisotropy = 12;
+    sd.compareFunction = MTLCompareFunctionLessEqual;
+    sd.borderColor = MTLSamplerBorderColorOpaqueWhite;
+    sd.normalizedCoordinates = YES;
+    sd.supportArgumentBuffers = YES;
+    id<NVDExtendedSamplerSPI> fullSampler = (id)[device newSamplerStateWithDescriptor:sd];
+    CHECK(fullSampler && fullSampler.gpuResourceID._impl != 0, "FAIL: full MTLSamplerState creation\n");
+    uint32_t tsc[8] = {0};
+    CHECK([fullSampler encodeTuringTSC:tsc], "FAIL: encodeTuringTSC\n");
+    CHECK(NVVAL_GET(tsc[0], NV9097, TEXSAMP0, ADDRESS_U) == NV9097_TEXSAMP0_ADDRESS_U_BORDER &&
+          NVVAL_GET(tsc[0], NV9097, TEXSAMP0, ADDRESS_V) == NV9097_TEXSAMP0_ADDRESS_V_MIRROR &&
+          NVVAL_GET(tsc[0], NV9097, TEXSAMP0, ADDRESS_P) == NV9097_TEXSAMP0_ADDRESS_P_BORDER &&
+          NVVAL_GET(tsc[0], NV9097, TEXSAMP0, DEPTH_COMPARE) == 1 &&
+          NVVAL_GET(tsc[0], NV9097, TEXSAMP0, DEPTH_COMPARE_FUNC) == NV9097_TEXSAMP0_DEPTH_COMPARE_FUNC_ZC_LEQUAL &&
+          NVVAL_GET(tsc[0], NV9097, TEXSAMP0, MAX_ANISOTROPY) == NV9097_TEXSAMP0_MAX_ANISOTROPY_ANISO_12_TO_1 &&
+          NVDEF_TEST(tsc[1], NV9097, TEXSAMP1, MIN_FILTER, ==, MIN_ANISO) &&
+          NVDEF_TEST(tsc[1], NV9097, TEXSAMP1, MAG_FILTER, ==, MAG_POINT) &&
+          NVDEF_TEST(tsc[1], NV9097, TEXSAMP1, MIP_FILTER, ==, MIP_LINEAR) &&
+          NVVAL_GET(tsc[2], NV9097, TEXSAMP2, MIN_LOD_CLAMP) == 0x180U && /* 1.5 * 256 */
+          NVVAL_GET(tsc[2], NV9097, TEXSAMP2, MAX_LOD_CLAMP) == 0x740U && /* 7.25 * 256 */
+          NVVAL_GET(tsc[2], NV9097, TEXSAMP2, S_R_G_B_BORDER_COLOR_R) == 0xFFU &&
+          NVVAL_GET(tsc[3], NV9097, TEXSAMP3, S_R_G_B_BORDER_COLOR_G) == 0xFFU &&
+          NVVAL_GET(tsc[3], NV9097, TEXSAMP3, S_R_G_B_BORDER_COLOR_B) == 0xFFU &&
+          tsc[4] == 0x3f800000U && tsc[7] == 0x3f800000U,
+          "FAIL: full TSC words mismatch (w0=0x%08x w1=0x%08x w2=0x%08x w3=0x%08x w4=0x%08x w7=0x%08x)\n",
+          tsc[0], tsc[1], tsc[2], tsc[3], tsc[4], tsc[7]);
+    /* ClampToZero without ClampToBorderColor forces transparent black {0,0,0,0}. */
+    sd.sAddressMode = sd.tAddressMode = sd.rAddressMode = MTLSamplerAddressModeClampToZero;
+    sd.borderColor = MTLSamplerBorderColorOpaqueWhite;
+    sd.compareFunction = MTLCompareFunctionNever;
+    sd.mipFilter = MTLSamplerMipFilterNearest;
+    id<NVDExtendedSamplerSPI> zeroSampler = (id)[device newSamplerStateWithDescriptor:sd];
+    CHECK(zeroSampler && [zeroSampler encodeTuringTSC:tsc] &&
+          NVVAL_GET(tsc[0], NV9097, TEXSAMP0, DEPTH_COMPARE) == 0 &&
+          NVDEF_TEST(tsc[1], NV9097, TEXSAMP1, MIP_FILTER, ==, MIP_POINT) &&
+          tsc[4] == 0 && tsc[5] == 0 && tsc[6] == 0 && tsc[7] == 0,
+          "FAIL: ClampToZero TSC border override\n");
+    puts("PASS: complete MTLSamplerDescriptor -> Turing TSC (mip, LOD clamps, aniso, depth compare, border, ClampToZero)");
+
+    /* 6. End-to-end Metal API tests: depth/stencil pass, vertex-stage textures,
+     * visibility query mode, indirect draw/indexed draw, and indirect compute dispatch. */
+    MTLTextureDescriptor *dsTexDesc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatDepth32Float_Stencil8
+        width:primaryTarget.width height:primaryTarget.height mipmapped:NO];
+    dsTexDesc.usage = MTLTextureUsageRenderTarget;
+    dsTexDesc.storageMode = MTLStorageModePrivate;
+    id<MTLTexture> dsTex = [device newTextureWithDescriptor:dsTexDesc];
+    CHECK(dsTex && dsTex.pixelFormat == MTLPixelFormatDepth32Float_Stencil8, "FAIL: Depth32Float_Stencil8 target\n");
+
+    MTLTextureDescriptor *ds24Desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatDepth24Unorm_Stencil8
+        width:32 height:32 mipmapped:NO];
+    ds24Desc.usage = MTLTextureUsageRenderTarget;
+    ds24Desc.storageMode = MTLStorageModePrivate;
+    CHECK([device newTextureWithDescriptor:ds24Desc], "FAIL: Depth24Unorm_Stencil8 texture\n");
+
+    /* Verify MSAA, 2DArray, 3D, Cube, CubeArray NIL layout texture creation. */
+    MTLTextureDescriptor *msaaDesc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+        width:32 height:32 mipmapped:NO];
+    msaaDesc.textureType = MTLTextureType2DMultisample;
+    msaaDesc.sampleCount = 4;
+    msaaDesc.storageMode = MTLStorageModePrivate;
+    MTLTextureDescriptor *cubeDesc = [MTLTextureDescriptor textureCubeDescriptorWithPixelFormat:MTLPixelFormatRGBA16Float
+        size:32 mipmapped:YES];
+    MTLTextureDescriptor *arrDesc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRG11B10Float
+        width:32 height:32 mipmapped:NO];
+    arrDesc.textureType = MTLTextureType2DArray;
+    arrDesc.arrayLength = 4;
+    CHECK([device newTextureWithDescriptor:msaaDesc] && [device newTextureWithDescriptor:cubeDesc] &&
+          [device newTextureWithDescriptor:arrDesc], "FAIL: MSAA/Cube/2DArray texture creation\n");
+
+    id<MTLBuffer> visBuf = [device newBufferWithLength:64 options:MTLResourceStorageModeShared];
+    MTLDrawPrimitivesIndirectArguments drawArgs = { .vertexCount = 3, .instanceCount = 2, .vertexStart = 0, .baseInstance = 1 };
+    MTLDrawIndexedPrimitivesIndirectArguments idxArgs = { .indexCount = 3, .instanceCount = 1, .indexStart = 1, .baseVertex = 0, .baseInstance = 0 };
+    MTLDispatchThreadgroupsIndirectArguments dispArgs = { .threadgroupsPerGrid = { 3, 2, 1 } };
+    id<MTLBuffer> drawIndBuf = [device newBufferWithBytes:&drawArgs length:sizeof(drawArgs) options:MTLResourceStorageModeShared];
+    id<MTLBuffer> idxIndBuf = [device newBufferWithBytes:&idxArgs length:sizeof(idxArgs) options:MTLResourceStorageModeShared];
+    id<MTLBuffer> dispIndBuf = [device newBufferWithBytes:&dispArgs length:sizeof(dispArgs) options:MTLResourceStorageModeShared];
+    CHECK(visBuf && drawIndBuf && idxIndBuf && dispIndBuf, "FAIL: indirect/visibility buffers\n");
+
+    MTLRenderPassDescriptor *dsPass = [MTLRenderPassDescriptor renderPassDescriptor];
+    dsPass.colorAttachments[0].texture = primaryTarget;
+    dsPass.colorAttachments[0].loadAction = MTLLoadActionClear;
+    dsPass.colorAttachments[0].storeAction = MTLStoreActionStore;
+    dsPass.depthAttachment.texture = dsTex;
+    dsPass.depthAttachment.loadAction = MTLLoadActionClear;
+    dsPass.depthAttachment.storeAction = MTLStoreActionStore;
+    dsPass.depthAttachment.clearDepth = 0.5;
+    dsPass.stencilAttachment.texture = dsTex;
+    dsPass.stencilAttachment.loadAction = MTLLoadActionClear;
+    dsPass.stencilAttachment.storeAction = MTLStoreActionStore;
+    dsPass.stencilAttachment.clearStencil = 7;
+    dsPass.visibilityResultBuffer = visBuf;
+
+    MTLDepthStencilDescriptor *dsDesc = [MTLDepthStencilDescriptor new];
+    dsDesc.depthCompareFunction = MTLCompareFunctionLess;
+    dsDesc.depthWriteEnabled = YES;
+    dsDesc.frontFaceStencil.stencilCompareFunction = MTLCompareFunctionEqual;
+    dsDesc.frontFaceStencil.depthStencilPassOperation = MTLStencilOperationReplace;
+    dsDesc.frontFaceStencil.readMask = 0xAA;
+    dsDesc.frontFaceStencil.writeMask = 0x55;
+    dsDesc.backFaceStencil.stencilCompareFunction = MTLCompareFunctionGreater;
+    dsDesc.backFaceStencil.stencilFailureOperation = MTLStencilOperationInvert;
+    id<MTLDepthStencilState> dsObj = [device newDepthStencilStateWithDescriptor:dsDesc];
+    CHECK(dsObj, "FAIL: depth/stencil object\n");
+
+    size_t beforeSubs = records(device.backend, NULL, 0);
+    id<MTLCommandBuffer> cmd = [queue commandBuffer];
+    id<MTLRenderCommandEncoder> enc = [cmd renderCommandEncoderWithDescriptor:dsPass];
+    CHECK(enc, "FAIL: depth/stencil render encoder\n");
+    [enc setRenderPipelineState:triPipeline];
+    [enc setDepthStencilState:dsObj];
+    [enc setVisibilityResultMode:MTLVisibilityResultModeCounting offset:16];
+    nvd_depth_stencil_state_t encDS = [(id<NVDFragmentBindingSPI>)enc depthStencilHardwareState];
+    nvd_visibility_query_t encVis = [(id<NVDFragmentBindingSPI>)enc visibilityQueryState];
+    CHECK(encDS.depth_test_enable && encDS.depth_write_enable && encDS.depth_compare == NVD_CMP_LESS &&
+          encDS.stencil_test_enable && encDS.front.compare == NVD_CMP_EQUAL &&
+          encDS.front.read_mask == 0xAA && encDS.front.write_mask == 0x55 &&
+          encDS.back.compare == NVD_CMP_GREATER && encDS.back.fail_op == NVD_STENCIL_INVERT &&
+          encVis.mode == NVD_VISIBILITY_COUNTING && encVis.report_gpu_va == visBuf.gpuAddress + 16,
+          "FAIL: encoder depth/stencil or visibility state snapshot\n");
+    /* Bind vertex-stage texture & sampler at slot 3 and draw via indirect buffer! */
+    [enc setVertexTexture:sampleTex atIndex:3];
+    [enc setVertexSamplerState:fullSampler atIndex:3];
+    [enc setVertexBuffer:positions offset:0 atIndex:0];
+    [enc setFragmentBuffer:colorBuffer offset:0 atIndex:0];
+    [enc drawPrimitives:MTLPrimitiveTypeTriangle indirectBuffer:drawIndBuf indirectBufferOffset:0];
+    /* Also test indexed indirect draw on fetchPSO. */
+    [enc setRenderPipelineState:fetchPSO];
+    [enc setVertexBuffer:stream offset:4 atIndex:5];
+    [enc drawIndexedPrimitives:MTLPrimitiveTypeTriangle indexType:MTLIndexTypeUInt16
+                   indexBuffer:indices indexBufferOffset:0
+                indirectBuffer:idxIndBuf indirectBufferOffset:0];
+    [enc endEncoding];
+
+    /* Test indirect compute dispatch in the same command buffer! */
+    id<MTLComputeCommandEncoder> comp = [cmd computeCommandEncoder];
+    [comp setComputePipelineState:computePSO];
+    [comp setBuffer:colorBuffer offset:0 atIndex:0];
+    [comp dispatchThreadgroupsWithIndirectBuffer:dispIndBuf indirectBufferOffset:0
+                           threadsPerThreadgroup:MTLSizeMake(4, 1, 1)];
+    [comp endEncoding];
+    [cmd commit];
+    [cmd waitUntilCompleted];
+    CHECK(cmd.status == MTLCommandBufferStatusCompleted, "FAIL: M3 indirect+DS+VS-tex commit: %s\n",
+          cmd.error.localizedDescription.UTF8String ?: "unknown");
+
+    nvd_rmapi_submission_record_t *subs = calloc(NVD_RMAPI_MAX_SUBMISSIONS, sizeof(*subs));
+    size_t afterSubs = records(device.backend, subs, NVD_RMAPI_MAX_SUBMISSIONS);
+    CHECK(subs && afterSubs == beforeSubs + 1 && subs[beforeSubs].dispatch_count == 1,
+          "FAIL: expected indirect draw+compute submission\n");
+    /* Verify indirect compute dispatch grid (3,2,1) & block (4,1,1) made it into the QMD! */
+    const nvd_rmapi_dispatch_record_t *dr = &subs[beforeSubs].dispatches[0];
+    nvd_turing_qmd_decoded_t qdec = {0};
+    qmdDecode(&dr->qmd, &qdec);
+    CHECK(qdec.grid_dim[0] == 3 && qdec.grid_dim[1] == 2 && qdec.grid_dim[2] == 1 &&
+          qdec.block_dim[0] == 4 && qdec.block_dim[1] == 1 && qdec.block_dim[2] == 1,
+          "FAIL: indirect compute QMD grid/block mismatch (%ux%ux%u / %ux%ux%u)\n",
+          qdec.grid_dim[0], qdec.grid_dim[1], qdec.grid_dim[2],
+          qdec.block_dim[0], qdec.block_dim[1], qdec.block_dim[2]);
+    /* Verify vertex-stage texture & sampler at slot 3 reached the C597 TIC/TSC pool! */
+    BOOL sawVsPool = NO;
+    const nvd_rmapi_submission_record_t *srec = &subs[beforeSubs];
+    for (size_t at = 0; at < srec->pb_dword_count;) {
+        uint32_t hdr = srec->pb_dwords[at++], cnt = (hdr >> 16) & 0x1fff, mthd = (hdr & 0x1fff) * 4;
+        if ((hdr >> 29) == NVD_PB_OP_IMMD) continue;
+        if (((hdr >> 13) & 7) == 0 && mthd == NVC597_SET_TEX_HEADER_POOL_A && cnt == 3) {
+            uint64_t va = ((uint64_t)srec->pb_dwords[at] << 32) | srec->pb_dwords[at + 1];
+            uint32_t limit = srec->pb_dwords[at + 2];
+            if (limit >= NVD_AIR_SAMPLE_POOL_INDEX + 3) {
+                const uint32_t *tic = map(device.backend, va + 32 * (NVD_AIR_SAMPLE_POOL_INDEX + 3), 32);
+                if (tic && (tic[0] | tic[1] | tic[2])) sawVsPool = YES;
+            }
+        }
+        at += cnt;
+    }
+    free(subs);
+    CHECK(sawVsPool, "FAIL: vertex-stage texture(3) missing from C597 TIC pool\n");
+
+    /* Verify invalid indirect offsets/misalignment are atomically rejected. */
+    cmd = [queue commandBuffer];
+    enc = [cmd renderCommandEncoderWithDescriptor:dsPass];
+    [enc setRenderPipelineState:triPipeline];
+    [enc drawPrimitives:MTLPrimitiveTypeTriangle indirectBuffer:drawIndBuf indirectBufferOffset:2];
+    [enc endEncoding];
+    [cmd commit];
+    CHECK(cmd.status == MTLCommandBufferStatusError, "FAIL: misaligned indirect draw accepted\n");
+
+    cmd = [queue commandBuffer];
+    comp = [cmd computeCommandEncoder];
+    [comp setComputePipelineState:computePSO];
+    [comp dispatchThreadgroupsWithIndirectBuffer:dispIndBuf indirectBufferOffset:2
+                           threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
+    [comp endEncoding];
+    [cmd commit];
+    CHECK(cmd.status == MTLCommandBufferStatusError, "FAIL: misaligned indirect dispatch accepted\n");
+
+    puts("PASS: Metal 3 depth/stencil pass, vertex-stage TIC/TSC sampling, visibility mode & indirect draw/dispatch");
     return 0;
 }
 
@@ -430,6 +951,7 @@ int main(int argc, char **argv) {
                  options:nil error:&error];
             id<MTLComputePipelineState> state = [device newComputePipelineStateWithFunction:
                 [compute newFunctionWithName:@"write_one"] error:&error];
+            id<MTLComputePipelineState> writeOneState = state;
             CHECK(state, "FAIL: wrap shader %s\n", error.localizedDescription.UTF8String);
             command = [queue commandBuffer];
             id<MTLComputeCommandEncoder> dispatch = [command computeCommandEncoder];
@@ -730,6 +1252,13 @@ int main(int argc, char **argv) {
                       "FAIL: invalid indexed draw %u reached submission\n", invalid);
             }
             puts("PASS: stage_in C597 attribute and stream words, UInt16/UInt32 indexed draws, offsets and bounds");
+
+            pipelineDesc.fragmentFunction = [library newFunctionWithName:@"tri_fragment"];
+            id<MTLRenderPipelineState> simpleTri = [device newRenderPipelineStateWithDescriptor:pipelineDesc error:&error];
+            CHECK(simpleTri, "FAIL: simpleTri PSO %s\n", error.localizedDescription.UTF8String);
+            if (checkMetal3DirectGraphics(bundle, device, queue, simpleTri, fetchPSO, writeOneState,
+                                          positions, colorBuffer, stream, indices, texture, first))
+                return 1;
         }
         return 0;
     }

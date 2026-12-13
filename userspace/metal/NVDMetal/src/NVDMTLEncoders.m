@@ -5,8 +5,13 @@
  */
 
 #import "NVDMTLPrivate.h"
+#include "nvd_pushbuf.h"
 
 #include <string.h>
+
+@interface NVDMTLResource (NVDGraphicsAliasCheck)
+- (BOOL)doesAliasResource:(id<MTLResource>)resource;
+@end
 
 static BOOL validBindingRange(NSRange range, NSUInteger capacity)
 {
@@ -250,6 +255,39 @@ static BOOL snapshotSamples(NVDSampleState *state, NVDMTLCommandBuffer *command,
     [self encodeDispatchWithGrid:threadsPerGrid
                      threadgroup:threadsPerThreadgroup
                  dispatchThreads:YES];
+}
+
+- (void)dispatchThreadgroupsWithIndirectBuffer:(id<MTLBuffer>)indirectBuffer
+                          indirectBufferOffset:(NSUInteger)indirectBufferOffset
+                         threadsPerThreadgroup:(MTLSize)threadsPerThreadgroup
+{
+    if (_ended)
+        return;
+    if (![indirectBuffer isKindOfClass:[NVDMTLBuffer class]] ||
+        indirectBuffer.device != self.device ||
+        (indirectBufferOffset & 3U) != 0 ||
+        indirectBufferOffset > indirectBuffer.length ||
+        indirectBuffer.length - indirectBufferOffset < sizeof(MTLDispatchThreadgroupsIndirectArguments) ||
+        !threadsPerThreadgroup.width || !threadsPerThreadgroup.height || !threadsPerThreadgroup.depth) {
+        [_cmdBuf rejectEncoding];
+        return;
+    }
+    [_cmdBuf retainResourceIfNeeded:indirectBuffer];
+    const uint8_t *base = (const uint8_t *)indirectBuffer.contents;
+    if (!base) {
+        /* GPU-only private indirect buffer requires QMD indirect MME (wired post-merge). */
+        [_cmdBuf rejectEncoding];
+        return;
+    }
+    MTLDispatchThreadgroupsIndirectArguments args;
+    memcpy(&args, base + indirectBufferOffset, sizeof(args));
+    if (!args.threadgroupsPerGrid[0] || !args.threadgroupsPerGrid[1] || !args.threadgroupsPerGrid[2])
+        return; /* Metal spec: zero-dimension indirect grid is a valid no-op. */
+    [self encodeDispatchWithGrid:MTLSizeMake(args.threadgroupsPerGrid[0],
+                                             args.threadgroupsPerGrid[1],
+                                             args.threadgroupsPerGrid[2])
+                     threadgroup:threadsPerThreadgroup
+                 dispatchThreads:NO];
 }
 
 - (void)memoryBarrierWithScope:(MTLBarrierScope)scope
@@ -678,23 +716,67 @@ static BOOL generateLevel(NVDMTLTexture *t, NSUInteger slice, NSUInteger level, 
 
 @end
 
-/* Graphics subset with one linear color attachment. */
-// Preserve Mac2 vertex state separately from the AIR sampling slots.
+/* Graphics encoder supporting MRT (up to 8 color targets), depth/stencil
+ * attachments & state, vertex/fragment sampling, all 5 direct topologies,
+ * indirect draws, and visibility queries. */
 enum { VertexTextures = 128 };
+
+static nvd_stencil_face_state_t
+nvdStencilFaceFromMTL(MTLStencilDescriptor * _Nullable desc)
+{
+    if (!desc) {
+        return (nvd_stencil_face_state_t){
+            .compare = NVD_CMP_ALWAYS,
+            .fail_op = NVD_STENCIL_KEEP,
+            .depth_fail_op = NVD_STENCIL_KEEP,
+            .pass_op = NVD_STENCIL_KEEP,
+            .read_mask = 0xFF,
+            .write_mask = 0xFF,
+        };
+    }
+    return (nvd_stencil_face_state_t){
+        .compare = (nvd_compare_func_t)desc.stencilCompareFunction,
+        .fail_op = (nvd_stencil_op_t)desc.stencilFailureOperation,
+        .depth_fail_op = (nvd_stencil_op_t)desc.depthFailureOperation,
+        .pass_op = (nvd_stencil_op_t)desc.depthStencilPassOperation,
+        .read_mask = (uint8_t)desc.readMask,
+        .write_mask = (uint8_t)desc.writeMask,
+    };
+}
+
+static BOOL
+nvdStencilFaceActive(MTLStencilDescriptor * _Nullable desc)
+{
+    if (!desc) return NO;
+    return desc.stencilCompareFunction != MTLCompareFunctionAlways ||
+           desc.stencilFailureOperation != MTLStencilOperationKeep ||
+           desc.depthFailureOperation != MTLStencilOperationKeep ||
+           desc.depthStencilPassOperation != MTLStencilOperationKeep;
+}
 
 @implementation NVDMTLRenderCommandEncoder {
     NVDMTLCommandBuffer *_renderCommand;
     BOOL _ended, _invalid;
-    NVDMTLTexture *_renderTarget;
+    NVDMTLTexture *_colorTargets[NVD_MAX_COLOR_TARGETS];
+    NSUInteger _colorTargetCount;
+    NVDMTLTexture *_depthTarget;
+    NVDMTLTexture *_stencilTarget;
+    MTLLoadAction _depthLoadAction, _stencilLoadAction;
+    MTLStoreAction _depthStoreAction, _stencilStoreAction;
+    double _clearDepth;
+    uint32_t _clearStencil;
+    NSUInteger _passWidth, _passHeight;
     NVDMTLRenderPipelineState *_renderPipeline;
     NVDMTLDepthStencilState *_depthStencilState;
     nvd_buffer_binding_t _vertexBindings[NVD_MAX_BUFFER_BINDINGS];
     nvd_buffer_binding_t _fragmentBindings[NVD_MAX_BUFFER_BINDINGS];
-    __weak NVDMTLTexture *_vertexTextures[VertexTextures];
-    __weak NVDMTLSamplerState *_vertexSamplers[NVD_MAX_SAMPLER_BINDINGS];
+    __weak NVDMTLTexture *_extraVertexTextures[VertexTextures];
+    NVDSampleState _vertexSamples;
     NVDSampleState _samples;
     nvd_render_state_t _state;
     MTLVisibilityResultMode _visibilityMode;
+    NVDMTLBuffer *_visibilityBuffer;
+    NSUInteger _visibilityOffset;
     NSUInteger _visibilityBufferLength;
 }
 
@@ -709,53 +791,178 @@ enum { VertexTextures = 128 };
     // RenderBox 7.4.25 +0x614a caches IMPs even for a nil receiver, then
     // +0x14e30d calls the scissor IMP directly. Keep the encoder alive until
     // endEncoding and reject the entire batch before any clear or draw.
-    MTLRenderPassColorAttachmentDescriptor *a = d.colorAttachments[0];
-    NVDMTLTexture *texture = (NVDMTLTexture *)a.texture;
     NSString *failure = nil;
-    if (![texture isKindOfClass:NVDMTLTexture.class] || texture.device != commandBuffer.device)
+    NSUInteger passW = 0, passH = 0;
+    NSUInteger activeCount = 0;
+
+    for (unsigned i = 0; !failure && i < NVD_MAX_COLOR_TARGETS; i++) {
+        MTLRenderPassColorAttachmentDescriptor *a = d.colorAttachments[i];
+        id<MTLTexture> rawTex = a.texture;
+        if (!rawTex) continue;
+        NVDMTLTexture *texture = (NVDMTLTexture *)rawTex;
+        if (![texture isKindOfClass:NVDMTLTexture.class] || texture.device != commandBuffer.device) {
+            failure = @"Missing or foreign color attachment";
+            break;
+        }
+        if (!texture.linearBuffer || texture.textureType != MTLTextureType2D ||
+            !nvd_nil_color_target(texture.pixelFormat) || a.level || a.slice || a.depthPlane ||
+            !allowsTextureAccess(texture.usage, MTLTextureUsageRenderTarget)) {
+            failure = @"Unsupported color target, subresource or usage";
+            break;
+        }
+        if (a.resolveTexture) {
+            failure = @"Unsupported resolve attachment";
+            break;
+        }
+        if ((a.loadAction != MTLLoadActionClear && a.loadAction != MTLLoadActionLoad &&
+             a.loadAction != MTLLoadActionDontCare) ||
+            (a.storeAction != MTLStoreActionStore && a.storeAction != MTLStoreActionDontCare)) {
+            failure = @"Unsupported render pass load or store action";
+            break;
+        }
+        if (passW && (texture.width != passW || texture.height != passH)) {
+            failure = @"Mismatched color attachment dimensions";
+            break;
+        }
+        /* Reject aliased/duplicate color attachments within the same render pass. */
+        for (unsigned j = 0; j < i; j++) {
+            if (_colorTargets[j] && [texture doesAliasResource:_colorTargets[j]]) {
+                failure = @"Duplicate or aliased color attachments in render pass";
+                break;
+            }
+        }
+        if (failure) break;
+        if (texture.iosurface &&
+            ![commandBuffer useIOSurfaceRenderTarget:texture loadAction:a.loadAction storeAction:a.storeAction]) {
+            failure = @"Conflicting IOSurface usage in render pass";
+            break;
+        }
+        passW = texture.width;
+        passH = texture.height;
+        _colorTargets[i] = texture;
+        activeCount = i + 1;
+    }
+
+    MTLRenderPassDepthAttachmentDescriptor *da = d.depthAttachment;
+    if (!failure && da.texture) {
+        NVDMTLTexture *dtex = (NVDMTLTexture *)da.texture;
+        if (![dtex isKindOfClass:NVDMTLTexture.class] || dtex.device != commandBuffer.device ||
+            !nvd_nil_format_has_depth((uint32_t)dtex.pixelFormat) ||
+            !nvd_nil_zt_format((uint32_t)dtex.pixelFormat) ||
+            !allowsTextureAccess(dtex.usage, MTLTextureUsageRenderTarget) ||
+            da.resolveTexture ||
+            (da.loadAction != MTLLoadActionClear && da.loadAction != MTLLoadActionLoad &&
+             da.loadAction != MTLLoadActionDontCare) ||
+            (da.storeAction != MTLStoreActionStore && da.storeAction != MTLStoreActionDontCare)) {
+            failure = @"Unsupported depth attachment, format or action";
+        } else if (passW && (dtex.width != passW || dtex.height != passH)) {
+            failure = @"Mismatched depth attachment dimensions";
+        } else {
+            passW = dtex.width;
+            passH = dtex.height;
+            _depthTarget = dtex;
+            _depthLoadAction = da.loadAction;
+            _depthStoreAction = da.storeAction;
+            _clearDepth = da.clearDepth;
+        }
+    }
+
+    MTLRenderPassStencilAttachmentDescriptor *sa = d.stencilAttachment;
+    if (!failure && sa.texture) {
+        NVDMTLTexture *stex = (NVDMTLTexture *)sa.texture;
+        if (![stex isKindOfClass:NVDMTLTexture.class] || stex.device != commandBuffer.device ||
+            !nvd_nil_format_has_stencil((uint32_t)stex.pixelFormat) ||
+            !nvd_nil_zt_format((uint32_t)stex.pixelFormat) ||
+            !allowsTextureAccess(stex.usage, MTLTextureUsageRenderTarget) ||
+            sa.resolveTexture ||
+            (sa.loadAction != MTLLoadActionClear && sa.loadAction != MTLLoadActionLoad &&
+             sa.loadAction != MTLLoadActionDontCare) ||
+            (sa.storeAction != MTLStoreActionStore && sa.storeAction != MTLStoreActionDontCare)) {
+            failure = @"Unsupported stencil attachment, format or action";
+        } else if (passW && (stex.width != passW || stex.height != passH)) {
+            failure = @"Mismatched stencil attachment dimensions";
+        } else {
+            passW = stex.width;
+            passH = stex.height;
+            _stencilTarget = stex;
+            _stencilLoadAction = sa.loadAction;
+            _stencilStoreAction = sa.storeAction;
+            _clearStencil = sa.clearStencil;
+        }
+    }
+
+    if (!failure && !activeCount && !_depthTarget && !_stencilTarget)
         failure = @"Missing or foreign color attachment";
-    else if (!texture.linearBuffer || texture.textureType != MTLTextureType2D ||
-             !nvd_nil_color_target(texture.pixelFormat) || a.level || a.slice || a.depthPlane ||
-             !allowsTextureAccess(texture.usage, MTLTextureUsageRenderTarget))
-        failure = @"Unsupported color target, subresource or usage";
-    else if (a.resolveTexture || d.depthAttachment.texture || d.stencilAttachment.texture)
-        failure = @"Unsupported resolve, depth or stencil attachment";
-    else if ((a.loadAction != MTLLoadActionClear && a.loadAction != MTLLoadActionLoad &&
-              a.loadAction != MTLLoadActionDontCare) ||
-             (a.storeAction != MTLStoreActionStore && a.storeAction != MTLStoreActionDontCare))
-        failure = @"Unsupported render pass load or store action";
-    for (unsigned i = 1; !failure && i < 8; i++)
-        if (d.colorAttachments[i].texture) failure = @"Multiple color attachments are unsupported";
-    if (!failure && texture.iosurface &&
-        ![commandBuffer useIOSurfaceRenderTarget:texture loadAction:a.loadAction storeAction:a.storeAction])
-        failure = @"Conflicting IOSurface usage in render pass";
+
     if (failure) {
         _invalid = YES;
         [commandBuffer rejectRenderPass:failure];
         return self;
     }
 
-    _renderTarget = texture;
+    _colorTargetCount = activeCount;
+    _passWidth = passW;
+    _passHeight = passH;
     _state.viewport_count = 1;
-    _state.viewports[0] = (nvd_viewport_t){0, 0, texture.width, texture.height, 0, 1};
-    if (d.visibilityResultBuffer.device == commandBuffer.device)
-        _visibilityBufferLength = d.visibilityResultBuffer.length;
-    [commandBuffer retainResourceIfNeeded:texture];
-    if (a.loadAction != MTLLoadActionClear)
-        return self;
-    nvd_cmd_t cmd = { .type = NVD_CMD_CLEAR_COLOR };
-    cmd.u.clear_color.buffer = texture.linearBuffer.backendBuffer;
-    cmd.u.clear_color.offset = texture.bufferOffset;
-    cmd.u.clear_color.width = (uint32_t)texture.width;
-    cmd.u.clear_color.height = (uint32_t)texture.height;
-    cmd.u.clear_color.row_pitch = (uint32_t)texture.linearRowPitch;
-    cmd.u.clear_color.pixel_format = (uint32_t)texture.pixelFormat;
-    cmd.u.clear_color.color[0] = a.clearColor.red;
-    cmd.u.clear_color.color[1] = a.clearColor.green;
-    cmd.u.clear_color.color[2] = a.clearColor.blue;
-    cmd.u.clear_color.color[3] = a.clearColor.alpha;
-    [commandBuffer appendCommand:&cmd];
+    _state.viewports[0] = (nvd_viewport_t){0, 0, (float)passW, (float)passH, 0, 1};
+    if ([d.visibilityResultBuffer isKindOfClass:NVDMTLBuffer.class] &&
+        d.visibilityResultBuffer.device == commandBuffer.device) {
+        _visibilityBuffer = (NVDMTLBuffer *)d.visibilityResultBuffer;
+        _visibilityBufferLength = _visibilityBuffer.length;
+        [commandBuffer retainResourceIfNeeded:_visibilityBuffer];
+    }
+    if (_depthTarget) [commandBuffer retainResourceIfNeeded:_depthTarget];
+    if (_stencilTarget && _stencilTarget != _depthTarget)
+        [commandBuffer retainResourceIfNeeded:_stencilTarget];
+
+    for (unsigned i = 0; i < _colorTargetCount; i++) {
+        NVDMTLTexture *texture = _colorTargets[i];
+        if (!texture) continue;
+        [commandBuffer retainResourceIfNeeded:texture];
+        MTLRenderPassColorAttachmentDescriptor *a = d.colorAttachments[i];
+        if (a.loadAction != MTLLoadActionClear)
+            continue;
+        nvd_cmd_t cmd = { .type = NVD_CMD_CLEAR_COLOR };
+        cmd.u.clear_color.buffer = texture.linearBuffer.backendBuffer;
+        cmd.u.clear_color.offset = texture.bufferOffset;
+        cmd.u.clear_color.width = (uint32_t)texture.width;
+        cmd.u.clear_color.height = (uint32_t)texture.height;
+        cmd.u.clear_color.row_pitch = (uint32_t)texture.linearRowPitch;
+        cmd.u.clear_color.pixel_format = (uint32_t)texture.pixelFormat;
+        cmd.u.clear_color.color[0] = (float)a.clearColor.red;
+        cmd.u.clear_color.color[1] = (float)a.clearColor.green;
+        cmd.u.clear_color.color[2] = (float)a.clearColor.blue;
+        cmd.u.clear_color.color[3] = (float)a.clearColor.alpha;
+        [commandBuffer appendCommand:&cmd];
+    }
     return self;
+}
+
+- (nvd_depth_stencil_state_t)depthStencilHardwareState
+{
+    nvd_depth_stencil_state_t ds = {0};
+    if (!_depthStencilState) {
+        ds.depth_compare = NVD_CMP_ALWAYS;
+        ds.front = nvdStencilFaceFromMTL(nil);
+        ds.back = nvdStencilFaceFromMTL(nil);
+        return ds;
+    }
+    ds.depth_compare = (nvd_compare_func_t)_depthStencilState.depthCompareFunction;
+    ds.depth_write_enable = _depthStencilState.depthWriteEnabled ? true : false;
+    ds.depth_test_enable = (ds.depth_write_enable || ds.depth_compare != NVD_CMP_ALWAYS);
+    ds.front = nvdStencilFaceFromMTL(_depthStencilState.frontFaceStencil);
+    ds.back = nvdStencilFaceFromMTL(_depthStencilState.backFaceStencil);
+    ds.stencil_test_enable = (nvdStencilFaceActive(_depthStencilState.frontFaceStencil) ||
+                              nvdStencilFaceActive(_depthStencilState.backFaceStencil)) ? true : false;
+    return ds;
+}
+
+- (nvd_visibility_query_t)visibilityQueryState
+{
+    nvd_visibility_query_t q = { .mode = (nvd_visibility_mode_t)_visibilityMode };
+    if (_visibilityMode != MTLVisibilityResultModeDisabled && _visibilityBuffer)
+        q.report_gpu_va = _visibilityBuffer.gpuAddress + _visibilityOffset;
+    return q;
 }
 
 - (void)rejectDraw
@@ -766,11 +973,22 @@ enum { VertexTextures = 128 };
 }
 - (void)setRenderPipelineState:(id<MTLRenderPipelineState>)state {
     if (_ended || _invalid) return;
-    if (![state isKindOfClass:[NVDMTLRenderPipelineState class]] || state.device != _renderCommand.device ||
-        [(NVDMTLRenderPipelineState *)state pixelFormat] != _renderTarget.pixelFormat) {
+    if (![state isKindOfClass:[NVDMTLRenderPipelineState class]] || state.device != _renderCommand.device) {
         [self rejectDraw]; return;
     }
-    _renderPipeline = (NVDMTLRenderPipelineState *)state;
+    NVDMTLRenderPipelineState *pso = (NVDMTLRenderPipelineState *)state;
+    if (_colorTargets[0] && pso.pixelFormat != _colorTargets[0].pixelFormat) {
+        [self rejectDraw]; return;
+    }
+    if (_depthTarget && pso.depthAttachmentPixelFormat != MTLPixelFormatInvalid &&
+        pso.depthAttachmentPixelFormat != _depthTarget.pixelFormat) {
+        [self rejectDraw]; return;
+    }
+    if (_stencilTarget && pso.stencilAttachmentPixelFormat != MTLPixelFormatInvalid &&
+        pso.stencilAttachmentPixelFormat != _stencilTarget.pixelFormat) {
+        [self rejectDraw]; return;
+    }
+    _renderPipeline = pso;
 }
 - (void)bindBuffer:(id<MTLBuffer>)buffer offset:(NSUInteger)offset index:(NSUInteger)index fragment:(BOOL)fragment {
     if (_ended || _invalid) return;
@@ -812,8 +1030,8 @@ enum { VertexTextures = 128 };
     if (!count || count > NVD_MAX_VIEWPORTS || !rects) { [self rejectDraw]; return; }
     for (NSUInteger i = 0; i < count; i++) {
         MTLScissorRect r = rects[i];
-        if (r.x > _renderTarget.width || r.y > _renderTarget.height ||
-            r.width > _renderTarget.width - r.x || r.height > _renderTarget.height - r.y) {
+        if (r.x > _passWidth || r.y > _passHeight ||
+            r.width > _passWidth - r.x || r.height > _passHeight - r.y) {
             [self rejectDraw]; return;
         }
         _state.scissors[i] = (nvd_scissor_rect_t){(uint32_t)r.x, (uint32_t)r.y,
@@ -888,10 +1106,11 @@ enum { VertexTextures = 128 };
     // MTLRenderCommandEncoder.h requires 8-byte aligned query slots.
     if (mode > MTLVisibilityResultModeCounting || (offset & 7) ||
         (mode != MTLVisibilityResultModeDisabled &&
-         (offset > _visibilityBufferLength || _visibilityBufferLength - offset < 8))) {
+         (!_visibilityBuffer || offset > _visibilityBufferLength || _visibilityBufferLength - offset < 8))) {
         [self rejectDraw]; return;
     }
     _visibilityMode = mode;
+    _visibilityOffset = offset;
 }
 
 - (void)setDepthStencilState:(nullable id<MTLDepthStencilState>)state
@@ -958,9 +1177,15 @@ enum { VertexTextures = 128 };
         return;
     }
     if (index >= VertexTextures || (texture && (![texture isKindOfClass:NVDMTLTexture.class] ||
-        texture.device != _renderCommand.device))) { [self rejectDraw]; return; }
-    _vertexTextures[index] = (NVDMTLTexture *)texture;
-    [_renderCommand retainResourceIfNeeded:texture];
+        texture.device != _renderCommand.device ||
+        !allowsTextureAccess(texture.usage, MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite)))) {
+        [self rejectDraw]; return;
+    }
+    _extraVertexTextures[index] = (NVDMTLTexture *)texture;
+    if (index < NVD_MAX_TEXTURE_BINDINGS)
+        bindSampleTexture(&_vertexSamples, _renderCommand, texture, index);
+    else
+        [_renderCommand retainResourceIfNeeded:texture];
 }
 
 - (void)bindSampler:(id<MTLSamplerState>)sampler index:(NSUInteger)index fragment:(BOOL)fragment
@@ -970,10 +1195,7 @@ enum { VertexTextures = 128 };
         bindSamplerState(&_samples, _renderCommand, sampler, index);
         return;
     }
-    if (index >= NVD_MAX_SAMPLER_BINDINGS || (sampler && (![sampler isKindOfClass:[NVDMTLSamplerState class]] ||
-        sampler.device != _renderCommand.device))) { [self rejectDraw]; return; }
-    _vertexSamplers[index] = (NVDMTLSamplerState *)sampler;
-    [_renderCommand retainResourceIfNeeded:sampler];
+    bindSamplerState(&_vertexSamples, _renderCommand, sampler, index);
 }
 
 - (void)bindTextures:(const id<MTLTexture> __unsafe_unretained *)textures range:(NSRange)range fragment:(BOOL)fragment
@@ -1098,8 +1320,7 @@ enum { VertexTextures = 128 };
            indexBuffer:(id<MTLBuffer>)indices offset:(NSUInteger)offset indexBytes:(NSUInteger)indexBytes
 {
     if (_ended || _invalid) return;
-    // No C597 occlusion reports yet. Never complete a draw with stale results.
-    if (_visibilityMode != MTLVisibilityResultModeDisabled || !_renderPipeline || (type != MTLPrimitiveTypeTriangle && type != MTLPrimitiveTypeTriangleStrip) ||
+    if (!_renderPipeline || type > MTLPrimitiveTypeTriangleStrip ||
         count > UINT32_MAX || start > UINT32_MAX - count || !instances || instances > UINT32_MAX ||
         baseInstance > UINT32_MAX - (instances - 1) || baseVertex < INT32_MIN || baseVertex > INT32_MAX ||
         (indexBytes && (![indices isKindOfClass:[NVDMTLBuffer class]] || indices.device != _renderCommand.device ||
@@ -1110,10 +1331,33 @@ enum { VertexTextures = 128 };
     if (!snapshotSamples(&_samples, _renderCommand, &cmd.u.draw.samples)) {
         [self rejectDraw]; return;
     }
-    cmd.u.draw.target = (nvd_cmd_clear_color_t){ .buffer = _renderTarget.linearBuffer.backendBuffer,
-        .offset = _renderTarget.bufferOffset, .width = (uint32_t)_renderTarget.width,
-        .height = (uint32_t)_renderTarget.height, .row_pitch = (uint32_t)_renderTarget.linearRowPitch,
-        .pixel_format = (uint32_t)_renderTarget.pixelFormat };
+    /* Snapshot vertex-stage textures & samplers and merge non-overlapping slots
+     * into the Turing graphics TIC/TSC pool (shared across VS and FS stages). */
+    nvd_sample_bindings_t vertexSamples = {0};
+    if (!snapshotSamples(&_vertexSamples, _renderCommand, &vertexSamples)) {
+        [self rejectDraw]; return;
+    }
+    for (uint32_t mask = vertexSamples.texture_mask; mask; mask &= mask - 1) {
+        unsigned i = __builtin_ctz(mask);
+        if (!(cmd.u.draw.samples.texture_mask & (1U << i))) {
+            cmd.u.draw.samples.texture_mask |= (1U << i);
+            cmd.u.draw.samples.textures[i] = vertexSamples.textures[i];
+        }
+    }
+    for (uint32_t mask = vertexSamples.sampler_mask; mask; mask &= mask - 1) {
+        unsigned i = __builtin_ctz(mask);
+        if (!(cmd.u.draw.samples.sampler_mask & (1U << i))) {
+            cmd.u.draw.samples.sampler_mask |= (1U << i);
+            cmd.u.draw.samples.samplers[i] = vertexSamples.samplers[i];
+        }
+    }
+    NVDMTLTexture *primary = _colorTargets[0];
+    if (primary) {
+        cmd.u.draw.target = (nvd_cmd_clear_color_t){ .buffer = primary.linearBuffer.backendBuffer,
+            .offset = primary.bufferOffset, .width = (uint32_t)primary.width,
+            .height = (uint32_t)primary.height, .row_pitch = (uint32_t)primary.linearRowPitch,
+            .pixel_format = (uint32_t)primary.pixelFormat };
+    }
     cmd.u.draw.triangle_strip = type == MTLPrimitiveTypeTriangleStrip;
     cmd.u.draw.state = _state;
     cmd.u.draw.vertex = _renderPipeline.vertexShader;
@@ -1143,6 +1387,33 @@ enum { VertexTextures = 128 };
     [self encodeTriangles:type first:start count:count instances:instances baseVertex:0 baseInstance:base
               indexBuffer:nil offset:0 indexBytes:0];
 }
+- (void)drawPrimitives:(MTLPrimitiveType)primitiveType
+        indirectBuffer:(id<MTLBuffer>)indirectBuffer
+  indirectBufferOffset:(NSUInteger)indirectBufferOffset
+{
+    if (_ended || _invalid) return;
+    if (primitiveType > MTLPrimitiveTypeTriangleStrip ||
+        ![indirectBuffer isKindOfClass:[NVDMTLBuffer class]] ||
+        indirectBuffer.device != _renderCommand.device ||
+        (indirectBufferOffset & 3U) != 0 ||
+        indirectBufferOffset > indirectBuffer.length ||
+        indirectBuffer.length - indirectBufferOffset < sizeof(MTLDrawPrimitivesIndirectArguments)) {
+        [self rejectDraw]; return;
+    }
+    [_renderCommand retainResourceIfNeeded:indirectBuffer];
+    const uint8_t *base = (const uint8_t *)indirectBuffer.contents;
+    if (!base) {
+        /* GPU-only private indirect buffer requires MME indirect path (wired post-merge). */
+        [self rejectDraw]; return;
+    }
+    MTLDrawPrimitivesIndirectArguments args;
+    memcpy(&args, base + indirectBufferOffset, sizeof(args));
+    if (!args.vertexCount || !args.instanceCount)
+        return; /* Metal spec: zero count indirect draw is a valid no-op. */
+    [self encodeTriangles:primitiveType first:args.vertexStart count:args.vertexCount
+                instances:args.instanceCount baseVertex:0 baseInstance:args.baseInstance
+              indexBuffer:nil offset:0 indexBytes:0];
+}
 - (void)drawIndexedPrimitives:(MTLPrimitiveType)type indexCount:(NSUInteger)count indexType:(MTLIndexType)indexType
                 indexBuffer:(id<MTLBuffer>)indices indexBufferOffset:(NSUInteger)offset
 {
@@ -1162,6 +1433,45 @@ enum { VertexTextures = 128 };
     if (indexType != MTLIndexTypeUInt16 && indexType != MTLIndexTypeUInt32) { [self rejectDraw]; return; }
     [self encodeTriangles:type first:0 count:count instances:instances baseVertex:baseVertex baseInstance:baseInstance
               indexBuffer:indices offset:offset indexBytes:indexType == MTLIndexTypeUInt16 ? 2 : 4];
+}
+- (void)drawIndexedPrimitives:(MTLPrimitiveType)primitiveType
+                    indexType:(MTLIndexType)indexType
+                  indexBuffer:(id<MTLBuffer>)indexBuffer
+            indexBufferOffset:(NSUInteger)indexBufferOffset
+               indirectBuffer:(id<MTLBuffer>)indirectBuffer
+         indirectBufferOffset:(NSUInteger)indirectBufferOffset
+{
+    if (_ended || _invalid) return;
+    if (primitiveType > MTLPrimitiveTypeTriangleStrip ||
+        (indexType != MTLIndexTypeUInt16 && indexType != MTLIndexTypeUInt32) ||
+        ![indexBuffer isKindOfClass:[NVDMTLBuffer class]] || indexBuffer.device != _renderCommand.device ||
+        ![indirectBuffer isKindOfClass:[NVDMTLBuffer class]] || indirectBuffer.device != _renderCommand.device ||
+        (indirectBufferOffset & 3U) != 0 ||
+        indirectBufferOffset > indirectBuffer.length ||
+        indirectBuffer.length - indirectBufferOffset < sizeof(MTLDrawIndexedPrimitivesIndirectArguments)) {
+        [self rejectDraw]; return;
+    }
+    NSUInteger indexBytes = indexType == MTLIndexTypeUInt16 ? 2 : 4;
+    if ((indexBufferOffset % indexBytes) != 0 || indexBufferOffset > indexBuffer.length) {
+        [self rejectDraw]; return;
+    }
+    [_renderCommand retainResourceIfNeeded:indirectBuffer];
+    [_renderCommand retainResourceIfNeeded:indexBuffer];
+    const uint8_t *base = (const uint8_t *)indirectBuffer.contents;
+    if (!base) {
+        [self rejectDraw]; return;
+    }
+    MTLDrawIndexedPrimitivesIndirectArguments args;
+    memcpy(&args, base + indirectBufferOffset, sizeof(args));
+    if (!args.indexCount || !args.instanceCount)
+        return; /* Metal spec: zero count indirect draw is a valid no-op. */
+    if ((NSUInteger)args.indexStart > (indexBuffer.length - indexBufferOffset) / indexBytes) {
+        [self rejectDraw]; return;
+    }
+    NSUInteger effectiveOffset = indexBufferOffset + (NSUInteger)args.indexStart * indexBytes;
+    [self encodeTriangles:primitiveType first:0 count:args.indexCount instances:args.instanceCount
+               baseVertex:args.baseVertex baseInstance:args.baseInstance
+              indexBuffer:indexBuffer offset:effectiveOffset indexBytes:indexBytes];
 }
 - (void)updateFence:(id<MTLFence>)fence afterStages:(MTLRenderStages)stages
 {

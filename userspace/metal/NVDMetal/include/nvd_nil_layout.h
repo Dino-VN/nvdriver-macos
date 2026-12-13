@@ -43,10 +43,20 @@ bool nvd_nil_compute_layout(const nvd_texture_desc_t *desc,
                             bool linear,
                             nvd_nil_layout_t *out_layout);
 
-/* Linear color subset. Pixel formats use the SDK MTLPixelFormat values. */
+/* Linear color subset (<= 8 bytes/texel for legacy 8-byte clear staging) and
+ * full color/depth-stencil helpers. Pixel formats use SDK MTLPixelFormat values. */
 uint32_t nvd_linear_texel_bytes(uint32_t pixel_format);
+uint32_t nvd_color_texel_bytes(uint32_t pixel_format);
 uint32_t nvd_nil_color_target(uint32_t pixel_format);
+uint32_t nvd_nil_color_target_any(uint32_t pixel_format);
 void nvd_pack_clear_color(uint32_t pixel_format, const float color[4], uint8_t pixel[8]);
+void nvd_pack_clear_color16(uint32_t pixel_format, const float color[4], uint8_t pixel[16]);
+
+/* Depth/stencil format helpers (Turing C597 SET_ZT_FORMAT via Mesa nil). */
+uint32_t nvd_nil_zt_format(uint32_t pixel_format);
+uint32_t nvd_nil_zt_texel_bytes(uint32_t pixel_format);
+bool nvd_nil_format_has_depth(uint32_t pixel_format);
+bool nvd_nil_format_has_stencil(uint32_t pixel_format);
 
 /* Encode a single-level normalized 2D texture view over linear GPU memory. */
 bool nvd_nil_linear_texture_descriptor(uint64_t gpu_va, uint32_t width, uint32_t height,
